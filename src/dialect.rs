@@ -8,7 +8,7 @@ use sqlparser::ast::{
 };
 
 use crate::{
-    Callee, Comparison, Evaluation, Order, ScalarType, Unlisted, Values,
+    Callee, Comparison, Context, Evaluation, Order, ScalarType, Type, Unlisted, Values,
     forward::fold::{arithmetic_type, interval_contains_zero, standard_comparison},
     support::number_bounds,
 };
@@ -28,54 +28,58 @@ pub trait EvalDialect {
     /// The comparison of two already-evaluated operands, as the kinds of
     /// answer a left value may give against the right values and whether it
     /// may raise. The outcomes follow from the kinds and the operands' `NULL`.
-    fn comparison(
+    fn comparison<C: Context>(
         &self,
-        left: Evaluation,
+        left: Evaluation<C::Type>,
         op: &BinaryOperator,
-        right: Evaluation,
+        right: Evaluation<C::Type>,
         options: &Self::Options,
+        context: &C,
     ) -> Comparison {
         let _ = options;
         let error = left.may_raise() || right.may_raise();
-        standard_comparison(&left, op, &right, error)
+        standard_comparison(&left, op, &right, error, context)
     }
 
     /// The total order every comparison between a `left` and a `right`
     /// value follows, `None` when the types share none. Relations between
     /// operands are kept and composed only within one order.
-    fn comparison_order(
+    fn comparison_order<C: Context>(
         &self,
-        left: &ScalarType,
-        right: &ScalarType,
+        left: &Evaluation<C::Type>,
+        right: &Evaluation<C::Type>,
         options: &Self::Options,
+        context: &C,
     ) -> Option<Order> {
-        let _ = (left, right, options);
+        let _ = (left, right, options, context);
         None
     }
 
     /// The result of `left || right` when the dialect folds it, `None` when
     /// the values stay unknown.
-    fn concat(
+    fn concat<C: Context>(
         &self,
-        left: &Evaluation,
-        right: &Evaluation,
+        left: &Evaluation<C::Type>,
+        right: &Evaluation<C::Type>,
         options: &Self::Options,
-    ) -> Option<Evaluation> {
-        let _ = (left, right, options);
+        context: &C,
+    ) -> Option<Evaluation<C::Type>> {
+        let _ = (left, right, options, context);
         None
     }
 
     /// The result of `left op right` on the arithmetic operands, folded or
     /// bounded by the dialect's rules.
-    fn arithmetic(
+    fn arithmetic<C: Context>(
         &self,
-        left: &Evaluation,
+        left: &Evaluation<C::Type>,
         op: &BinaryOperator,
-        right: &Evaluation,
+        right: &Evaluation<C::Type>,
         options: &Self::Options,
-    ) -> Evaluation {
+        context: &C,
+    ) -> Evaluation<C::Type> {
         let _ = options;
-        let ty = arithmetic_type(left.ty(), right.ty());
+        let ty = arithmetic_type(left.ty(), right.ty(), context);
         let divisor_may_be_zero = matches!(op, BinaryOperator::Divide | BinaryOperator::Modulo)
             && interval_contains_zero(&number_bounds(right.values()));
         let null = left.may_be_null() || right.may_be_null();
@@ -83,23 +87,27 @@ pub trait EvalDialect {
     }
 
     /// Whether `+inner` keeps `inner`'s values, as a sign over a number does.
-    fn unary_plus_preserves(&self, inner: &Evaluation, options: &Self::Options) -> bool {
-        let _ = (inner, options);
+    fn unary_plus_preserves<C: Context>(
+        &self,
+        inner: &Evaluation<C::Type>,
+        options: &Self::Options,
+        context: &C,
+    ) -> bool {
+        let _ = (inner, options, context);
         false
     }
 
-    /// The result of a cast of `source` to `to`, `element_type` naming the
-    /// type a cast's array element spells.
-    fn cast(
+    /// The result of a cast of `source` to `to`.
+    fn cast<C: Context>(
         &self,
-        source: Evaluation,
+        source: Evaluation<C::Type>,
         kind: &CastKind,
         data_type: &DataType,
-        to: ScalarType,
-        element_type: impl Fn(&DataType) -> ScalarType,
+        to: Option<Type<C::Type>>,
         options: &Self::Options,
-    ) -> Evaluation {
-        let _ = (element_type, options);
+        context: &C,
+    ) -> Evaluation<C::Type> {
+        let _ = options;
         // A non-strict cast may fail and answer `NULL`, or raise for a cast
         // the engine does not permit.
         if !matches!(kind, CastKind::Cast | CastKind::DoubleColon) {
@@ -108,12 +116,12 @@ pub trait EvalDialect {
         if source.is_always_null() {
             // A typed `NULL` may name a cast that does not exist.
             let typed = !source.is_untyped();
-            let refused = typed && to != *source.ty();
+            let refused = typed && to.as_ref() != source.ty();
             return Evaluation::null(to).with_error(source.may_raise() || refused);
         }
         // A `numeric(p, s)` typmod, a narrower `float` or a `varchar(0)` may
         // refuse the value.
-        let bounded = to == ScalarType::Float
+        let bounded = to.as_ref().is_some_and(|ty| ty.scalar(context) == ScalarType::Float)
             || matches!(
                 data_type,
                 DataType::Numeric(info) | DataType::Decimal(info) | DataType::Dec(info)
@@ -128,20 +136,21 @@ pub trait EvalDialect {
                     }))
                     | DataType::CharVarying(Some(CharacterLength::IntegerLength { length: 0, .. }))
             );
-        let error = source.may_raise() || to != *source.ty() || bounded;
+        let error = source.may_raise() || to.as_ref() != source.ty() || bounded;
         source.with_type(to).with_values(Values::Unlisted(Unlisted::any())).with_error(error)
     }
 
     /// The result of a call the dialect recognises by name before the context
     /// is asked. `arguments` is empty only for a keyword the parser reads as
     /// a call without an argument list, such as `current_user`.
-    fn named_call(
+    fn named_call<C: Context>(
         &self,
         name: &str,
-        arguments: &[Evaluation],
+        arguments: &[Evaluation<C::Type>],
         options: &Self::Options,
-    ) -> Option<Evaluation> {
-        let _ = (name, arguments, options);
+        context: &C,
+    ) -> Option<Evaluation<C::Type>> {
+        let _ = (name, arguments, options, context);
         None
     }
 
@@ -167,10 +176,10 @@ pub trait EvalDialect {
 
     /// The position of the argument a `length`-like call that may reach
     /// `callees` counts the characters of.
-    fn counted_length_argument(
+    fn counted_length_argument<H>(
         &self,
         call: &Function,
-        callees: &[Callee],
+        callees: &[Callee<H>],
         options: &Self::Options,
     ) -> Option<usize> {
         let _ = (call, callees, options);

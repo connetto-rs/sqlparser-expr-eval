@@ -1,9 +1,12 @@
 //! Calls, `CASE`, `IN`, `LIKE`, subqueries and `IS` tests, forward.
 
 use alloc::{collections::BTreeSet, string::String, vec::Vec};
-use core::{fmt::Write, ops::Bound};
+use core::{
+    fmt::{Debug, Write},
+    ops::Bound,
+};
 
-use sql_values::postgres::{IntegerType, PgArray, PgNumeric, PgValue};
+use sql_values::postgres::{BuiltinType, PgArray, PgNumeric, PgValue};
 use sqlparser::ast::{
     Array, BinaryOperator, CaseWhen, Expr, Function, FunctionArguments, InTarget, Query,
 };
@@ -13,7 +16,7 @@ use super::{
         context::{Builtin, Callee, CalleeKind, Context, NullInput, Rows},
         dialect::EvalDialect,
         domain::{Evaluation, Interval, Outcomes, Unlisted, Values},
-        scalar::{ArrayElement, ScalarType, TextRules},
+        scalar::{ScalarType, TextRules, Type},
         support,
     },
     State,
@@ -25,13 +28,13 @@ use super::{
 pub(super) fn call<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     function: &Function,
-) -> Result<Evaluation, C::Error> {
+) -> Result<Evaluation<C::Type>, C::Error> {
     let arguments = support::call_arguments(function);
-    let mut argument_evaluations: Vec<Evaluation> = Vec::new();
+    let mut argument_evaluations: Vec<Evaluation<C::Type>> = Vec::new();
     let mut error = false;
     for argument in &arguments {
         let Some(argument) = argument else {
-            argument_evaluations.push(Evaluation::impossible(ScalarType::Unknown));
+            argument_evaluations.push(Evaluation::impossible(None));
             continue;
         };
         let evaluation = forward(state, argument)?;
@@ -44,16 +47,16 @@ pub(super) fn call<D: EvalDialect, C: Context>(
         && function.over.is_none()
         && let Some(name) = support::simple_name(&function.name)
         && let Some(evaluation) =
-            state.dialect.named_call(&name, &argument_evaluations, state.options)
+            state.dialect.named_call(&name, &argument_evaluations, state.options, state.context)
     {
         return Ok(evaluation);
     }
     let callees = state.context.callees(function)?;
     // A call no known function answers may name none at all.
     if callees.is_empty() {
-        return Ok(Evaluation::unknown(ScalarType::Unknown).with_error(true));
+        return Ok(Evaluation::unknown(None).with_error(true));
     }
-    let returns = callees.first().map_or(ScalarType::Unknown, |callee| callee.returns.clone());
+    let returns = callees.first().and_then(|callee| callee.returns.clone());
     if function.over.is_some()
         || callees
             .iter()
@@ -93,14 +96,15 @@ pub(super) fn call<D: EvalDialect, C: Context>(
         && first_builtin
             .is_some_and(|first| callees.iter().all(|callee| callee.builtin == Some(first)))
         && let Some(builtin) = first_builtin
-        && let Some(folded) = fold_builtin(builtin, &argument_evaluations, evaluation.ty().clone())
+        && let Some(folded) =
+            fold_builtin(builtin, &argument_evaluations, evaluation.ty().cloned(), state.context)
     {
         folded_error = folded.may_raise();
         evaluation = folded.with_error(error || folded_error);
     }
     // The call may reach any callee, so the answer joins each callee's
     // refined reading, unrefined for a callee the context reads no body of.
-    let mut refinements: Vec<Evaluation> = Vec::with_capacity(callees.len());
+    let mut refinements: Vec<Evaluation<C::Type>> = Vec::with_capacity(callees.len());
     for callee in &callees {
         let mut refined = evaluation.clone();
         let mut raises = callee_raises(callee, folded_error);
@@ -125,15 +129,15 @@ pub(super) fn call<D: EvalDialect, C: Context>(
 }
 
 /// Whether running `callee` may raise, a builtin only where its fold does.
-fn callee_raises(callee: &Callee, folded_error: bool) -> bool {
+fn callee_raises<Handle: Clone + Ord + Debug>(callee: &Callee<Handle>, folded_error: bool) -> bool {
     callee.error && (callee.builtin.is_none() || folded_error)
 }
 
 /// Whether an argument the callee answers `NULL` for passes `test`.
-fn nulling_argument(
+fn nulling_argument<Handle: Clone + Ord + Debug>(
     null_input: &NullInput,
-    arguments: &[Evaluation],
-    test: fn(&Evaluation) -> bool,
+    arguments: &[Evaluation<Handle>],
+    test: fn(&Evaluation<Handle>) -> bool,
 ) -> bool {
     arguments
         .iter()
@@ -143,11 +147,12 @@ fn nulling_argument(
 
 /// The folds of the builtins the core recognises, `None` where the values
 /// stay unknown.
-fn fold_builtin(
+fn fold_builtin<C: Context>(
     builtin: Builtin,
-    arguments: &[Evaluation],
-    returns: ScalarType,
-) -> Option<Evaluation> {
+    arguments: &[Evaluation<C::Type>],
+    returns: Option<Type<C::Type>>,
+    context: &C,
+) -> Option<Evaluation<C::Type>> {
     match builtin {
         Builtin::Count => {
             Some(Evaluation::new(
@@ -164,30 +169,38 @@ fn fold_builtin(
                 }),
             ))
         }
-        Builtin::Length => fold_length(arguments, returns, false),
+        Builtin::Length => fold_length(arguments, returns, false, context),
         Builtin::OctetLength => {
             // A byte count bounds the character count from below, but the
             // encoding's factor is unknown.
-            fold_length(arguments, returns, true)
+            fold_length(arguments, returns, true, context)
         }
-        Builtin::Lower | Builtin::Upper => fold_case(builtin, arguments),
-        Builtin::Btrim => fold_btrim(arguments),
-        Builtin::Abs => fold_abs(arguments, returns),
-        Builtin::Concat => fold_concat(arguments),
+        Builtin::Lower | Builtin::Upper => {
+            fold_case(builtin, arguments, context).map(|folded| folded.with_type(returns))
+        }
+        Builtin::Btrim => fold_btrim(arguments).map(|folded| folded.with_type(returns)),
+        Builtin::Abs => fold_abs(arguments, returns, context),
+        Builtin::Concat => fold_concat(arguments).map(|folded| folded.with_type(returns)),
         Builtin::ConcatWs => fold_concat_ws(arguments, returns),
     }
 }
 
 /// Whether a `length` argument holds text or a not-yet-typed literal.
-fn text_argument(evaluation: &Evaluation) -> bool {
-    evaluation.ty().is_text() || *evaluation.ty() == ScalarType::UnknownLiteral
+fn text_argument<C: Context>(evaluation: &Evaluation<C::Type>, context: &C) -> bool {
+    let scalar = evaluation.scalar(context);
+    scalar.is_text() || scalar == ScalarType::UnknownLiteral
 }
 
 /// The `length` and `octet_length` folds, counting bytes instead of
 /// characters when `bytes`.
-fn fold_length(arguments: &[Evaluation], returns: ScalarType, bytes: bool) -> Option<Evaluation> {
+fn fold_length<C: Context>(
+    arguments: &[Evaluation<C::Type>],
+    returns: Option<Type<C::Type>>,
+    bytes: bool,
+    context: &C,
+) -> Option<Evaluation<C::Type>> {
     let argument = arguments.first()?;
-    if !text_argument(argument) {
+    if !text_argument(argument, context) {
         return None;
     }
     let count = single_value(argument).and_then(|value| {
@@ -198,19 +211,18 @@ fn fold_length(arguments: &[Evaluation], returns: ScalarType, bytes: bool) -> Op
         }
     });
     match count {
-        Some(count) => {
-            Some(Evaluation::known(
-                PgValue::Integer(integer_of(count)),
-                ScalarType::Integer(IntegerType::Integer),
-            ))
-        }
+        Some(count) => Some(Evaluation::known(PgValue::Integer(integer_of(count)), returns)),
         None => length_interval(argument, returns, bytes),
     }
 }
 
 /// The `lower` and `upper` fold on a byte-order text argument.
-fn fold_case(builtin: Builtin, arguments: &[Evaluation]) -> Option<Evaluation> {
-    let ScalarType::Text(rules) = argument_type(arguments)? else {
+fn fold_case<C: Context>(
+    builtin: Builtin,
+    arguments: &[Evaluation<C::Type>],
+    context: &C,
+) -> Option<Evaluation<C::Type>> {
+    let ScalarType::Text(rules) = argument_type(arguments, context)? else {
         return None;
     };
     if !rules.byte_order {
@@ -226,11 +238,16 @@ fn fold_case(builtin: Builtin, arguments: &[Evaluation]) -> Option<Evaluation> {
             }
         })
         .collect();
-    Some(Evaluation::known(PgValue::Text(mapped), ScalarType::Text(rules)))
+    Some(
+        Evaluation::known(PgValue::Text(mapped), arguments[0].ty().cloned())
+            .with_collation(arguments[0].collation()),
+    )
 }
 
 /// The `btrim` fold of a constant text argument.
-fn fold_btrim(arguments: &[Evaluation]) -> Option<Evaluation> {
+fn fold_btrim<Handle: Clone + Ord + Debug>(
+    arguments: &[Evaluation<Handle>],
+) -> Option<Evaluation<Handle>> {
     let text = single_text(&arguments[0])?;
     let characters = match arguments.get(1) {
         Some(set) => single_text(set)?,
@@ -247,15 +264,19 @@ fn fold_btrim(arguments: &[Evaluation]) -> Option<Evaluation> {
         let front = chars.iter().position(|ch| !set.contains(ch)).unwrap_or(0);
         chars[front..].iter().copied().collect()
     };
-    Some(Evaluation::known(PgValue::Text(trimmed), ScalarType::Text(TextRules::DEFAULT)))
+    Some(Evaluation::known(PgValue::Text(trimmed), Type::Builtin(BuiltinType::Text)))
 }
 
 /// The `abs` fold of a single listed value.
-fn fold_abs(arguments: &[Evaluation], returns: ScalarType) -> Option<Evaluation> {
+fn fold_abs<C: Context>(
+    arguments: &[Evaluation<C::Type>],
+    returns: Option<Type<C::Type>>,
+    context: &C,
+) -> Option<Evaluation<C::Type>> {
     let argument = arguments.first()?;
     // An untyped literal is read through a number type's input, which may
     // refuse it.
-    if *argument.ty() == ScalarType::UnknownLiteral {
+    if argument.scalar(context) == ScalarType::UnknownLiteral {
         return Some(Evaluation::new(
             returns,
             argument.may_be_null(),
@@ -265,7 +286,7 @@ fn fold_abs(arguments: &[Evaluation], returns: ScalarType) -> Option<Evaluation>
     }
     let Some(datum) = single_value(argument) else {
         // The absolute of the type's minimum is past its range.
-        let ScalarType::Integer(integer) = argument.ty() else { return None };
+        let ScalarType::Integer(integer) = argument.scalar(context) else { return None };
         let minimum = PgNumeric::from(*integer.range().start());
         let raises = argument.number_range().contains(&minimum);
         return raises.then(|| {
@@ -282,7 +303,7 @@ fn fold_abs(arguments: &[Evaluation], returns: ScalarType) -> Option<Evaluation>
             // The absolute of the type's or `i64` minimum is past its range.
             if value == i64::MIN
                 || matches!(
-                    argument.ty(),
+                    argument.scalar(context),
                     ScalarType::Integer(integer) if value == *integer.range().start()
                 )
             {
@@ -298,7 +319,9 @@ fn fold_abs(arguments: &[Evaluation], returns: ScalarType) -> Option<Evaluation>
 }
 
 /// The `concat` fold of constant arguments.
-fn fold_concat(arguments: &[Evaluation]) -> Option<Evaluation> {
+fn fold_concat<Handle: Clone + Ord + Debug>(
+    arguments: &[Evaluation<Handle>],
+) -> Option<Evaluation<Handle>> {
     let mut out = String::new();
     for argument in arguments {
         if argument.is_always_null() {
@@ -307,11 +330,14 @@ fn fold_concat(arguments: &[Evaluation]) -> Option<Evaluation> {
         let value = single_value(argument)?;
         write!(out, "{}", value.output()?).ok()?;
     }
-    Some(Evaluation::known(PgValue::Text(out), ScalarType::Text(TextRules::DEFAULT)))
+    Some(Evaluation::known(PgValue::Text(out), Type::Builtin(BuiltinType::Text)))
 }
 
 /// The `concat_ws` fold of constant arguments.
-fn fold_concat_ws(arguments: &[Evaluation], returns: ScalarType) -> Option<Evaluation> {
+fn fold_concat_ws<Handle: Clone + Ord + Debug>(
+    arguments: &[Evaluation<Handle>],
+    returns: Option<Type<Handle>>,
+) -> Option<Evaluation<Handle>> {
     let separator = arguments.first()?;
     if separator.is_always_null() {
         return Some(Evaluation::null(returns));
@@ -333,52 +359,66 @@ fn fold_concat_ws(arguments: &[Evaluation], returns: ScalarType) -> Option<Evalu
         }
         first = false;
     }
-    Some(Evaluation::known(PgValue::Text(out), ScalarType::Text(TextRules::DEFAULT)))
+    Some(Evaluation::known(PgValue::Text(out), returns))
 }
 
 /// The one value an evaluation always takes.
-fn single_value(evaluation: &Evaluation) -> Option<PgValue> {
+fn single_value<Handle: Clone + Ord + Debug>(evaluation: &Evaluation<Handle>) -> Option<PgValue> {
     evaluation.constant().cloned()
 }
 
 /// The type that holds the values of both `ty` and `branch`, and whether an
 /// engine may refuse to join them.
-pub(super) fn joined_type(ty: &ScalarType, branch: &ScalarType) -> (ScalarType, bool) {
-    let number = |t: &ScalarType| t.is_number() || *t == ScalarType::Float;
-    if ty == branch || (branch.is_untyped() && *ty != ScalarType::Unknown) {
-        (ty.clone(), false)
-    } else if ty.is_untyped() {
-        (branch.clone(), false)
-    } else if number(ty) && number(branch) {
-        (super::fold::arithmetic_type(ty, branch), false)
+pub(super) fn joined_type<C: Context>(
+    ty: Option<&Type<C::Type>>,
+    branch: Option<&Type<C::Type>>,
+    context: &C,
+) -> (Option<Type<C::Type>>, bool) {
+    let scalar = ty.map_or(ScalarType::Unknown, |ty| ty.scalar(context));
+    let branch_scalar = branch.map_or(ScalarType::Unknown, |ty| ty.scalar(context));
+    let number = |scalar: ScalarType| scalar.is_number() || scalar == ScalarType::Float;
+    if ty == branch || (branch_scalar.is_untyped() && scalar != ScalarType::Unknown) {
+        (ty.cloned(), false)
+    } else if scalar.is_untyped() {
+        (branch.cloned(), false)
+    } else if number(scalar) && number(branch_scalar) {
+        (super::fold::arithmetic_type(ty, branch, context), false)
     } else {
-        (ScalarType::Other(None), true)
+        (None, true)
     }
 }
 
 /// The evaluation read as the type a join resolved it to.
-pub(super) fn coerce_to(evaluation: Evaluation, ty: &ScalarType) -> Evaluation {
-    let from = evaluation.ty();
-    if from == ty || ty.is_untyped() {
+pub(super) fn coerce_to<C: Context>(
+    evaluation: Evaluation<C::Type>,
+    ty: Option<&Type<C::Type>>,
+    context: &C,
+) -> Evaluation<C::Type> {
+    let target = ty.map_or(ScalarType::Unknown, |ty| ty.scalar(context));
+    let source = evaluation.scalar(context);
+    let collation = evaluation.collation();
+    if evaluation.ty() == ty || target.is_untyped() {
         return evaluation;
     }
-    match (from, ty) {
-        (ScalarType::UnknownLiteral, _) => super::fold::reinterpret_unknown(evaluation, ty),
-        // A `numeric` may overflow a `float`, and unmodelled values stay open.
-        (_, ScalarType::Float | ScalarType::Other(_)) => {
+    match (source, target) {
+        (ScalarType::UnknownLiteral, _) => {
+            super::fold::reinterpret_unknown(evaluation, ty, context).with_collation(collation)
+        }
+        (_, ScalarType::Float | ScalarType::Other) => {
             Evaluation::new(
-                ty.clone(),
+                ty.cloned(),
                 evaluation.may_be_null(),
-                evaluation.may_raise() || *from == ScalarType::Numeric,
+                evaluation.may_raise() || source == ScalarType::Numeric,
                 Values::Unlisted(Unlisted::any()),
             )
+            .with_collation(evaluation.collation())
         }
-        _ => evaluation.with_type(ty.clone()),
+        _ => evaluation.with_type(ty.cloned()),
     }
 }
 
 /// The one listed text value an evaluation holds.
-fn single_text(evaluation: &Evaluation) -> Option<String> {
+fn single_text<Handle: Clone + Ord + Debug>(evaluation: &Evaluation<Handle>) -> Option<String> {
     match single_value(evaluation) {
         Some(PgValue::Text(text)) => Some(text),
         _ => None,
@@ -386,11 +426,11 @@ fn single_text(evaluation: &Evaluation) -> Option<String> {
 }
 
 /// The scalar type of the sole argument.
-fn argument_type(arguments: &[Evaluation]) -> Option<ScalarType> {
+fn argument_type<C: Context>(arguments: &[Evaluation<C::Type>], context: &C) -> Option<ScalarType> {
     let [argument] = arguments else {
         return None;
     };
-    Some(argument.ty().clone())
+    Some(argument.scalar(context))
 }
 
 /// The integer value of a character count, `i64::MAX` past the range.
@@ -399,11 +439,11 @@ fn integer_of(count: u64) -> i64 {
 }
 
 /// The integer interval a text evaluation's character length lies in.
-fn length_interval(
-    argument: &Evaluation,
-    returns: ScalarType,
+fn length_interval<Handle: Clone + Ord + Debug>(
+    argument: &Evaluation<Handle>,
+    returns: Option<Type<Handle>>,
     open_at_top: bool,
-) -> Option<Evaluation> {
+) -> Option<Evaluation<Handle>> {
     let range = argument.length_range();
     let low = match range.low {
         Bound::Unbounded => Bound::Unbounded,
@@ -442,13 +482,13 @@ pub(super) fn case<D: EvalDialect, C: Context>(
     operand: Option<&Expr>,
     conditions: &[CaseWhen],
     else_result: Option<&Expr>,
-) -> Result<Evaluation, C::Error> {
+) -> Result<Evaluation<C::Type>, C::Error> {
     // PostgreSQL reads an untyped operand as `text` before any comparison.
     let operand_evaluation = match operand {
         Some(operand) => {
             let evaluation = forward(state, operand)?;
             Some(if evaluation.is_untyped() {
-                coerce_to(evaluation, &ScalarType::Text(TextRules::DEFAULT))
+                coerce_to(evaluation, Some(&Type::Builtin(BuiltinType::Text)), state.context)
             } else {
                 evaluation
             })
@@ -457,7 +497,8 @@ pub(super) fn case<D: EvalDialect, C: Context>(
     };
     let mut null = false;
     let mut error = false;
-    let mut ty = ScalarType::Unknown;
+    let mut ty = None;
+    let mut collation = TextRules::DEFAULT;
     let mut results = Vec::new();
     let mut end_reachable = true;
     for when in conditions {
@@ -469,15 +510,19 @@ pub(super) fn case<D: EvalDialect, C: Context>(
             error |= condition.error;
             condition.outcomes()
         } else {
-            let evaluation = support::as_condition(forward(state, &when.condition)?);
+            let evaluation = support::as_condition(forward(state, &when.condition)?, state.context);
             error |= evaluation.may_raise();
             evaluation.outcomes()
         };
         // Every branch is typed, even one no row reaches.
         let result = forward(state, &when.result)?;
-        let (joined, refused) = joined_type(&ty, result.ty());
+        let (joined, refused) = joined_type(ty.as_ref(), result.ty(), state.context);
         ty = joined;
         error |= refused;
+        if result.scalar(state.context).is_text() {
+            collation =
+                TextRules::resolved(collation, result.collation()).unwrap_or(TextRules::UNKNOWN);
+        }
         let reachable = end_reachable && condition.truth;
         results.push((result, reachable));
         // A condition never false nor `NULL`, true or raising on every row,
@@ -488,24 +533,30 @@ pub(super) fn case<D: EvalDialect, C: Context>(
     }
     if let Some(else_result) = else_result {
         let result = forward(state, else_result)?;
-        let (joined, refused) = joined_type(&ty, result.ty());
+        let (joined, refused) = joined_type(ty.as_ref(), result.ty(), state.context);
         ty = joined;
         error |= refused;
+        if result.scalar(state.context).is_text() {
+            collation =
+                TextRules::resolved(collation, result.collation()).unwrap_or(TextRules::UNKNOWN);
+        }
         results.push((result, end_reachable));
     } else if end_reachable {
         null = true;
     }
     // Untyped literals and `NULL`s alone resolve to `text`, as PostgreSQL
     // resolves them.
-    if ty == ScalarType::UnknownLiteral
-        || (ty == ScalarType::Unknown
-            && results.iter().all(|(result, _): &(Evaluation, bool)| result.is_untyped_null()))
+    if ty.as_ref().is_some_and(|ty| ty.scalar(state.context) == ScalarType::UnknownLiteral)
+        || (ty.is_none()
+            && results
+                .iter()
+                .all(|(result, _): &(Evaluation<C::Type>, bool)| result.is_untyped_null()))
     {
-        ty = ScalarType::Text(TextRules::DEFAULT);
+        ty = Some(Type::Builtin(BuiltinType::Text));
     }
     let mut values = Values::none();
     for (result, reachable) in results {
-        let result = coerce_to(result, &ty);
+        let result = coerce_to(result, ty.as_ref(), state.context);
         // A branch no row reaches may still refuse its types when planned.
         error |= result.may_raise();
         if reachable {
@@ -513,7 +564,7 @@ pub(super) fn case<D: EvalDialect, C: Context>(
             null |= result.may_be_null();
         }
     }
-    Ok(Evaluation::new(ty, null, error, values))
+    Ok(Evaluation::new(ty, null, error, values).with_collation(collation))
 }
 
 /// The forward evaluation of `x IN target`.
@@ -522,7 +573,7 @@ pub(super) fn in_target<D: EvalDialect, C: Context>(
     expr: &Expr,
     target: &InTarget,
     negated: bool,
-) -> Result<Evaluation, C::Error> {
+) -> Result<Evaluation<C::Type>, C::Error> {
     if let InTarget::Subquery(subquery) = target
         && let Some(fields) = support::row_fields(state.dialect, state.options, expr)
     {
@@ -532,31 +583,31 @@ pub(super) fn in_target<D: EvalDialect, C: Context>(
     }
     let value = forward(state, expr)?;
     if value.is_impossible() {
-        return Ok(Evaluation::impossible(ScalarType::Boolean));
+        return Ok(Evaluation::impossible(Type::Builtin(BuiltinType::Boolean)));
     }
     let (o, error) = match target {
         InTarget::List(list) => {
             let mut o = Outcomes { truth: false, falsity: true, null: false };
             let mut error = value.may_raise();
-            let mut ty = value.ty().clone();
+            let mut ty = value.ty().cloned();
             let mut members = Vec::new();
             for member in list {
                 let member = forward(state, member)?;
-                let (joined, refused) = joined_type(&ty, member.ty());
+                let (joined, refused) = joined_type(ty.as_ref(), member.ty(), state.context);
                 ty = joined;
                 error |= refused;
                 members.push(member);
             }
             // The list's untyped literals are read as the type it joins to.
-            let value = if *value.ty() == ScalarType::UnknownLiteral {
-                coerce_to(value, &ty)
+            let value = if value.scalar(state.context) == ScalarType::UnknownLiteral {
+                coerce_to(value, ty.as_ref(), state.context)
             } else {
                 value
             };
             error |= value.may_raise();
             for member in members {
-                let member = if *member.ty() == ScalarType::UnknownLiteral {
-                    coerce_to(member, &ty)
+                let member = if member.scalar(state.context) == ScalarType::UnknownLiteral {
+                    coerce_to(member, ty.as_ref(), state.context)
                 } else {
                     member
                 };
@@ -570,8 +621,8 @@ pub(super) fn in_target<D: EvalDialect, C: Context>(
         InTarget::Subquery(subquery) => {
             let SubqueryOperand { compared: cmp, rows, .. } =
                 match subquery_comparison(state, value, &BinaryOperator::Eq, subquery, expr)? {
-                    Ok(operand) => operand,
-                    Err(unknown) => return Ok(unknown),
+                    SubqueryComparison::Operand(operand) => operand,
+                    SubqueryComparison::Condition(condition) => return Ok(condition),
                 };
             let o = if rows.one || rows.many {
                 // On the rows the subquery returns the comparison holds, and
@@ -599,7 +650,7 @@ pub(super) fn like<D: EvalDialect, C: Context>(
     pattern: &Expr,
     escape: Option<&Expr>,
     similar: bool,
-) -> Result<Evaluation, C::Error> {
+) -> Result<Evaluation<C::Type>, C::Error> {
     let value = forward(state, expr)?;
     let pattern = forward(state, pattern)?;
     let escape = match escape {
@@ -609,13 +660,15 @@ pub(super) fn like<D: EvalDialect, C: Context>(
     let text = |ty: &ScalarType| {
         matches!(ty, ScalarType::Text(_) | ScalarType::Unknown | ScalarType::UnknownLiteral)
     };
-    let mut error =
-        value.may_raise() || pattern.may_raise() || !text(value.ty()) || !text(pattern.ty());
+    let mut error = value.may_raise()
+        || pattern.may_raise()
+        || !text(&value.scalar(state.context))
+        || !text(&pattern.scalar(state.context));
     if value.is_impossible()
         || pattern.is_impossible()
         || escape.as_ref().is_some_and(Evaluation::is_impossible)
     {
-        return Ok(Evaluation::impossible(ScalarType::Boolean));
+        return Ok(Evaluation::impossible(Type::Builtin(BuiltinType::Boolean)));
     }
     let mut null = value.may_be_null() || pattern.may_be_null();
     // The escape characters the pattern may be read with, `None` among them
@@ -624,7 +677,7 @@ pub(super) fn like<D: EvalDialect, C: Context>(
     match &escape {
         None => escapes.push(Some('\\')),
         Some(escape) => {
-            error |= escape.may_raise() || !text(escape.ty());
+            error |= escape.may_raise() || !text(&escape.scalar(state.context));
             null |= escape.may_be_null();
             match escape.values() {
                 Values::Listed(listed) => {
@@ -683,7 +736,7 @@ pub(super) fn any_all<D: EvalDialect, C: Context>(
     op: &BinaryOperator,
     right: &Expr,
     is_any: bool,
-) -> Result<Evaluation, C::Error> {
+) -> Result<Evaluation<C::Type>, C::Error> {
     if let Expr::Subquery(subquery) = support::unnest(right)
         && let Some(fields) = support::row_fields(state.dialect, state.options, left)
     {
@@ -700,41 +753,21 @@ fn value_any_all<D: EvalDialect, C: Context>(
     op: &BinaryOperator,
     right: &Expr,
     is_any: bool,
-) -> Result<Evaluation, C::Error> {
+) -> Result<Evaluation<C::Type>, C::Error> {
     let value = forward(state, left)?;
     if value.is_impossible() {
-        return Ok(Evaluation::impossible(ScalarType::Boolean));
+        return Ok(Evaluation::impossible(Type::Builtin(BuiltinType::Boolean)));
     }
     let (value_null, value_has_values) = (value.may_be_null(), !value.values().is_empty());
     let (cmp, members, error) = match support::unnest(right) {
         Expr::Subquery(subquery) => {
             let SubqueryOperand { compared: cmp, column, rows } =
                 match subquery_comparison(state, value, op, subquery, left)? {
-                    Ok(operand) => operand,
-                    Err(unknown) => return Ok(unknown),
+                    SubqueryComparison::Operand(operand) => operand,
+                    SubqueryComparison::Condition(condition) => return Ok(condition),
                 };
             let error = cmp.error;
-            let rows_present = rows.one || rows.many;
-            let empty = if rows.none {
-                if rows_present { Presence::Sometimes } else { Presence::Always }
-            } else {
-                Presence::Never
-            };
-            // A row set may leave out the `NULL` rows a column may hold, or
-            // hold nothing else.
-            let null = if column.is_always_null() {
-                Presence::Always
-            } else if column.may_be_null() {
-                Presence::Sometimes
-            } else {
-                Presence::Never
-            };
-            let members = Members {
-                nonempty: !column.values().is_empty(),
-                null,
-                empty,
-                null_only: rows_present && column.may_be_null(),
-            };
+            let members = Members::subquery(&column, rows);
             (cmp, members, error)
         }
         other => {
@@ -750,36 +783,46 @@ fn value_any_all<D: EvalDialect, C: Context>(
             let mut values = BTreeSet::new();
             let mut null = false;
             let mut error = value.may_raise() || row;
-            let mut ty = value.ty().clone();
+            let mut ty = value.ty().cloned();
+            let mut collation = TextRules::DEFAULT;
             let mut evaluations = Vec::new();
             for element in &elements {
                 let evaluation = forward(state, element)?;
-                let (joined, refused) = joined_type(&ty, evaluation.ty());
+                let (joined, refused) = joined_type(ty.as_ref(), evaluation.ty(), state.context);
                 ty = joined;
                 error |= refused;
+                if evaluation.scalar(state.context).is_text() {
+                    collation = TextRules::resolved(collation, evaluation.collation())
+                        .unwrap_or(TextRules::UNKNOWN);
+                }
                 evaluations.push(evaluation);
             }
             // Sub-arrays make a multidimensional array, whose every element
             // is a member.
-            if !row && evaluations.iter().any(|evaluation| evaluation.ty().is_array()) {
-                let operand = super::arrays::multidimensional(&evaluations);
+            if !row
+                && evaluations.iter().any(|evaluation| evaluation.scalar(state.context).is_array())
+            {
+                let operand = super::arrays::multidimensional(&evaluations, state.context);
                 return Ok(array_operand(state, &value, op, operand, is_any));
             }
             // An engine may type an array of untyped literals as `text[]`.
-            let untyped =
-                |e: &Evaluation| matches!(e.ty(), ScalarType::UnknownLiteral | ScalarType::Unknown);
-            error |= !value.ty().is_text()
+            let untyped = |e: &Evaluation<C::Type>| {
+                matches!(e.scalar(state.context), ScalarType::UnknownLiteral | ScalarType::Unknown)
+            };
+            error |= !value.scalar(state.context).is_text()
                 && !untyped(&value)
                 && !evaluations.is_empty()
                 && evaluations.iter().all(untyped);
-            let value = if *value.ty() == ScalarType::UnknownLiteral {
-                coerce_to(value, &ty)
+            let value = if value.scalar(state.context) == ScalarType::UnknownLiteral {
+                coerce_to(value, ty.as_ref(), state.context)
             } else {
                 value
             };
             error |= value.may_raise();
-            let evaluations: Vec<Evaluation> =
-                evaluations.into_iter().map(|evaluation| coerce_to(evaluation, &ty)).collect();
+            let evaluations: Vec<Evaluation<C::Type>> = evaluations
+                .into_iter()
+                .map(|evaluation| coerce_to(evaluation, ty.as_ref(), state.context))
+                .collect();
             error |= evaluations.iter().any(Evaluation::may_raise);
             for evaluation in evaluations {
                 match evaluation.constant() {
@@ -788,11 +831,16 @@ fn value_any_all<D: EvalDialect, C: Context>(
                     }
                     None if evaluation.is_always_null() => null = true,
                     None => {
-                        return Ok(unknown_outcome(error));
+                        let members =
+                            Evaluation::new(ty, true, false, Values::Unlisted(Unlisted::any()))
+                                .with_collation(collation);
+                        let refused = comparison_evals(state, value, op, members).error;
+                        return Ok(unknown_outcome(error || refused));
                     }
                 }
             }
-            let set = Evaluation::new(ty, null, false, Values::Listed(values.clone()));
+            let set = Evaluation::new(ty, null, false, Values::Listed(values.clone()))
+                .with_collation(collation);
             let cmp = comparison_evals(state, value, op, set);
             let error = cmp.error || error;
             let empty = if values.is_empty() && !null { Presence::Always } else { Presence::Never };
@@ -810,8 +858,13 @@ fn value_any_all<D: EvalDialect, C: Context>(
 
 /// The unknown `ANY`/`ALL` answer, a `Boolean` holding no outcome and
 /// carrying the error `error`.
-fn unknown_outcome(error: bool) -> Evaluation {
-    Evaluation::new(ScalarType::Boolean, true, error, Values::Unlisted(Unlisted::any()))
+fn unknown_outcome<Handle: Clone + Ord + Debug>(error: bool) -> Evaluation<Handle> {
+    Evaluation::new(
+        Type::Builtin(BuiltinType::Boolean),
+        true,
+        error,
+        Values::Unlisted(Unlisted::any()),
+    )
 }
 
 /// `value op ANY/ALL (operand)` for an operand written neither as a list nor
@@ -820,34 +873,37 @@ fn unknown_outcome(error: bool) -> Evaluation {
 /// refuses an operand of another type.
 fn array_operand<D: EvalDialect, C: Context>(
     state: &State<'_, D, C>,
-    value: &Evaluation,
+    value: &Evaluation<C::Type>,
     op: &BinaryOperator,
-    operand: Evaluation,
+    operand: Evaluation<C::Type>,
     is_any: bool,
-) -> Evaluation {
-    let operand = if *operand.ty() == ScalarType::UnknownLiteral {
-        let element = if *value.ty() == ScalarType::UnknownLiteral {
-            ArrayElement::Text(TextRules::DEFAULT)
+) -> Evaluation<C::Type> {
+    let operand = if operand.scalar(state.context) == ScalarType::UnknownLiteral {
+        let element = if value.scalar(state.context) == ScalarType::UnknownLiteral {
+            Some(Type::Builtin(BuiltinType::Text))
         } else {
-            ArrayElement::of(value.ty())
+            value.ty().cloned()
         };
-        super::fold::reinterpret_unknown(operand, &ScalarType::Array(element))
+        let array = element.and_then(|element| element.array(state.context));
+        super::fold::reinterpret_unknown(operand, array.as_ref(), state.context)
     } else {
         operand
     };
     let mut error = value.may_raise() || operand.may_raise();
-    let ScalarType::Array(element) = operand.ty() else {
+    let Some(element) = operand.ty().and_then(|ty| ty.element(state.context)) else {
         // An unmodelled type may be an array, and no other type is.
-        let array = matches!(operand.ty(), ScalarType::Other(_) | ScalarType::Unknown);
+        let array =
+            matches!(operand.scalar(state.context), ScalarType::Other | ScalarType::Unknown);
         return unknown_outcome(error || !array);
     };
     if operand.is_impossible() {
-        return Evaluation::impossible(ScalarType::Boolean);
+        return Evaluation::impossible(Type::Builtin(BuiltinType::Boolean));
     }
     let Values::Listed(arrays) = operand.values() else {
         // The element type still decides whether the comparison exists.
         let members =
-            Evaluation::new(element.scalar(), true, false, Values::Unlisted(Unlisted::any()));
+            Evaluation::new(element.clone(), true, false, Values::Unlisted(Unlisted::any()))
+                .with_collation(operand.collation());
         let refused = comparison_evals(state, value.clone(), op, members).error;
         return unknown_outcome(error || refused);
     };
@@ -856,7 +912,7 @@ fn array_operand<D: EvalDialect, C: Context>(
     for datum in arrays {
         let PgValue::Array(array) = datum else { continue };
         let (array_outcomes, refused) =
-            array_outcomes(state, value, op, array, element.scalar(), is_any);
+            array_outcomes(state, value, op, array, &element, operand.collation(), is_any);
         outcomes = outcomes.union(array_outcomes);
         error |= refused;
     }
@@ -867,20 +923,24 @@ fn array_operand<D: EvalDialect, C: Context>(
 /// `element` type, and whether the comparison may raise.
 fn array_outcomes<D: EvalDialect, C: Context>(
     state: &State<'_, D, C>,
-    value: &Evaluation,
+    value: &Evaluation<C::Type>,
     op: &BinaryOperator,
     array: &PgArray,
-    element: ScalarType,
+    element: &Type<C::Type>,
+    collation: TextRules,
     is_any: bool,
 ) -> (Outcomes, bool) {
     let (values, null) = support::array_members(array);
     let nonempty = !values.is_empty();
-    let set = Evaluation::new(element.clone(), null, false, Values::Listed(values));
+    let set = Evaluation::new(element.clone(), null, false, Values::Listed(values))
+        .with_collation(collation);
     let mut cmp = comparison_evals(state, value.clone(), op, set);
     if !nonempty {
         // With no member to compare, an unlisted one still types the
         // operator.
-        let member = Evaluation::new(element, true, false, Values::Unlisted(Unlisted::any()));
+        let member =
+            Evaluation::new(element.clone(), true, false, Values::Unlisted(Unlisted::any()))
+                .with_collation(collation);
         cmp.error |= comparison_evals(state, value.clone(), op, member).error;
     }
     let members = Members {
@@ -958,6 +1018,33 @@ struct Members {
     null_only: bool,
 }
 
+impl Members {
+    /// The member presence permitted by a subquery's rows and column.
+    fn subquery<Handle: Clone + Ord + Debug>(column: &Evaluation<Handle>, rows: Rows) -> Self {
+        let rows_present = rows.one || rows.many;
+        let empty = if rows.none {
+            if rows_present { Presence::Sometimes } else { Presence::Always }
+        } else {
+            Presence::Never
+        };
+        // A row set may leave out the `NULL` rows a column may hold, or
+        // hold nothing else.
+        let null = if column.is_always_null() {
+            Presence::Always
+        } else if column.may_be_null() {
+            Presence::Sometimes
+        } else {
+            Presence::Never
+        };
+        Self {
+            nonempty: !column.values().is_empty(),
+            null,
+            empty,
+            null_only: rows_present && column.may_be_null(),
+        }
+    }
+}
+
 /// How often a fact about an `ANY`/`ALL` operand's members holds across the
 /// rows the condition is read on.
 enum Presence {
@@ -970,41 +1057,53 @@ enum Presence {
 }
 
 /// A subquery operand of `IN` or `ANY`/`ALL` compared with the left value.
-struct SubqueryOperand {
+struct SubqueryOperand<Handle> {
     /// The comparison, read over any subset of the column's values, as the
     /// subquery's rows may hold any of them.
     compared: Compared,
     /// The values the subquery's only column may hold.
-    column: Evaluation,
+    column: Evaluation<Handle>,
     /// The row counts the subquery may return.
     rows: Rows,
 }
 
-/// `value`, the reading of `operand`, compared by `op` with a subquery's
-/// only column. `Err` holds the whole condition when the subquery projects
-/// no known column or a number of them other than one.
+/// A subquery comparison's operand or determined condition.
+enum SubqueryComparison<Handle> {
+    Operand(SubqueryOperand<Handle>),
+    Condition(Evaluation<Handle>),
+}
+
+/// `value`, the reading of `operand`, compared by `op` with a subquery's only
+/// column.
 fn subquery_comparison<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
-    value: Evaluation,
+    value: Evaluation<C::Type>,
     op: &BinaryOperator,
     subquery: &Query,
     operand: &Expr,
-) -> Result<Result<SubqueryOperand, Evaluation>, C::Error> {
+) -> Result<SubqueryComparison<C::Type>, C::Error> {
     let qe = state.context.query(subquery, state.guarantees)?;
     // A `ROW(...)` call the dialect does not read may be a row of any width.
     let columns = qe.columns.filter(|columns| columns.len() == 1 || !support::is_row_call(operand));
     let Some(columns) = columns else {
         let error = value.may_raise() || qe.error;
         let unknown = Values::Unlisted(Unlisted::any());
-        return Ok(Err(Evaluation::new(ScalarType::Boolean, true, error, unknown)));
+        return Ok(SubqueryComparison::Condition(Evaluation::new(
+            Type::Builtin(BuiltinType::Boolean),
+            true,
+            error,
+            unknown,
+        )));
     };
-    let Ok([column]) = <[Evaluation; 1]>::try_from(columns) else {
-        return Ok(Err(Evaluation::raising(ScalarType::Boolean)));
+    let Ok([column]) = <[Evaluation<C::Type>; 1]>::try_from(columns) else {
+        return Ok(SubqueryComparison::Condition(Evaluation::raising(Type::Builtin(
+            BuiltinType::Boolean,
+        ))));
     };
     let mut compared = comparison_evals(state, value, op, column.clone());
     compared.rows = compared.rows.over_subsets();
     compared.error |= qe.error;
-    Ok(Ok(SubqueryOperand { compared, column, rows: qe.rows }))
+    Ok(SubqueryComparison::Operand(SubqueryOperand { compared, column, rows: qe.rows }))
 }
 
 /// `(field, ...) op ANY (subquery)`, or `op ALL` when `is_any` is unset,
@@ -1015,22 +1114,22 @@ fn row_subquery<D: EvalDialect, C: Context>(
     op: &BinaryOperator,
     subquery: &Query,
     is_any: bool,
-) -> Result<Evaluation, C::Error> {
+) -> Result<Evaluation<C::Type>, C::Error> {
     let mut values = Vec::with_capacity(fields.len());
     for field in fields {
         values.push(forward(state, field)?);
     }
     if values.iter().any(Evaluation::is_impossible) {
-        return Ok(Evaluation::impossible(ScalarType::Boolean));
+        return Ok(Evaluation::impossible(Type::Builtin(BuiltinType::Boolean)));
     }
     let qe = state.context.query(subquery, state.guarantees)?;
     let Some(columns) = qe.columns else {
         let error = qe.error || values.iter().any(Evaluation::may_raise);
         let unknown = Values::Unlisted(Unlisted::any());
-        return Ok(Evaluation::new(ScalarType::Boolean, true, error, unknown));
+        return Ok(Evaluation::new(Type::Builtin(BuiltinType::Boolean), true, error, unknown));
     };
     if columns.len() != values.len() {
-        return Ok(Evaluation::raising(ScalarType::Boolean));
+        return Ok(Evaluation::raising(Type::Builtin(BuiltinType::Boolean)));
     }
     let mut row = match op {
         BinaryOperator::Eq => Outcomes::TRUE,
@@ -1070,7 +1169,7 @@ pub(super) fn exists<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     subquery: &Query,
     negated: bool,
-) -> Result<Evaluation, C::Error> {
+) -> Result<Evaluation<C::Type>, C::Error> {
     let qe = state.context.query(subquery, state.guarantees)?;
     let o = Outcomes { truth: qe.rows.one || qe.rows.many, falsity: qe.rows.none, null: false };
     let o = if negated { support::not_outcomes(o) } else { o };
@@ -1081,29 +1180,29 @@ pub(super) fn exists<D: EvalDialect, C: Context>(
 pub(super) fn scalar_subquery<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     query: &Query,
-) -> Result<Evaluation, C::Error> {
+) -> Result<Evaluation<C::Type>, C::Error> {
     let qe = state.context.query(query, state.guarantees)?;
     let Some(column) = qe.columns.as_ref().and_then(|columns| columns.first()) else {
-        return Ok(Evaluation::unknown(ScalarType::Unknown).with_error(qe.error || qe.rows.many));
+        return Ok(Evaluation::unknown(None).with_error(qe.error || qe.rows.many));
     };
     // PostgreSQL raises when a scalar subquery yields more than one row.
     let error = qe.error || qe.rows.many;
     let evaluation = if qe.rows.many {
         Evaluation::new(
-            column.ty().clone(),
+            column.ty().cloned(),
             column.may_be_null() || qe.rows.none,
             error,
             Values::Unlisted(Unlisted::any()),
         )
     } else {
         Evaluation::new(
-            column.ty().clone(),
+            column.ty().cloned(),
             column.may_be_null() || qe.rows.none,
             error,
             column.values().clone(),
         )
     };
-    Ok(evaluation)
+    Ok(evaluation.with_collation(column.collation()))
 }
 
 /// The forward evaluation of `x IS NULL`.
@@ -1111,7 +1210,7 @@ pub(super) fn is_null<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     expr: &Expr,
     negated: bool,
-) -> Result<Evaluation, C::Error> {
+) -> Result<Evaluation<C::Type>, C::Error> {
     let inner = forward(state, expr)?;
     Ok(null_test(&inner, negated))
 }
@@ -1121,13 +1220,16 @@ pub(super) fn is_unknown<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     expr: &Expr,
     negated: bool,
-) -> Result<Evaluation, C::Error> {
-    let inner = support::as_condition(forward(state, expr)?);
+) -> Result<Evaluation<C::Type>, C::Error> {
+    let inner = support::as_condition(forward(state, expr)?, state.context);
     Ok(null_test(&inner, negated))
 }
 
 /// The outcomes of `inner IS [NOT] NULL`.
-fn null_test(inner: &Evaluation, negated: bool) -> Evaluation {
+fn null_test<Handle: Clone + Ord + Debug>(
+    inner: &Evaluation<Handle>,
+    negated: bool,
+) -> Evaluation<Handle> {
     let o =
         Outcomes { truth: inner.may_be_null(), falsity: !inner.values().is_empty(), null: false };
     let o = if negated { support::not_outcomes(o) } else { o };
@@ -1140,8 +1242,8 @@ pub(super) fn is_true_false<D: EvalDialect, C: Context>(
     expr: &Expr,
     is_true: bool,
     negated: bool,
-) -> Result<Evaluation, C::Error> {
-    let inner = support::as_condition(forward(state, expr)?);
+) -> Result<Evaluation<C::Type>, C::Error> {
+    let inner = support::as_condition(forward(state, expr)?, state.context);
     // A `NULL` operand reads false from `IS TRUE` and `IS FALSE`, so the
     // `NULL` possibility sits on the outcome the test rejects.
     let (truth, falsity) = if is_true {
@@ -1163,11 +1265,11 @@ pub(super) fn is_distinct<D: EvalDialect, C: Context>(
     left: &Expr,
     right: &Expr,
     negated: bool,
-) -> Result<Evaluation, C::Error> {
+) -> Result<Evaluation<C::Type>, C::Error> {
     let left = forward(state, left)?;
     let right = forward(state, right)?;
     if left.is_impossible() || right.is_impossible() {
-        return Ok(Evaluation::impossible(ScalarType::Boolean));
+        return Ok(Evaluation::impossible(Type::Builtin(BuiltinType::Boolean)));
     }
     let (left_null, left_values) = (left.may_be_null(), !left.values().is_empty());
     let (right_null, right_values) = (right.may_be_null(), !right.values().is_empty());
@@ -1191,38 +1293,39 @@ mod tests {
     use alloc::collections::BTreeSet;
     use core::ops::Bound;
 
-    use sql_values::postgres::{IntegerType, PgNumeric, PgValue};
+    use sql_values::postgres::{BuiltinType, PgNumeric, PgValue};
     use sqlparser::ast::{Expr, Function, FunctionArguments, ObjectName, ObjectNamePart};
 
     use crate::{
         context::{Builtin, Callee, CalleeKind, NullInput, NullResult, Rows, Volatility},
         domain::{Evaluation, Interval, Unlisted, Values},
-        scalar::{ScalarType, TextRules},
+        scalar::{ScalarType, TextRules, Type},
         test_context::{ColumnContext, builtin_callee, parse, read},
     };
 
     fn int(value: i64) -> Evaluation {
-        Evaluation::known(PgValue::Integer(value), ScalarType::Integer(IntegerType::Integer))
+        Evaluation::known(PgValue::Integer(value), Some(Type::Builtin(BuiltinType::Integer)))
     }
 
     fn num(value: &str) -> Evaluation {
         Evaluation::known(
             PgValue::Numeric(PgNumeric::parse(value).expect("a numeric literal")),
-            ScalarType::Numeric,
+            Some(Type::Builtin(BuiltinType::Numeric(None))),
         )
     }
 
     fn text(value: &str) -> Evaluation {
-        Evaluation::known(PgValue::Text(value.to_string()), ScalarType::Text(TextRules::DEFAULT))
+        Evaluation::known(PgValue::Text(value.to_string()), Some(Type::Builtin(BuiltinType::Text)))
     }
 
     fn byte_text(value: &str) -> Evaluation {
-        Evaluation::known(PgValue::Text(value.to_string()), ScalarType::Text(TextRules::C))
+        Evaluation::known(PgValue::Text(value.to_string()), Type::Builtin(BuiltinType::Text))
+            .with_collation(TextRules::C)
     }
 
     fn text_len(low: Bound<u64>, high: Bound<u64>) -> Evaluation {
         Evaluation::new(
-            ScalarType::Text(TextRules::DEFAULT),
+            Some(Type::Builtin(BuiltinType::Text)),
             true,
             false,
             Values::Unlisted(Unlisted {
@@ -1235,7 +1338,7 @@ mod tests {
 
     fn mixed_untyped() -> Evaluation {
         Evaluation::new(
-            ScalarType::UnknownLiteral,
+            Some(Type::Builtin(BuiltinType::Unknown)),
             false,
             false,
             Values::Listed(BTreeSet::from([PgValue::Integer(1), PgValue::Text("ab".to_string())])),
@@ -1244,7 +1347,7 @@ mod tests {
 
     fn int_col() -> Evaluation {
         Evaluation::new(
-            ScalarType::Integer(IntegerType::Integer),
+            Some(Type::Builtin(BuiltinType::Integer)),
             true,
             false,
             Values::Unlisted(Unlisted::any()),
@@ -1256,7 +1359,7 @@ mod tests {
         null_input: NullInput,
         null_result: NullResult,
         kind: CalleeKind,
-        returns: ScalarType,
+        returns: Option<Type>,
     ) -> Callee {
         Callee {
             builtin,
@@ -1272,22 +1375,23 @@ mod tests {
         }
     }
 
-    fn int4() -> ScalarType {
-        ScalarType::Integer(IntegerType::Integer)
+    fn int4() -> Type {
+        Type::Builtin(BuiltinType::Integer)
     }
 
-    fn int8() -> ScalarType {
-        ScalarType::Integer(IntegerType::Bigint)
+    fn int8() -> Type {
+        Type::Builtin(BuiltinType::Bigint)
     }
 
-    fn default_text() -> ScalarType {
-        ScalarType::Text(TextRules::DEFAULT)
+    fn default_text() -> Type {
+        Type::Builtin(BuiltinType::Text)
     }
 
     /// `count` counts from zero and is never `NULL`.
     #[test]
     fn count_counts_from_zero_and_is_never_null() {
-        let folded = super::fold_builtin(Builtin::Count, &[], int8()).expect("the builtin folds");
+        let folded = super::fold_builtin(Builtin::Count, &[], Some(int8()), &ColumnContext::new())
+            .expect("the builtin folds");
         assert!(!folded.may_be_null());
         assert!(!folded.may_raise());
         assert!(folded.may_be(&PgValue::Integer(0)));
@@ -1297,27 +1401,31 @@ mod tests {
     #[test]
     fn length_counts_characters_and_octet_length_bytes() {
         let characters =
-            super::fold_length(&[byte_text("héllo")], int4(), false).expect("the builtin folds");
+            super::fold_length(&[byte_text("héllo")], Some(int4()), false, &ColumnContext::new())
+                .expect("the builtin folds");
         assert_eq!(characters.constant(), Some(&PgValue::Integer(5)));
         let bytes =
-            super::fold_length(&[byte_text("héllo")], int4(), true).expect("the builtin folds");
+            super::fold_length(&[byte_text("héllo")], Some(int4()), true, &ColumnContext::new())
+                .expect("the builtin folds");
         assert_eq!(bytes.constant(), Some(&PgValue::Integer(6)));
     }
 
     /// `length` of a non-text argument stays unknown.
     #[test]
     fn length_of_a_non_text_argument_is_unknown() {
-        assert!(super::fold_length(&[int(5)], int4(), false).is_none());
+        assert!(
+            super::fold_length(&[int(5)], Some(int4()), false, &ColumnContext::new()).is_none()
+        );
     }
 
     /// `lower` and `upper` fold a byte-order constant.
     #[test]
     fn lower_and_upper_fold_a_byte_order_constant() {
-        let lower =
-            super::fold_case(Builtin::Lower, &[byte_text("aBc")]).expect("the builtin folds");
+        let lower = super::fold_case(Builtin::Lower, &[byte_text("aBc")], &ColumnContext::new())
+            .expect("the builtin folds");
         assert_eq!(lower.constant(), Some(&PgValue::Text("abc".to_string())));
-        let upper =
-            super::fold_case(Builtin::Upper, &[byte_text("aBc")]).expect("the builtin folds");
+        let upper = super::fold_case(Builtin::Upper, &[byte_text("aBc")], &ColumnContext::new())
+            .expect("the builtin folds");
         assert_eq!(upper.constant(), Some(&PgValue::Text("ABC".to_string())));
     }
 
@@ -1325,11 +1433,15 @@ mod tests {
     /// `None`.
     #[test]
     fn lower_of_a_non_foldable_argument_is_none() {
-        assert!(super::fold_case(Builtin::Lower, &[int(5)]).is_none());
-        assert!(super::fold_case(Builtin::Lower, &[text("aBc")]).is_none());
+        assert!(super::fold_case(Builtin::Lower, &[int(5)], &ColumnContext::new()).is_none());
+        assert!(super::fold_case(Builtin::Lower, &[text("aBc")], &ColumnContext::new()).is_none());
         assert!(
-            super::fold_case(Builtin::Lower, &[text_len(Bound::Unbounded, Bound::Unbounded)])
-                .is_none()
+            super::fold_case(
+                Builtin::Lower,
+                &[text_len(Bound::Unbounded, Bound::Unbounded)],
+                &ColumnContext::new()
+            )
+            .is_none()
         );
     }
 
@@ -1355,12 +1467,18 @@ mod tests {
     /// `abs` of a listed value, taking the absolute value.
     #[test]
     fn abs_of_a_listed_value_is_its_absolute_value() {
-        let negative = super::fold_abs(&[int(-5)], int8()).expect("the builtin folds");
+        let negative = super::fold_abs(&[int(-5)], Some(int8()), &ColumnContext::new())
+            .expect("the builtin folds");
         assert_eq!(negative.constant(), Some(&PgValue::Integer(5)));
-        let positive = super::fold_abs(&[int(5)], int8()).expect("the builtin folds");
+        let positive = super::fold_abs(&[int(5)], Some(int8()), &ColumnContext::new())
+            .expect("the builtin folds");
         assert_eq!(positive.constant(), Some(&PgValue::Integer(5)));
-        let numeric =
-            super::fold_abs(&[num("-1.5")], ScalarType::Numeric).expect("the builtin folds");
+        let numeric = super::fold_abs(
+            &[num("-1.5")],
+            Some(Type::Builtin(BuiltinType::Numeric(None))),
+            &ColumnContext::new(),
+        )
+        .expect("the builtin folds");
         assert_eq!(
             numeric.constant(),
             Some(&PgValue::Numeric(PgNumeric::parse("1.5").expect("a number")))
@@ -1371,29 +1489,39 @@ mod tests {
     #[test]
     fn abs_of_the_minimum_raises() {
         let minimum =
-            Evaluation::known(PgValue::Integer(i64::MIN), ScalarType::Integer(IntegerType::Bigint));
-        let folded = super::fold_abs(&[minimum], int8()).expect("the builtin folds");
+            Evaluation::known(PgValue::Integer(i64::MIN), Some(Type::Builtin(BuiltinType::Bigint)));
+        let folded = super::fold_abs(&[minimum], Some(int8()), &ColumnContext::new())
+            .expect("the builtin folds");
         assert!(folded.always_raises());
         // The `int4` minimum raises as well
         let minimum = Evaluation::known(
             PgValue::Integer(i64::from(i32::MIN)),
-            ScalarType::Integer(IntegerType::Integer),
+            Some(Type::Builtin(BuiltinType::Integer)),
         );
-        let folded = super::fold_abs(&[minimum], int4()).expect("the builtin folds");
+        let folded = super::fold_abs(&[minimum], Some(int4()), &ColumnContext::new())
+            .expect("the builtin folds");
         assert!(folded.always_raises());
         // So does the `smallint` minimum
         let minimum = Evaluation::known(
             PgValue::Integer(i64::from(i16::MIN)),
-            ScalarType::Integer(IntegerType::Smallint),
+            Some(Type::Builtin(BuiltinType::Smallint)),
         );
-        let folded = super::fold_abs(&[minimum], int4()).expect("the builtin folds");
+        let folded = super::fold_abs(&[minimum], Some(int4()), &ColumnContext::new())
+            .expect("the builtin folds");
         assert!(folded.always_raises());
     }
 
     /// `abs` of a non-numeric constant is `None`.
     #[test]
     fn abs_of_a_non_numeric_value_is_none() {
-        assert!(super::fold_abs(&[text("x")], ScalarType::Numeric).is_none());
+        assert!(
+            super::fold_abs(
+                &[text("x")],
+                Some(Type::Builtin(BuiltinType::Numeric(None))),
+                &ColumnContext::new()
+            )
+            .is_none()
+        );
     }
 
     /// `concat` joins the constant arguments.
@@ -1406,11 +1534,12 @@ mod tests {
     /// `concat_ws` joins the constant parts with the separator.
     #[test]
     fn concat_ws_joins_the_constant_parts() {
-        let joined = super::fold_concat_ws(&[text(","), text("a"), text("b")], default_text())
-            .expect("the builtin folds");
+        let joined =
+            super::fold_concat_ws(&[text(","), text("a"), text("b")], Some(default_text()))
+                .expect("the builtin folds");
         assert_eq!(joined.constant(), Some(&PgValue::Text("a,b".to_string())));
         // An empty first part still takes the separator after it.
-        let joined = super::fold_concat_ws(&[text(","), text(""), text("a")], default_text())
+        let joined = super::fold_concat_ws(&[text(","), text(""), text("a")], Some(default_text()))
             .expect("the builtin folds");
         assert_eq!(joined.constant(), Some(&PgValue::Text(",a".to_string())));
     }
@@ -1418,13 +1547,15 @@ mod tests {
     /// `concat_ws` with a `NULL` separator is `NULL`, skipping `NULL` parts.
     #[test]
     fn concat_ws_with_a_null_separator_or_part() {
-        let result =
-            super::fold_concat_ws(&[Evaluation::null(default_text()), text("a")], default_text())
-                .expect("the builtin folds");
+        let result = super::fold_concat_ws(
+            &[Evaluation::null(Some(default_text())), text("a")],
+            Some(default_text()),
+        )
+        .expect("the builtin folds");
         assert!(result.is_always_null());
         let result = super::fold_concat_ws(
-            &[text(","), text("a"), Evaluation::null(default_text())],
-            default_text(),
+            &[text(","), text("a"), Evaluation::null(Some(default_text()))],
+            Some(default_text()),
         )
         .expect("the builtin folds");
         assert_eq!(result.constant(), Some(&PgValue::Text("a".to_string())));
@@ -1436,7 +1567,7 @@ mod tests {
         assert!(
             super::fold_concat_ws(
                 &[text_len(Bound::Unbounded, Bound::Unbounded), text("a")],
-                default_text(),
+                Some(default_text()),
             )
             .is_none()
         );
@@ -1445,9 +1576,12 @@ mod tests {
     /// `argument_type` needs exactly one argument.
     #[test]
     fn argument_type_needs_exactly_one_argument() {
-        assert!(super::argument_type(&[]).is_none());
-        assert!(super::argument_type(&[int(1), int(2)]).is_none());
-        assert_eq!(super::argument_type(&[text("x")]), Some(default_text()));
+        assert!(super::argument_type(&[], &ColumnContext::new()).is_none());
+        assert!(super::argument_type(&[int(1), int(2)], &ColumnContext::new()).is_none());
+        assert_eq!(
+            super::argument_type(&[text("x")], &ColumnContext::new()),
+            Some(ScalarType::Text(TextRules::DEFAULT))
+        );
     }
 
     /// `length` of a column bounds the count by the column's length interval.
@@ -1455,7 +1589,7 @@ mod tests {
     fn length_of_a_column_bounds_the_count() {
         let bounded = super::length_interval(
             &text_len(Bound::Included(2), Bound::Included(5)),
-            int4(),
+            Some(int4()),
             false,
         )
         .expect("the interval folds");
@@ -1467,22 +1601,31 @@ mod tests {
     /// `length` handles unbounded, excluded and open-top length bounds.
     #[test]
     fn length_handles_the_various_length_bounds() {
-        assert!(super::length_interval(&mixed_untyped(), int4(), false).is_some());
+        assert!(super::length_interval(&mixed_untyped(), Some(int4()), false).is_some());
         // A set holding no text bounds no length.
-        let numbers = Evaluation::known(PgValue::Integer(1), ScalarType::UnknownLiteral);
-        assert!(super::length_interval(&numbers, int4(), false).is_some());
+        let numbers =
+            Evaluation::known(PgValue::Integer(1), Some(Type::Builtin(BuiltinType::Unknown)));
+        assert!(super::length_interval(&numbers, Some(int4()), false).is_some());
         assert!(
-            super::length_interval(&text_len(Bound::Excluded(5), Bound::Unbounded), int4(), false)
-                .is_some()
+            super::length_interval(
+                &text_len(Bound::Excluded(5), Bound::Unbounded),
+                Some(int4()),
+                false
+            )
+            .is_some()
         );
         assert!(
-            super::length_interval(&text_len(Bound::Included(0), Bound::Unbounded), int4(), true)
-                .is_some()
+            super::length_interval(
+                &text_len(Bound::Included(0), Bound::Unbounded),
+                Some(int4()),
+                true
+            )
+            .is_some()
         );
         assert!(
             super::length_interval(
                 &text_len(Bound::Included(0), Bound::Excluded(10)),
-                int4(),
+                Some(int4()),
                 false
             )
             .is_some()
@@ -1523,12 +1666,12 @@ mod tests {
                 NullInput::Strict,
                 NullResult::OnlyOnNullInput,
                 CalleeKind::Aggregate,
-                int8(),
+                Some(int8()),
             ),
         );
         let evaluation = read(context, "count(*)");
         assert!(!evaluation.may_be_null());
-        assert_eq!(*evaluation.ty(), int8());
+        assert_eq!(evaluation.ty().cloned(), Some(int8()));
     }
 
     /// `count` of a column counts from zero.
@@ -1536,7 +1679,7 @@ mod tests {
     fn count_of_a_column_counts_from_zero() {
         let context = ColumnContext::new()
             .with_column("id", int_col())
-            .with_callee("count", builtin_callee(Builtin::Count, int8()));
+            .with_callee("count", builtin_callee(Builtin::Count, Some(int8())));
         let evaluation = read(context, "count(id)");
         assert!(!evaluation.may_be_null());
         assert!(evaluation.may_be(&PgValue::Integer(0)));
@@ -1550,7 +1693,7 @@ mod tests {
             NullInput::CalledOnNull(vec![0]),
             NullResult::AnyInput,
             CalleeKind::Normal,
-            int4(),
+            Some(int4()),
         );
         let context = ColumnContext::new().with_callee("foo", Callee { error: false, ..callee });
         let evaluation = read(context, "foo(NULL)");
@@ -1562,7 +1705,7 @@ mod tests {
     #[test]
     fn a_null_only_on_null_input_call_over_non_null_arguments_is_never_null() {
         let only_on_null_input = |null_input| {
-            callee(None, null_input, NullResult::OnlyOnNullInput, CalleeKind::Normal, int4())
+            callee(None, null_input, NullResult::OnlyOnNullInput, CalleeKind::Normal, Some(int4()))
         };
         let context = || {
             ColumnContext::new()
@@ -1586,7 +1729,7 @@ mod tests {
                 NullInput::CalledOnNull(vec![1]),
                 NullResult::OnlyOnNullInput,
                 CalleeKind::Normal,
-                int4(),
+                Some(int4()),
             ),
         );
         assert!(read(context, "f(1)").may_be_null());
@@ -1598,7 +1741,7 @@ mod tests {
     fn an_any_input_call_over_non_null_arguments_may_be_null() {
         let context = ColumnContext::new().with_callee(
             "now",
-            callee(None, NullInput::Strict, NullResult::AnyInput, CalleeKind::Normal, int4()),
+            callee(None, NullInput::Strict, NullResult::AnyInput, CalleeKind::Normal, Some(int4())),
         );
         assert!(read(context, "now() IS NULL").may_be_true());
     }
@@ -1606,9 +1749,10 @@ mod tests {
     /// A strict call over a `NULL` argument is nullable but not forced `NULL`.
     #[test]
     fn a_strict_call_over_a_nullable_argument_is_nullable() {
-        let context = ColumnContext::new()
-            .with_column("id", int_col())
-            .with_callee("abs", builtin_callee(Builtin::Abs, ScalarType::Numeric));
+        let context = ColumnContext::new().with_column("id", int_col()).with_callee(
+            "abs",
+            builtin_callee(Builtin::Abs, Some(Type::Builtin(BuiltinType::Numeric(None)))),
+        );
         let evaluation = read(context, "abs(id)");
         assert!(evaluation.may_be_null());
         assert!(!evaluation.is_always_null());
@@ -1621,7 +1765,13 @@ mod tests {
             .with_column("id", int_col())
             .with_callee(
                 "foo",
-                callee(None, NullInput::Strict, NullResult::AnyInput, CalleeKind::Normal, int4()),
+                callee(
+                    None,
+                    NullInput::Strict,
+                    NullResult::AnyInput,
+                    CalleeKind::Normal,
+                    Some(int4()),
+                ),
             )
             .with_body(0, int(7));
         let evaluation = read(context, "foo(id)");
@@ -1635,7 +1785,13 @@ mod tests {
         let declared = |error| {
             Callee {
                 error,
-                ..callee(None, NullInput::Strict, NullResult::AnyInput, CalleeKind::Normal, int4())
+                ..callee(
+                    None,
+                    NullInput::Strict,
+                    NullResult::AnyInput,
+                    CalleeKind::Normal,
+                    Some(int4()),
+                )
             }
         };
         let read_f = |callees: Vec<Callee>, sql| {
@@ -1663,18 +1819,18 @@ mod tests {
         // A builtin raises only where its fold does.
         let context = ColumnContext::new()
             .with_column("note", text_len(Bound::Unbounded, Bound::Unbounded))
-            .with_callee("lower", builtin_callee(Builtin::Lower, default_text()));
+            .with_callee("lower", builtin_callee(Builtin::Lower, Some(default_text())));
         assert!(!read(context, "lower(note)").may_raise());
     }
 
     /// The `length` and `octet_length` folds reach their builtin arms.
     #[test]
     fn length_and_octet_length_calls_fold() {
-        let context =
-            ColumnContext::new().with_callee("length", builtin_callee(Builtin::Length, int4()));
+        let context = ColumnContext::new()
+            .with_callee("length", builtin_callee(Builtin::Length, Some(int4())));
         assert_eq!(read(context, "length('ab')").constant(), Some(&PgValue::Integer(2)));
         let context = ColumnContext::new()
-            .with_callee("octet_length", builtin_callee(Builtin::OctetLength, int4()));
+            .with_callee("octet_length", builtin_callee(Builtin::OctetLength, Some(int4())));
         assert_eq!(read(context, "octet_length('héllo')").constant(), Some(&PgValue::Integer(6)));
     }
 
@@ -1682,31 +1838,35 @@ mod tests {
     #[test]
     fn the_builtin_calls_reach_their_fold_arms() {
         let context = ColumnContext::new()
-            .with_callee("lower", builtin_callee(Builtin::Lower, default_text()));
-        assert_eq!(*read(context, "lower('abc')").ty(), default_text());
+            .with_callee("lower", builtin_callee(Builtin::Lower, Some(default_text())));
+        assert_eq!(read(context, "lower('abc')").ty().cloned(), Some(default_text()));
         let context = ColumnContext::new()
-            .with_callee("upper", builtin_callee(Builtin::Upper, default_text()));
-        assert_eq!(*read(context, "upper('abc')").ty(), default_text());
+            .with_callee("upper", builtin_callee(Builtin::Upper, Some(default_text())));
+        assert_eq!(read(context, "upper('abc')").ty().cloned(), Some(default_text()));
         let context = ColumnContext::new()
-            .with_callee("btrim", builtin_callee(Builtin::Btrim, default_text()));
+            .with_callee("btrim", builtin_callee(Builtin::Btrim, Some(default_text())));
         assert_eq!(
             read(context, "btrim('  hi  ')").constant(),
             Some(&PgValue::Text("hi".to_string()))
         );
-        let context = ColumnContext::new()
-            .with_callee("abs", builtin_callee(Builtin::Abs, ScalarType::Numeric));
+        let context = ColumnContext::new().with_callee(
+            "abs",
+            builtin_callee(Builtin::Abs, Some(Type::Builtin(BuiltinType::Numeric(None)))),
+        );
         assert_eq!(read(context, "abs(-5)").constant(), Some(&PgValue::Integer(5)));
-        let context = ColumnContext::new()
-            .with_callee("abs", builtin_callee(Builtin::Abs, ScalarType::Numeric));
+        let context = ColumnContext::new().with_callee(
+            "abs",
+            builtin_callee(Builtin::Abs, Some(Type::Builtin(BuiltinType::Numeric(None)))),
+        );
         assert!(read(context, "abs((-32768)::smallint)").always_raises());
         let context = ColumnContext::new()
-            .with_callee("concat", builtin_callee(Builtin::Concat, default_text()));
+            .with_callee("concat", builtin_callee(Builtin::Concat, Some(default_text())));
         assert_eq!(
             read(context, "concat('a', 'b')").constant(),
             Some(&PgValue::Text("ab".to_string()))
         );
         let context = ColumnContext::new()
-            .with_callee("concat_ws", builtin_callee(Builtin::ConcatWs, default_text()));
+            .with_callee("concat_ws", builtin_callee(Builtin::ConcatWs, Some(default_text())));
         assert_eq!(
             read(context, "concat_ws(',', 'a', 'b')").constant(),
             Some(&PgValue::Text("a,b".to_string()))
@@ -1759,7 +1919,7 @@ mod tests {
     #[test]
     fn a_case_of_untyped_nulls_resolves_to_text() {
         let evaluation = read(ColumnContext::new(), "CASE WHEN true THEN NULL END");
-        assert_eq!(*evaluation.ty(), default_text());
+        assert_eq!(evaluation.ty().cloned(), Some(default_text()));
         let tested =
             read(ColumnContext::new(), "(CASE WHEN true THEN NULL ELSE NULL END) IS UNKNOWN");
         assert!(tested.may_raise());
@@ -1823,7 +1983,7 @@ mod tests {
 
     fn int_not_null() -> Evaluation {
         Evaluation::new(
-            ScalarType::Integer(IntegerType::Integer),
+            Some(Type::Builtin(BuiltinType::Integer)),
             false,
             false,
             Values::Unlisted(Unlisted::any()),
@@ -1895,7 +2055,8 @@ mod tests {
         assert!(raises(vec![int_not_null()], "(o, k) IN (SELECT * FROM t)"));
         assert!(raises(vec![int_not_null(); 3], "(o, k) = ANY (SELECT * FROM t)"));
         assert!(raises(vec![int_not_null(); 2], "o IN (SELECT * FROM t)"));
-        let boolean = Evaluation::known(PgValue::Boolean(true), ScalarType::Boolean);
+        let boolean =
+            Evaluation::known(PgValue::Boolean(true), Some(Type::Builtin(BuiltinType::Boolean)));
         let context = row_context(Rows::ONE, vec![int_not_null(), boolean]);
         assert!(read(context, "(o, k) IN (SELECT * FROM t)").may_raise());
     }
@@ -1954,8 +2115,8 @@ mod tests {
     /// `IN` of an impossible value is impossible.
     #[test]
     fn in_of_an_impossible_value_is_impossible() {
-        let context =
-            ColumnContext::new().with_column("x", Evaluation::impossible(ScalarType::Boolean));
+        let context = ColumnContext::new()
+            .with_column("x", Evaluation::impossible(Some(Type::Builtin(BuiltinType::Boolean))));
         let evaluation = read(context, "x IN (1, 2)");
         assert!(evaluation.is_impossible());
     }
@@ -1996,8 +2157,8 @@ mod tests {
     /// `LIKE` of an impossible value is impossible.
     #[test]
     fn like_of_an_impossible_value_is_impossible() {
-        let context =
-            ColumnContext::new().with_column("x", Evaluation::impossible(ScalarType::Boolean));
+        let context = ColumnContext::new()
+            .with_column("x", Evaluation::impossible(Some(Type::Builtin(BuiltinType::Boolean))));
         let evaluation = read(context, "x LIKE 'a%'");
         assert!(evaluation.is_impossible());
     }
@@ -2078,9 +2239,9 @@ mod tests {
     /// member.
     #[test]
     fn a_subquery_row_may_hold_any_of_its_values() {
-        let id = Evaluation::known(PgValue::Integer(1), int4());
+        let id = Evaluation::known(PgValue::Integer(1), Some(int4()));
         let column = Evaluation::new(
-            int4(),
+            Some(int4()),
             false,
             false,
             Values::Listed(BTreeSet::from([PgValue::Integer(1), PgValue::Integer(2)])),
@@ -2096,14 +2257,14 @@ mod tests {
     /// `NULL` and holds one or many of its listed rows.
     fn nullable_subquery(id: &PgValue) -> ColumnContext {
         let column = Evaluation::new(
-            int4(),
+            Some(int4()),
             true,
             false,
             Values::Listed(BTreeSet::from([PgValue::Integer(1), PgValue::Integer(2)])),
         );
         let rows = Rows { none: false, one: true, many: true };
         ColumnContext::new()
-            .with_column("id", Evaluation::known(id.clone(), int4()))
+            .with_column("id", Evaluation::known(id.clone(), Some(int4())))
             .with_query(rows, column)
     }
 
@@ -2118,12 +2279,12 @@ mod tests {
         // A column holding only `NULL` reads `NULL` on every row set.
         let rows = Rows { none: false, one: true, many: true };
         let context = ColumnContext::new()
-            .with_column("id", Evaluation::known(id.clone(), int4()))
-            .with_query(rows, Evaluation::null(int4()));
+            .with_column("id", Evaluation::known(id.clone(), Some(int4())))
+            .with_query(rows, Evaluation::null(Some(int4())));
         assert!(read(context, "id = ANY(SELECT id FROM t)").is_always_null());
         // An array's `NULL` element is in every member set.
         let context =
-            || ColumnContext::new().with_column("id", Evaluation::known(id.clone(), int4()));
+            || ColumnContext::new().with_column("id", Evaluation::known(id.clone(), Some(int4())));
         assert!(!read(context(), "id = ANY(ARRAY[1, NULL])").may_be_false());
         assert!(!read(context(), "id <> ALL(ARRAY[1, NULL])").may_be_true());
     }
@@ -2142,8 +2303,8 @@ mod tests {
     /// `ANY` of an impossible value is impossible.
     #[test]
     fn any_of_an_impossible_value_is_impossible() {
-        let context =
-            ColumnContext::new().with_column("x", Evaluation::impossible(ScalarType::Boolean));
+        let context = ColumnContext::new()
+            .with_column("x", Evaluation::impossible(Some(Type::Builtin(BuiltinType::Boolean))));
         let evaluation = read(context, "x = ANY(ARRAY[1])");
         assert!(evaluation.is_impossible());
     }
@@ -2173,7 +2334,7 @@ mod tests {
     #[test]
     fn a_scalar_subquery_reads_the_query() {
         let context = ColumnContext::new();
-        assert_eq!(*read(context, "(SELECT 1)").ty(), ScalarType::Unknown);
+        assert_eq!(read(context, "(SELECT 1)").ty().cloned(), None);
         let context = ColumnContext::new()
             .with_query(Rows { none: false, one: false, many: true }, int_col());
         assert!(read(context, "(SELECT 1)").may_raise());
@@ -2206,8 +2367,8 @@ mod tests {
     /// `IS DISTINCT FROM` of an impossible side is impossible.
     #[test]
     fn is_distinct_from_an_impossible_side_is_impossible() {
-        let context =
-            ColumnContext::new().with_column("x", Evaluation::impossible(ScalarType::Boolean));
+        let context = ColumnContext::new()
+            .with_column("x", Evaluation::impossible(Some(Type::Builtin(BuiltinType::Boolean))));
         let evaluation = read(context, "x IS DISTINCT FROM 1");
         assert!(evaluation.is_impossible());
     }
@@ -2218,7 +2379,7 @@ mod tests {
         let context = ColumnContext::new().with_column(
             "d",
             Evaluation::new(
-                ScalarType::Date,
+                Some(Type::Builtin(BuiltinType::Date)),
                 true,
                 false,
                 Values::Unlisted(crate::domain::Unlisted::any()),
@@ -2232,7 +2393,7 @@ mod tests {
     /// `abs` over an integer range holding the type's minimum may raise.
     #[test]
     fn abs_over_a_range_holding_the_minimum_may_raise() {
-        let int4 = ScalarType::Integer(IntegerType::Integer);
+        let int4 = Some(Type::Builtin(BuiltinType::Integer));
         let small = Evaluation::new(
             int4.clone(),
             true,
@@ -2265,7 +2426,7 @@ mod tests {
         assert!(literal.may_be(&PgValue::Integer(1)));
         assert!(read("CASE WHEN false THEN '' ELSE 0.0 END").may_raise());
         let float = read("CASE WHEN true THEN 2147483647 ELSE 1.5::real END");
-        assert_eq!(*float.ty(), ScalarType::Float);
+        assert_eq!(float.ty().cloned(), Some(Type::Builtin(BuiltinType::Real)));
         assert!(float.constant_value().is_none());
         assert!(read("x = ANY (ARRAY['1'])").may_raise());
         assert!(read("'a' = ANY (ARRAY[x])").may_raise());
@@ -2273,7 +2434,7 @@ mod tests {
         assert!(!read("'1' IN ('2', 1)").may_raise());
         // Branches of untyped literals alone join to `text`.
         let text = read("CASE WHEN x = 1 THEN 'a' ELSE 'b' END");
-        assert_eq!(*text.ty(), ScalarType::Text(crate::scalar::TextRules::DEFAULT));
+        assert_eq!(text.ty().cloned(), Some(Type::Builtin(BuiltinType::Text)));
         assert!(text.may_be(&PgValue::Text("a".to_string())));
     }
 
@@ -2289,24 +2450,42 @@ mod tests {
         let context = ColumnContext::new()
             .with_callee(
                 "f",
-                callee(None, NullInput::Strict, NullResult::AnyInput, CalleeKind::Normal, int4()),
+                callee(
+                    None,
+                    NullInput::Strict,
+                    NullResult::AnyInput,
+                    CalleeKind::Normal,
+                    Some(int4()),
+                ),
             )
-            .with_body(0, Evaluation::known(PgValue::Integer(1), int4()));
+            .with_body(0, Evaluation::known(PgValue::Integer(1), Some(int4())));
         assert!(read(context, "f(1 / 0)").may_raise());
         let context = ColumnContext::new()
             .with_callee(
                 "g",
-                callee(None, NullInput::Strict, NullResult::AnyInput, CalleeKind::Normal, int4()),
+                callee(
+                    None,
+                    NullInput::Strict,
+                    NullResult::AnyInput,
+                    CalleeKind::Normal,
+                    Some(int4()),
+                ),
             )
-            .with_body(0, Evaluation::raising(int4()));
+            .with_body(0, Evaluation::raising(Some(int4())));
         assert!(read(context, "g(5)").may_raise());
         let context = ColumnContext::new()
             .with_column("id", int_col())
             .with_callee(
                 "foo",
-                callee(None, NullInput::Strict, NullResult::AnyInput, CalleeKind::Normal, int4()),
+                callee(
+                    None,
+                    NullInput::Strict,
+                    NullResult::AnyInput,
+                    CalleeKind::Normal,
+                    Some(int4()),
+                ),
             )
-            .with_body(0, Evaluation::known(PgValue::Integer(7), int4()));
+            .with_body(0, Evaluation::known(PgValue::Integer(7), Some(int4())));
         let evaluation = read(context, "foo(id)");
         assert!(evaluation.may_be(&PgValue::Integer(7)));
         assert!(evaluation.may_be_null());
@@ -2322,7 +2501,7 @@ mod tests {
                 NullInput::Strict,
                 NullResult::OnlyOnNullInput,
                 CalleeKind::Normal,
-                int4(),
+                Some(int4()),
             ),
         );
         assert!(read(context, "length('a' || 1 / 0)").may_raise());
@@ -2374,12 +2553,15 @@ mod tests {
     #[test]
     fn a_nullable_argument_is_not_folded() {
         let five = Evaluation::new(
-            ScalarType::Integer(IntegerType::Integer),
+            Some(Type::Builtin(BuiltinType::Integer)),
             true,
             false,
             Values::Listed(BTreeSet::from([PgValue::Integer(5)])),
         );
-        assert!(super::fold_abs(core::slice::from_ref(&five), int4()).is_none());
+        assert!(
+            super::fold_abs(core::slice::from_ref(&five), Some(int4()), &ColumnContext::new())
+                .is_none()
+        );
         assert!(super::fold_concat(&[text("a"), five]).is_none());
     }
 
@@ -2387,7 +2569,7 @@ mod tests {
     #[test]
     fn branches_and_members_join_their_types() {
         let flag = Evaluation::new(
-            ScalarType::Boolean,
+            Some(Type::Builtin(BuiltinType::Boolean)),
             true,
             false,
             Values::Unlisted(crate::domain::Unlisted::any()),
@@ -2397,5 +2579,19 @@ mod tests {
         assert!(case.may_be(&PgValue::Numeric(PgNumeric::parse("2.5").expect("a number"))));
         assert!(read(ColumnContext::new(), "1 = ANY (ARRAY[1.5])").may_be_false());
         assert!(read(ColumnContext::new(), "1 = ALL (ARRAY[1.5, 1])").may_be_false());
+    }
+
+    #[test]
+    fn any_array_members_preserve_conflicting_collations() {
+        let left_rules =
+            TextRules { collation: crate::scalar::Collation::Named(0), ..TextRules::DEFAULT };
+        let right_rules =
+            TextRules { collation: crate::scalar::Collation::Named(1), ..TextRules::C };
+        for member in [text("a"), text_len(Bound::Unbounded, Bound::Unbounded)] {
+            let context = ColumnContext::new()
+                .with_column("left_text", text("a").with_collation(left_rules))
+                .with_column("right_text", member.with_collation(right_rules));
+            assert!(read(context, "left_text = ANY (ARRAY[right_text])").may_raise());
+        }
     }
 }

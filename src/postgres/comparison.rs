@@ -1,8 +1,10 @@
 //! The PostgreSQL reading of a comparison of two evaluated operands.
 
+use sql_values::postgres::BuiltinType;
 use sqlparser::ast::BinaryOperator;
 
 use crate::{
+    Context, Type,
     domain::Evaluation,
     forward::fold::{
         Category, Comparison, RowKinds, comparison_category, ordered_values, pair_analysis,
@@ -13,33 +15,28 @@ use crate::{
 
 /// The comparison of two already-evaluated operands under PostgreSQL's
 /// literal typing and value comparison.
-pub(super) fn comparison(left: Evaluation, op: &BinaryOperator, right: Evaluation) -> Comparison {
+pub(super) fn comparison<C: Context>(
+    left: Evaluation<C::Type>,
+    op: &BinaryOperator,
+    right: Evaluation<C::Type>,
+    context: &C,
+) -> Comparison {
     let error = left.may_raise() || right.may_raise();
-    let literal =
-        *left.ty() == ScalarType::UnknownLiteral || *right.ty() == ScalarType::UnknownLiteral;
-    let (left, right) = resolve_unknown_sides(left, right);
+    let (left, right) = resolve_unknown_sides(left, right, context);
     // Resolving an untyped literal against the other side may raise.
     let error = error || left.may_raise() || right.may_raise();
     // A `date` compares with a `timestamp` through `date_cmp_timestamp`,
     // which never raises, so the date side only takes the timestamp type.
     let (mut left, mut right) = (left, right);
-    if *left.ty() == ScalarType::Date && *right.ty() == ScalarType::Timestamp {
-        left = left.with_type(ScalarType::Timestamp);
+    if left.scalar(context) == ScalarType::Date && right.scalar(context) == ScalarType::Timestamp {
+        left = left.with_type(Type::Builtin(BuiltinType::Timestamp(None)));
     }
-    if *right.ty() == ScalarType::Date && *left.ty() == ScalarType::Timestamp {
-        right = right.with_type(ScalarType::Timestamp);
+    if right.scalar(context) == ScalarType::Date && left.scalar(context) == ScalarType::Timestamp {
+        right = right.with_type(Type::Builtin(BuiltinType::Timestamp(None)));
     }
-    let modelled = !left.ty().is_unmodelled() && !right.ty().is_unmodelled();
-    // The evaluator reads `varchar` as `text`, and PostgreSQL compares a
-    // `varchar` array with no `text` array, save an untyped literal that
-    // takes the other side's type.
-    let text_arrays = |category: &Category<'_>| {
-        matches!(category, Category::Array(element) if element.is_text()) && !literal
-    };
+    let modelled = !left.scalar(context).is_unmodelled() && !right.scalar(context).is_unmodelled();
     if left.is_always_null() || right.is_always_null() {
-        let refused = modelled
-            && comparison_category(left.ty(), right.ty())
-                .is_none_or(|category| text_arrays(&category));
+        let refused = modelled && comparison_category(&left, &right, context).is_none();
         return Comparison::new(RowKinds::NONE, error || refused);
     }
     let valid_op = matches!(
@@ -53,9 +50,12 @@ pub(super) fn comparison(left: Evaluation, op: &BinaryOperator, right: Evaluatio
     );
     if !modelled {
         if valid_op && ordered_builtin(left.ty(), right.ty()) {
-            let rows = match left.ty() {
-                ScalarType::Other(Some(kind))
-                    if matches!(kind.name(), "timestamptz" | "time" | "timetz" | "interval") =>
+            let rows = match left.ty().and_then(Type::builtin) {
+                Some(kind)
+                    if matches!(
+                        kind.catalog_name(),
+                        "timestamptz" | "time" | "timetz" | "interval"
+                    ) =>
                 {
                     ordered_values(left.values(), right.values(), ValueOrder::Values, op)
                 }
@@ -64,9 +64,9 @@ pub(super) fn comparison(left: Evaluation, op: &BinaryOperator, right: Evaluatio
             return Comparison::new(rows, error);
         }
         // An unmodelled type may have the operator, with any outcome.
-        return crate::forward::fold::standard_comparison(&left, op, &right, true);
+        return crate::forward::fold::standard_comparison(&left, op, &right, true, context);
     }
-    let Some(category) = comparison_category(left.ty(), right.ty()) else {
+    let Some(category) = comparison_category(&left, &right, context) else {
         return Comparison::new(RowKinds::NONE, true);
     };
     if !valid_op {
@@ -79,21 +79,21 @@ pub(super) fn comparison(left: Evaluation, op: &BinaryOperator, right: Evaluatio
     {
         return Comparison::new(RowKinds::NONE, true);
     }
-    let refused = text_arrays(&category);
-    Comparison::new(pair_analysis(&left, &right, &category, op), error || refused)
+    Comparison::new(pair_analysis(&left, &right, &category, op), error)
 }
 
-/// Whether both sides are one built-in type whose default btree operator
-/// class compares any two of its values without raising. A type goes by its
-/// name, as [`OtherType`](crate::OtherType) identifies it, so a bare or a
-/// `pg_catalog` spelling names the built-in.
-fn ordered_builtin(left: &ScalarType, right: &ScalarType) -> bool {
-    let (ScalarType::Other(Some(left)), ScalarType::Other(Some(right))) = (left, right) else {
+/// Whether both operands use the same ordered built-in type.
+fn ordered_builtin<H: Clone + Ord + core::fmt::Debug>(
+    left: Option<&Type<H>>,
+    right: Option<&Type<H>>,
+) -> bool {
+    let (Some(left), Some(right)) = (left.and_then(Type::builtin), right.and_then(Type::builtin))
+    else {
         return false;
     };
-    left == right
+    left.catalog_name() == right.catalog_name()
         && matches!(
-            left.name(),
+            left.catalog_name(),
             "uuid"
                 | "timestamptz"
                 | "time"
@@ -114,21 +114,25 @@ fn ordered_builtin(left: &ScalarType, right: &ScalarType) -> bool {
 /// The operands with their unknown-literal types resolved against the other
 /// operand, and both untyped operands read as text under the default
 /// collation.
-fn resolve_unknown_sides(left: Evaluation, right: Evaluation) -> (Evaluation, Evaluation) {
-    match (left.ty().is_untyped(), right.ty().is_untyped()) {
-        (true, false) => (reinterpret_unknown(left, right.ty()), right),
+fn resolve_unknown_sides<C: Context>(
+    left: Evaluation<C::Type>,
+    right: Evaluation<C::Type>,
+    context: &C,
+) -> (Evaluation<C::Type>, Evaluation<C::Type>) {
+    match (left.is_untyped(), right.is_untyped()) {
+        (true, false) => (reinterpret_unknown(left, right.ty(), context), right),
         (false, true) => {
-            let right = reinterpret_unknown(right, left.ty());
+            let right = reinterpret_unknown(right, left.ty(), context);
             (left, right)
         }
         (true, true) => {
-            let text = || ScalarType::Text(TextRules::DEFAULT);
-            let left = if *left.ty() == ScalarType::UnknownLiteral {
+            let text = || Type::Builtin(BuiltinType::Text);
+            let left = if left.scalar(context) == ScalarType::UnknownLiteral {
                 left.with_type(text())
             } else {
                 left
             };
-            let right = if *right.ty() == ScalarType::UnknownLiteral {
+            let right = if right.scalar(context) == ScalarType::UnknownLiteral {
                 right.with_type(text())
             } else {
                 right
@@ -143,26 +147,49 @@ fn resolve_unknown_sides(left: Evaluation, right: Evaluation) -> (Evaluation, Ev
 mod tests {
     use alloc::collections::BTreeSet;
 
-    use sql_values::postgres::{IntegerType, PgValue};
+    use sql_values::postgres::{BuiltinType, IntegerType, PgValue};
     use sqlparser::ast::BinaryOperator;
 
-    use super::comparison;
     use crate::{
         domain::{Evaluation, Unlisted, Values},
-        scalar::{EnumType, ScalarType, TextRules},
+        scalar::{TextRules, Type},
         test_context::{ColumnContext, read},
     };
 
+    fn comparison(
+        left: Evaluation,
+        operator: &BinaryOperator,
+        right: Evaluation,
+    ) -> crate::Comparison {
+        super::comparison(left, operator, right, &ColumnContext::new())
+    }
+
     fn int(ty: IntegerType) -> Evaluation {
-        Evaluation::new(ScalarType::Integer(ty), true, false, Values::Unlisted(Unlisted::any()))
+        let ty = match ty {
+            IntegerType::Smallint => BuiltinType::Smallint,
+            IntegerType::Integer => BuiltinType::Integer,
+            IntegerType::Bigint => BuiltinType::Bigint,
+        };
+        Evaluation::new(Type::Builtin(ty), true, false, Values::Unlisted(Unlisted::any()))
     }
 
     fn numeric() -> Evaluation {
-        Evaluation::new(ScalarType::Numeric, true, false, Values::Unlisted(Unlisted::any()))
+        Evaluation::new(
+            Type::Builtin(BuiltinType::Numeric(None)),
+            true,
+            false,
+            Values::Unlisted(Unlisted::any()),
+        )
     }
 
     fn text(rules: TextRules) -> Evaluation {
-        Evaluation::new(ScalarType::Text(rules), true, false, Values::Unlisted(Unlisted::any()))
+        Evaluation::new(
+            Type::Builtin(BuiltinType::Text),
+            true,
+            false,
+            Values::Unlisted(Unlisted::any()),
+        )
+        .with_collation(rules)
     }
 
     fn listed(values: impl IntoIterator<Item = PgValue>) -> BTreeSet<PgValue> {
@@ -194,16 +221,13 @@ mod tests {
             ColumnContext::new()
                 .with_column(
                     "a",
-                    Evaluation::known(
-                        PgValue::Integer(3),
-                        ScalarType::Integer(IntegerType::Smallint),
-                    ),
+                    Evaluation::known(PgValue::Integer(3), Type::Builtin(BuiltinType::Smallint)),
                 )
                 .with_column(
                     "b",
                     Evaluation::known(
                         PgValue::Numeric(sql_values::postgres::PgNumeric::from(3_i64)),
-                        ScalarType::Numeric,
+                        Type::Builtin(BuiltinType::Numeric(None)),
                     ),
                 ),
             "a = b",
@@ -216,9 +240,9 @@ mod tests {
     #[test]
     fn unknown_literals_resolve_against_each_type() {
         // Against a listed value, the resolved literal decides the pair.
-        let i4 = Evaluation::known(PgValue::Integer(5), ScalarType::Integer(IntegerType::Integer));
+        let i4 = Evaluation::known(PgValue::Integer(5), Type::Builtin(BuiltinType::Integer));
         let resolved = comparison(
-            Evaluation::known(PgValue::Text("5".to_string()), ScalarType::UnknownLiteral),
+            Evaluation::known(PgValue::Text("5".to_string()), Type::Builtin(BuiltinType::Unknown)),
             &BinaryOperator::Eq,
             i4,
         );
@@ -226,7 +250,7 @@ mod tests {
         assert!(!resolved.rows.may_be_false());
 
         let resolved = comparison(
-            Evaluation::known(PgValue::Text("5".to_string()), ScalarType::UnknownLiteral),
+            Evaluation::known(PgValue::Text("5".to_string()), Type::Builtin(BuiltinType::Unknown)),
             &BinaryOperator::Eq,
             numeric(),
         );
@@ -235,9 +259,12 @@ mod tests {
 
         // The resolution raises on a member the type rejects.
         let resolved = comparison(
-            Evaluation::known(PgValue::Text("5.5".to_string()), ScalarType::UnknownLiteral),
+            Evaluation::known(
+                PgValue::Text("5.5".to_string()),
+                Type::Builtin(BuiltinType::Unknown),
+            ),
             &BinaryOperator::Eq,
-            Evaluation::known(PgValue::Integer(5), ScalarType::Integer(IntegerType::Integer)),
+            Evaluation::known(PgValue::Integer(5), Type::Builtin(BuiltinType::Integer)),
         );
         assert!(resolved.error);
         assert!(!resolved.rows.may_be_true());
@@ -245,7 +272,10 @@ mod tests {
 
         // An unfamiliar spelling is left undecided and raises nothing.
         let resolved = comparison(
-            Evaluation::known(PgValue::Text("NaN".to_string()), ScalarType::UnknownLiteral),
+            Evaluation::known(
+                PgValue::Text("NaN".to_string()),
+                Type::Builtin(BuiltinType::Unknown),
+            ),
             &BinaryOperator::Eq,
             numeric(),
         );
@@ -255,36 +285,42 @@ mod tests {
 
         // A boolean literal resolves against a boolean column.
         let resolved = comparison(
-            Evaluation::known(PgValue::Text("t".to_string()), ScalarType::UnknownLiteral),
+            Evaluation::known(PgValue::Text("t".to_string()), Type::Builtin(BuiltinType::Unknown)),
             &BinaryOperator::Eq,
-            Evaluation::known(PgValue::Boolean(true), ScalarType::Boolean),
+            Evaluation::known(PgValue::Boolean(true), Type::Builtin(BuiltinType::Boolean)),
         );
         assert!(resolved.rows.may_be_true());
         assert!(!resolved.rows.may_be_false());
         let resolved = comparison(
-            Evaluation::known(PgValue::Text("x".to_string()), ScalarType::UnknownLiteral),
+            Evaluation::known(PgValue::Text("x".to_string()), Type::Builtin(BuiltinType::Unknown)),
             &BinaryOperator::Eq,
-            Evaluation::known(PgValue::Boolean(true), ScalarType::Boolean),
+            Evaluation::known(PgValue::Boolean(true), Type::Builtin(BuiltinType::Boolean)),
         );
         assert!(resolved.error);
 
         // Date and timestamp literals resolve against their columns.
         let date = sql_values::postgres::parse_date("2026-01-01").expect("a valid date");
         let resolved = comparison(
-            Evaluation::known(PgValue::Date(date), ScalarType::Date),
+            Evaluation::known(PgValue::Date(date), Type::Builtin(BuiltinType::Date)),
             &BinaryOperator::Eq,
-            Evaluation::known(PgValue::Text("2026-01-01".to_string()), ScalarType::UnknownLiteral),
+            Evaluation::known(
+                PgValue::Text("2026-01-01".to_string()),
+                Type::Builtin(BuiltinType::Unknown),
+            ),
         );
         assert!(resolved.rows.may_be_true());
         assert!(!resolved.rows.may_be_false());
         let timestamp = sql_values::postgres::parse_timestamp("2026-01-01 03:00:00")
             .expect("a valid timestamp");
         let resolved = comparison(
-            Evaluation::known(PgValue::Timestamp(timestamp), ScalarType::Timestamp),
+            Evaluation::known(
+                PgValue::Timestamp(timestamp),
+                Type::Builtin(BuiltinType::Timestamp(None)),
+            ),
             &BinaryOperator::Eq,
             Evaluation::known(
                 PgValue::Text("2026-01-01 03:00:00".to_string()),
-                ScalarType::UnknownLiteral,
+                Type::Builtin(BuiltinType::Unknown),
             ),
         );
         assert!(resolved.rows.may_be_true());
@@ -292,16 +328,22 @@ mod tests {
         // Every spelling `date_in` reads resolves, and one whose reading the
         // `DateStyle` field order decides is undecided, not an error.
         let resolved = comparison(
-            Evaluation::known(PgValue::Date(date), ScalarType::Date),
+            Evaluation::known(PgValue::Date(date), Type::Builtin(BuiltinType::Date)),
             &BinaryOperator::Eq,
-            Evaluation::known(PgValue::Text("Jan 1 2026".to_string()), ScalarType::UnknownLiteral),
+            Evaluation::known(
+                PgValue::Text("Jan 1 2026".to_string()),
+                Type::Builtin(BuiltinType::Unknown),
+            ),
         );
         assert!(resolved.rows.may_be_true());
         assert!(!resolved.rows.may_be_false());
         let resolved = comparison(
-            Evaluation::known(PgValue::Date(date), ScalarType::Date),
+            Evaluation::known(PgValue::Date(date), Type::Builtin(BuiltinType::Date)),
             &BinaryOperator::Eq,
-            Evaluation::known(PgValue::Text("01/01/2026".to_string()), ScalarType::UnknownLiteral),
+            Evaluation::known(
+                PgValue::Text("01/01/2026".to_string()),
+                Type::Builtin(BuiltinType::Unknown),
+            ),
         );
         assert!(resolved.rows.may_be_true());
         assert!(resolved.rows.may_be_false());
@@ -310,9 +352,17 @@ mod tests {
     #[test]
     fn unknown_literals_stay_open_against_setting_dependent_types() {
         let resolved = comparison(
-            Evaluation::known(PgValue::Text("abc".to_string()), ScalarType::UnknownLiteral),
+            Evaluation::known(
+                PgValue::Text("abc".to_string()),
+                Type::Builtin(BuiltinType::Unknown),
+            ),
             &BinaryOperator::Eq,
-            Evaluation::new(ScalarType::Float, true, false, Values::Unlisted(Unlisted::any())),
+            Evaluation::new(
+                Type::Builtin(BuiltinType::DoublePrecision),
+                true,
+                false,
+                Values::Unlisted(Unlisted::any()),
+            ),
         );
         assert!(resolved.error);
         assert!(resolved.rows.may_be_true());
@@ -320,9 +370,9 @@ mod tests {
 
         // An operand of a type the model does not read may match the literal.
         let resolved = comparison(
-            Evaluation::known(PgValue::Text("a".to_string()), ScalarType::UnknownLiteral),
+            Evaluation::known(PgValue::Text("a".to_string()), Type::Builtin(BuiltinType::Unknown)),
             &BinaryOperator::Eq,
-            Evaluation::new(ScalarType::Unknown, true, false, Values::Unlisted(Unlisted::any())),
+            Evaluation::new(None, true, false, Values::Unlisted(Unlisted::any())),
         );
         assert!(resolved.error);
         assert!(resolved.rows.may_be_true());
@@ -330,16 +380,16 @@ mod tests {
 
         // Both untyped operands read as text under the default collation.
         let resolved = comparison(
-            Evaluation::known(PgValue::Text("a".to_string()), ScalarType::UnknownLiteral),
+            Evaluation::known(PgValue::Text("a".to_string()), Type::Builtin(BuiltinType::Unknown)),
             &BinaryOperator::Eq,
-            Evaluation::known(PgValue::Text("b".to_string()), ScalarType::UnknownLiteral),
+            Evaluation::known(PgValue::Text("b".to_string()), Type::Builtin(BuiltinType::Unknown)),
         );
         assert!(!resolved.rows.may_be_true());
         assert!(resolved.rows.may_be_false());
         let resolved = comparison(
-            Evaluation::known(PgValue::Text("a".to_string()), ScalarType::UnknownLiteral),
+            Evaluation::known(PgValue::Text("a".to_string()), Type::Builtin(BuiltinType::Unknown)),
             &BinaryOperator::Lt,
-            Evaluation::known(PgValue::Text("b".to_string()), ScalarType::UnknownLiteral),
+            Evaluation::known(PgValue::Text("b".to_string()), Type::Builtin(BuiltinType::Unknown)),
         );
         assert!(resolved.rows.may_be_true());
         assert!(resolved.rows.may_be_false());
@@ -352,27 +402,40 @@ mod tests {
         let timestamp = sql_values::postgres::parse_timestamp("2026-01-01 00:00:00")
             .expect("a valid timestamp");
         let resolved = comparison(
-            Evaluation::known(PgValue::Date(date), ScalarType::Date),
+            Evaluation::known(PgValue::Date(date), Type::Builtin(BuiltinType::Date)),
             &BinaryOperator::Eq,
-            Evaluation::known(PgValue::Timestamp(timestamp), ScalarType::Timestamp),
+            Evaluation::known(
+                PgValue::Timestamp(timestamp),
+                Type::Builtin(BuiltinType::Timestamp(None)),
+            ),
         );
         assert!(resolved.rows.may_be_true());
         assert!(!resolved.rows.may_be_false());
         let resolved = comparison(
-            Evaluation::known(PgValue::Timestamp(timestamp), ScalarType::Timestamp),
+            Evaluation::known(
+                PgValue::Timestamp(timestamp),
+                Type::Builtin(BuiltinType::Timestamp(None)),
+            ),
             &BinaryOperator::Gt,
-            Evaluation::known(PgValue::Date(date), ScalarType::Date),
+            Evaluation::known(PgValue::Date(date), Type::Builtin(BuiltinType::Date)),
         );
         assert!(!resolved.rows.may_be_true());
         assert!(resolved.rows.may_be_false());
 
         // An unlisted date stays open, and the comparison never raises.
-        let date_column =
-            Evaluation::new(ScalarType::Date, true, false, Values::Unlisted(Unlisted::any()));
+        let date_column = Evaluation::new(
+            Type::Builtin(BuiltinType::Date),
+            true,
+            false,
+            Values::Unlisted(Unlisted::any()),
+        );
         let resolved = comparison(
             date_column,
             &BinaryOperator::Eq,
-            Evaluation::known(PgValue::Timestamp(timestamp), ScalarType::Timestamp),
+            Evaluation::known(
+                PgValue::Timestamp(timestamp),
+                Type::Builtin(BuiltinType::Timestamp(None)),
+            ),
         );
         assert!(!resolved.error);
         assert!(resolved.rows.may_be_true());
@@ -412,7 +475,8 @@ mod tests {
     }
 
     fn text_of(rules: TextRules, value: &str) -> Evaluation {
-        Evaluation::known(PgValue::Text(value.to_string()), ScalarType::Text(rules))
+        Evaluation::known(PgValue::Text(value.to_string()), Type::Builtin(BuiltinType::Text))
+            .with_collation(rules)
     }
 
     /// A quantified comparison the pair analysis cannot decide keeps both
@@ -422,9 +486,9 @@ mod tests {
         let column = |ty| Evaluation::new(ty, true, false, Values::Unlisted(Unlisted::any()));
         let context = || {
             ColumnContext::new()
-                .with_column("b", column(ScalarType::Boolean))
-                .with_column("d", column(ScalarType::Date))
-                .with_column("t", column(ScalarType::Text(TextRules::DEFAULT)))
+                .with_column("b", column(Type::Builtin(BuiltinType::Boolean)))
+                .with_column("d", column(Type::Builtin(BuiltinType::Date)))
+                .with_column("t", column(Type::Builtin(BuiltinType::Text)))
         };
         for sql in [
             "b < ANY (ARRAY[true])",
@@ -497,7 +561,7 @@ mod tests {
 
         // A listed column against a literal keeps every open pair open.
         let both = Evaluation::new(
-            ScalarType::Text(TextRules::DEFAULT),
+            Type::Builtin(BuiltinType::Text),
             false,
             false,
             Values::Listed(listed([
@@ -522,8 +586,12 @@ mod tests {
 
     #[test]
     fn booleans_compare_by_value() {
-        let flag =
-            Evaluation::new(ScalarType::Boolean, true, false, Values::Unlisted(Unlisted::any()));
+        let flag = Evaluation::new(
+            Type::Builtin(BuiltinType::Boolean),
+            true,
+            false,
+            Values::Unlisted(Unlisted::any()),
+        );
         let result = read(ColumnContext::new().with_column("flag", flag), "flag = true");
         assert!(result.may_be_true());
         assert!(result.may_be_false());
@@ -532,7 +600,7 @@ mod tests {
         let result = read(
             ColumnContext::new().with_column(
                 "flag",
-                Evaluation::known(PgValue::Boolean(true), ScalarType::Boolean),
+                Evaluation::known(PgValue::Boolean(true), Type::Builtin(BuiltinType::Boolean)),
             ),
             "flag <> true",
         );
@@ -544,7 +612,7 @@ mod tests {
             ColumnContext::new().with_column(
                 "flag",
                 Evaluation::new(
-                    ScalarType::Boolean,
+                    Type::Builtin(BuiltinType::Boolean),
                     true,
                     false,
                     Values::Unlisted(Unlisted::any()),
@@ -580,7 +648,7 @@ mod tests {
 
     #[test]
     fn an_impossible_side_decides_before_resolution() {
-        let impossible = Evaluation::impossible(ScalarType::Integer(IntegerType::Integer));
+        let impossible = Evaluation::impossible(Type::Builtin(BuiltinType::Integer));
         let result = read(ColumnContext::new().with_column("a", impossible), "a = 1");
         assert!(!result.may_be_true());
         assert!(!result.may_be_false());
@@ -601,23 +669,29 @@ mod tests {
     fn a_multi_value_unknown_literal_reinterprets_each_member() {
         let values =
             BTreeSet::from([PgValue::Text("1".to_string()), PgValue::Text("2".to_string())]);
-        let literal =
-            Evaluation::new(ScalarType::UnknownLiteral, false, false, Values::Listed(values));
+        let literal = Evaluation::new(
+            Type::Builtin(BuiltinType::Unknown),
+            false,
+            false,
+            Values::Listed(values),
+        );
         let resolved = crate::forward::fold::reinterpret_unknown(
             literal,
-            &ScalarType::Integer(IntegerType::Integer),
+            Some(&Type::Builtin(BuiltinType::Integer)),
+            &ColumnContext::new(),
         );
         let Values::Listed(listed) = resolved.values() else { panic!("the literal is listed") };
         assert_eq!(listed, &BTreeSet::from([PgValue::Integer(1), PgValue::Integer(2)]));
         let literal = Evaluation::new(
-            ScalarType::UnknownLiteral,
+            Type::Builtin(BuiltinType::Unknown),
             true,
             false,
             Values::Unlisted(Unlisted::any()),
         );
         let resolved = crate::forward::fold::reinterpret_unknown(
             literal,
-            &ScalarType::Integer(IntegerType::Integer),
+            Some(&Type::Builtin(BuiltinType::Integer)),
+            &ColumnContext::new(),
         );
         assert!(matches!(resolved.values(), Values::Unlisted(_)));
         assert!(resolved.may_be_null());
@@ -630,7 +704,7 @@ mod tests {
             .and_then(|mut parser| parser.parse_data_type())
             .expect("a data type");
         Evaluation::new(
-            ScalarType::from(&data_type),
+            crate::builtin_type(&data_type).map(Type::Builtin),
             true,
             false,
             Values::Unlisted(Unlisted::any()),
@@ -640,7 +714,7 @@ mod tests {
     /// The array a context answers `ARRAY(query)` with for a query projecting
     /// `column`, never `NULL` and of unlisted values.
     fn query_array(column: &Evaluation) -> Evaluation {
-        let ty = ScalarType::Array(crate::ArrayElement::of(column.ty()));
+        let ty = column.ty().and_then(|ty| ty.array(&ColumnContext::new()));
         Evaluation::new(ty, false, false, Values::Unlisted(Unlisted::any()))
     }
 
@@ -712,7 +786,7 @@ mod tests {
             let operand = |input| {
                 Evaluation::known(
                     cast_literal(Literal::Quoted(input), target).unwrap().into(),
-                    ScalarType::catalog(target.catalog_name()),
+                    Type::Builtin(target),
                 )
             };
             let result = comparison(operand(left), &operator, operand(right));
@@ -729,7 +803,7 @@ mod tests {
         let operand = |input: &str| {
             Evaluation::known(
                 PgValue::Bpchar(PgBpchar::new(alloc::string::String::from(input))),
-                ScalarType::catalog("bpchar"),
+                Type::Builtin(BuiltinType::Bpchar(None)),
             )
         };
         let result = comparison(operand("a"), &BinaryOperator::Eq, operand("A"));
@@ -757,21 +831,22 @@ mod tests {
     /// one of another enum, and arrays of the one enum and of two.
     #[test]
     fn an_array_element_keeps_its_enum_type() {
-        let enumeration = |name: &str| {
-            let ty = EnumType::new(name, ["note", "task"]);
-            Evaluation::new(
-                ScalarType::Enum(alloc::sync::Arc::new(ty)),
-                true,
-                false,
-                Values::Unlisted(Unlisted::any()),
-            )
-        };
         let condition = "k = ANY (ARRAY(SELECT k FROM t))";
         let context = |element: &str| {
-            ColumnContext::new()
-                .with_column("k", enumeration("kinds"))
-                .with_column("s", enumeration("states"))
-                .with_expression("ARRAY(SELECT k FROM t)", query_array(&enumeration(element)))
+            EnumContext {
+                query_element: element.to_string(),
+                labels: ["note".to_string(), "task".to_string()],
+            }
+        };
+        let read = |mut context: EnumContext, condition: &str| {
+            crate::evaluate(
+                &crate::test_context::parse(condition),
+                &sqlparser::dialect::PostgreSqlDialect {},
+                &crate::PostgreSqlOptions::default(),
+                &mut context,
+                &crate::Guarantees::new(),
+            )
+            .expect("the context resolves")
         };
         let own = read(context("kinds"), condition);
         assert!(!own.may_raise(), "{condition} over its own enum never raises");
@@ -780,5 +855,129 @@ mod tests {
         assert!(!read(context("kinds"), "ARRAY[k] = ARRAY[k]").may_raise());
         // PostgreSQL has no operator between arrays of two enums.
         assert!(read(context("kinds"), "ARRAY[k] = ARRAY[s]").may_raise());
+    }
+
+    #[test]
+    fn enum_domains_have_no_comparison_order() {
+        use crate::EvalDialect;
+
+        let context = EnumContext {
+            query_element: "kinds".to_string(),
+            labels: ["note".to_string(), "task".to_string()],
+        };
+        let domain = Evaluation::unknown(Type::Catalog("kind_domain".to_string()));
+        let enumeration = Evaluation::unknown(Type::Catalog("kinds".to_string()));
+        let literal = Evaluation::known(
+            PgValue::Text("note".to_string()),
+            Type::Builtin(BuiltinType::Unknown),
+        );
+        for other in [&domain, &enumeration, &literal] {
+            for (left, right) in [(&domain, other), (other, &domain)] {
+                assert_eq!(
+                    sqlparser::dialect::PostgreSqlDialect {}.comparison_order(
+                        left,
+                        right,
+                        &crate::PostgreSqlOptions::default(),
+                        &context,
+                    ),
+                    None,
+                );
+            }
+        }
+    }
+
+    struct EnumContext {
+        query_element: alloc::string::String,
+        labels: [alloc::string::String; 2],
+    }
+
+    impl crate::Context for EnumContext {
+        type Reference = alloc::string::String;
+        type Type = alloc::string::String;
+        type Error = core::convert::Infallible;
+
+        fn reference(
+            &mut self,
+            expression: &sqlparser::ast::Expr,
+        ) -> Result<Option<crate::Resolved<Self::Reference, Self::Type>>, Self::Error> {
+            let name = expression.to_string();
+            let handle = match name.as_str() {
+                "k" => "kinds",
+                "s" => "states",
+                _ => return Ok(None),
+            };
+            Ok(Some(crate::Resolved {
+                reference: name,
+                evaluation: Evaluation::new(
+                    Type::Catalog(handle.to_string()),
+                    true,
+                    false,
+                    Values::Unlisted(Unlisted::any()),
+                ),
+            }))
+        }
+
+        fn callees(
+            &mut self,
+            _call: &sqlparser::ast::Function,
+        ) -> Result<alloc::vec::Vec<crate::Callee<Self::Type>>, Self::Error> {
+            Ok(alloc::vec::Vec::new())
+        }
+
+        fn expression(
+            &mut self,
+            expression: &sqlparser::ast::Expr,
+        ) -> Result<Option<Evaluation<Self::Type>>, Self::Error> {
+            Ok((expression.to_string() == "ARRAY(SELECT k FROM t)").then(|| {
+                Evaluation::new(
+                    Type::Catalog(alloc::format!("_{}", self.query_element)),
+                    false,
+                    false,
+                    Values::Unlisted(Unlisted::any()),
+                )
+            }))
+        }
+
+        fn enum_labels(&self, handle: &Self::Type) -> Option<&[alloc::string::String]> {
+            matches!(handle.as_str(), "kinds" | "states").then_some(self.labels.as_slice())
+        }
+
+        fn domain_base(&self, handle: &Self::Type) -> Option<Type<Self::Type>> {
+            (handle == "kind_domain").then(|| Type::Catalog("kinds".to_string()))
+        }
+
+        fn array_element(&self, handle: &Self::Type) -> Option<Type<Self::Type>> {
+            handle.strip_prefix('_').map(|element| Type::Catalog(element.to_string()))
+        }
+
+        fn array_type(&self, element: &Type<Self::Type>) -> Option<Type<Self::Type>> {
+            match element {
+                Type::Catalog(handle) if matches!(handle.as_str(), "kinds" | "states") => {
+                    Some(Type::Catalog(alloc::format!("_{handle}")))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_enum_handles_with_identical_labels_refuse_comparison() {
+        let context = EnumContext {
+            query_element: "kinds".to_string(),
+            labels: ["note".to_string(), "task".to_string()],
+        };
+        let operand = |handle: &str| {
+            Evaluation::known(PgValue::Text("note".to_string()), Type::Catalog(handle.to_string()))
+        };
+        let same =
+            super::comparison(operand("kinds"), &BinaryOperator::Eq, operand("kinds"), &context);
+        assert!(!same.error);
+        assert!(same.rows.may_be_true());
+        assert!(!same.rows.may_be_false());
+        let distinct =
+            super::comparison(operand("kinds"), &BinaryOperator::Eq, operand("states"), &context);
+        assert!(distinct.error);
+        assert!(!distinct.rows.may_be_true());
+        assert!(!distinct.rows.may_be_false());
     }
 }

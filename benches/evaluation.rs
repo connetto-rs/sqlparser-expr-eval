@@ -11,8 +11,8 @@ use core::hint::black_box;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser_expr_eval::{
-    Builtin, Guarantees, Outcomes, PostgreSqlOptions, ScalarType, TextRules, evaluate, implied,
-    sql_values::postgres::IntegerType,
+    Builtin, Guarantees, Outcomes, PostgreSqlOptions, Type, evaluate, implied,
+    sql_values::postgres::BuiltinType,
 };
 
 #[path = "../tests/common/mod.rs"]
@@ -20,8 +20,8 @@ mod common;
 
 use common::{Ctx, builtin_callee, column, parse};
 
-const INTEGER: ScalarType = ScalarType::Integer(IntegerType::Integer);
-const TEXT: ScalarType = ScalarType::Text(TextRules::DEFAULT);
+const INTEGER: Type<String> = Type::Builtin(BuiltinType::Integer);
+const TEXT: Type<String> = Type::Builtin(BuiltinType::Text);
 
 /// The sizes an expression whose cost grows linearly is measured at.
 const LINEAR: &[usize] = &[8, 64, 512];

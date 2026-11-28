@@ -301,7 +301,7 @@ fn with_modifiers(builtin: BuiltinType, modifiers: &[i64]) -> Option<BuiltinType
     })
 }
 
-fn array_type(element: BuiltinType) -> Option<BuiltinType> {
+pub(crate) fn array_type(element: BuiltinType) -> Option<BuiltinType> {
     Some(match element {
         BuiltinType::Bpchar(modifier) => BuiltinType::BpcharArray(modifier),
         BuiltinType::Varchar(modifier) => BuiltinType::VarcharArray(modifier),

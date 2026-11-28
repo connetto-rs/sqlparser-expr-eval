@@ -6,9 +6,9 @@ use alloc::{
     collections::{BTreeMap, BTreeSet},
     vec::Vec,
 };
-use core::{cell::Cell, ops::Bound};
+use core::{cell::Cell, fmt::Debug, ops::Bound};
 
-use sql_values::postgres::{IntegerType, PgNumeric, PgValue};
+use sql_values::postgres::{BuiltinType, IntervalTypmod, PgNumeric, PgValue};
 use sqlparser::ast::{
     Array, BinaryOperator, CastKind, CharacterLength, DataType, Expr, Function, FunctionArguments,
     InTarget, Query, UnaryOperator,
@@ -21,7 +21,7 @@ use super::{
     forward,
     guarantees::{Guarantees, Subject},
     relation::Relation,
-    scalar::ScalarType,
+    scalar::{ScalarType, Type},
     support,
 };
 
@@ -31,7 +31,7 @@ struct State<'a, D: EvalDialect, C: Context> {
     dialect: &'a D,
     options: &'a D::Options,
     context: &'a mut C,
-    guarantees: &'a mut Guarantees<C::Reference>,
+    guarantees: &'a mut Guarantees<C::Reference, C::Type>,
     budget: &'a Cell<u32>,
     /// How deep the pass has walked, for the depth limit.
     depth: u32,
@@ -50,8 +50,8 @@ pub fn implied<D: EvalDialect, C: Context>(
     dialect: &D,
     options: &D::Options,
     context: &mut C,
-    guarantees: &Guarantees<C::Reference>,
-) -> Result<Guarantees<C::Reference>, C::Error> {
+    guarantees: &Guarantees<C::Reference, C::Type>,
+) -> Result<Guarantees<C::Reference, C::Type>, C::Error> {
     implied_within(
         expression,
         outcomes,
@@ -70,9 +70,9 @@ pub(super) fn implied_within<D: EvalDialect, C: Context>(
     dialect: &D,
     options: &D::Options,
     context: &mut C,
-    guarantees: &Guarantees<C::Reference>,
+    guarantees: &Guarantees<C::Reference, C::Type>,
     budget: &Cell<u32>,
-) -> Result<Guarantees<C::Reference>, C::Error> {
+) -> Result<Guarantees<C::Reference, C::Type>, C::Error> {
     let mut narrowed = guarantees.clone();
     let mut state =
         State { dialect, options, context, guarantees: &mut narrowed, budget, depth: 0 };
@@ -83,15 +83,19 @@ pub(super) fn implied_within<D: EvalDialect, C: Context>(
 /// [`implied_within`] for each outcome set of `requests`, all of them drawn
 /// from one forward reading of `expression` and one narrowing per single
 /// outcome.
+#[expect(
+    clippy::type_complexity,
+    reason = "each requested outcome retains the context's reference and type identities"
+)]
 pub(super) fn implied_each_within<D: EvalDialect, C: Context>(
     expression: &Expr,
     requests: &[Outcomes],
     dialect: &D,
     options: &D::Options,
     context: &mut C,
-    guarantees: &Guarantees<C::Reference>,
+    guarantees: &Guarantees<C::Reference, C::Type>,
     budget: &Cell<u32>,
-) -> Result<Vec<Guarantees<C::Reference>>, C::Error> {
+) -> Result<Vec<Guarantees<C::Reference, C::Type>>, C::Error> {
     let mut base = guarantees.clone();
     let mut state = State { dialect, options, context, guarantees: &mut base, budget, depth: 0 };
     node_each(&mut state, expression, requests)
@@ -146,18 +150,22 @@ fn node<D: EvalDialect, C: Context>(
 /// `expression` takes one of each outcome set of `requests`. The forward
 /// reading of `expression` and the narrowing for each single outcome are
 /// shared between the requests.
+#[expect(
+    clippy::type_complexity,
+    reason = "each requested outcome retains the context's reference and type identities"
+)]
 fn node_each<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     expression: &Expr,
     requests: &[Outcomes],
-) -> Result<Vec<Guarantees<C::Reference>>, C::Error> {
+) -> Result<Vec<Guarantees<C::Reference, C::Type>>, C::Error> {
     let (expression, negated) = unwrapped(expression);
     let requests: Vec<Outcomes> = requests
         .iter()
         .map(|&outcomes| if negated { outcomes.negated() } else { outcomes })
         .collect();
     let wanted = requests.iter().fold(Outcomes::NONE, |wanted, &outcomes| wanted.union(outcomes));
-    let mut narrowed: [Option<Guarantees<C::Reference>>; 3] = [None, None, None];
+    let mut narrowed: [Option<Guarantees<C::Reference, C::Type>>; 3] = [None, None, None];
     if state.depth >= forward::DEPTH_LIMIT {
         // Past the depth limit the pass narrows nothing more, which is a
         // safe over-approximation.
@@ -208,7 +216,7 @@ fn singles(outcomes: Outcomes) -> [Option<Outcomes>; 3] {
 fn branch<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     apply: impl FnOnce(&mut State<'_, D, C>) -> Result<(), C::Error>,
-) -> Result<Guarantees<C::Reference>, C::Error> {
+) -> Result<Guarantees<C::Reference, C::Type>, C::Error> {
     let mut guarantees = state.guarantees.clone();
     let mut branch_state = State {
         dialect: state.dialect,
@@ -225,14 +233,16 @@ fn branch<D: EvalDialect, C: Context>(
 /// Replaces the guarantees with the disjunction of `branches`.
 fn merge<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
-    branches: Vec<Guarantees<C::Reference>>,
+    branches: Vec<Guarantees<C::Reference, C::Type>>,
 ) {
     *state.guarantees = merged(branches);
 }
 
 /// The disjunction of `branches`, impossible when every branch is.
-fn merged<R: Ord + Clone>(branches: impl IntoIterator<Item = Guarantees<R>>) -> Guarantees<R> {
-    let mut joined: Option<Guarantees<R>> = None;
+fn merged<R: Ord + Clone, H: Clone + Ord + Debug>(
+    branches: impl IntoIterator<Item = Guarantees<R, H>>,
+) -> Guarantees<R, H> {
+    let mut joined: Option<Guarantees<R, H>> = None;
     for branch in branches {
         if branch.is_impossible() {
             continue;
@@ -254,7 +264,7 @@ fn impossible<D: EvalDialect, C: Context>(state: &mut State<'_, D, C>) {
 fn forward_of<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     expression: &Expr,
-) -> Result<Evaluation, C::Error> {
+) -> Result<Evaluation<C::Type>, C::Error> {
     forward::evaluate_within(
         expression,
         state.dialect,
@@ -280,7 +290,7 @@ fn restrict_non_null<D: EvalDialect, C: Context>(
 fn restrict_subject<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     expression: &Expr,
-    evaluation: Evaluation,
+    mut evaluation: Evaluation<C::Type>,
 ) -> Result<(), C::Error> {
     if evaluation.values().is_empty() && !evaluation.may_be_null() {
         impossible(state);
@@ -292,6 +302,10 @@ fn restrict_subject<D: EvalDialect, C: Context>(
     let expression = if let Expr::Cast { kind, expr: operand, data_type, .. } = expression
         && value_preserving_text_cast(state, kind, data_type, operand)?
     {
+        let operand_evaluation = forward_of(state, operand)?;
+        evaluation = evaluation
+            .with_type(operand_evaluation.ty().cloned())
+            .with_collation(operand_evaluation.collation());
         operand
     } else {
         expression
@@ -318,12 +332,14 @@ fn value_preserving_text_cast<D: EvalDialect, C: Context>(
     if !matches!(kind, CastKind::Cast | CastKind::DoubleColon) {
         return Ok(false);
     }
-    if !ScalarType::from(data_type).is_text() || cast_text_limit(data_type).is_some() {
+    if !state.context.data_type(data_type).is_some_and(|ty| ty.scalar(state.context).is_text())
+        || cast_text_limit(data_type).is_some()
+    {
         return Ok(false);
     }
     let operand = forward_of(state, operand)?;
     Ok(matches!(
-        operand.ty(),
+        operand.scalar(state.context),
         ScalarType::Text(rules) if rules.identity_equality
     ))
 }
@@ -342,7 +358,7 @@ fn restrict_none<D: EvalDialect, C: Context>(
 fn single_node<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     expression: &Expr,
-    evaluation: &Evaluation,
+    evaluation: &Evaluation<C::Type>,
     outcomes: Outcomes,
 ) -> Result<(), C::Error> {
     // A nothing-known reading narrows nothing, save the structural `coalesce`
@@ -356,14 +372,18 @@ fn single_node<D: EvalDialect, C: Context>(
     }
     // An untyped literal reads through the `boolean` input and has no
     // subject to narrow.
-    if *evaluation.ty() == ScalarType::UnknownLiteral {
-        if support::as_condition(evaluation.clone()).outcomes().intersection(outcomes).is_empty() {
+    if evaluation.scalar(state.context) == ScalarType::UnknownLiteral {
+        if support::as_condition(evaluation.clone(), state.context)
+            .outcomes()
+            .intersection(outcomes)
+            .is_empty()
+        {
             impossible(state);
         }
         return Ok(());
     }
-    if support::could_be_boolean(evaluation.ty()) {
-        let pruned = support::prune(evaluation, outcomes);
+    if support::could_be_boolean(&evaluation.scalar(state.context)) {
+        let pruned = support::prune(evaluation, outcomes, state.context);
         if pruned.outcomes().is_empty() {
             impossible(state);
             return Ok(());
@@ -373,7 +393,7 @@ fn single_node<D: EvalDialect, C: Context>(
     }
     // A non-`boolean` subject reads every value as a condition.
     if outcomes.truth || outcomes.falsity {
-        let pruned = support::prune(evaluation, outcomes);
+        let pruned = support::prune(evaluation, outcomes, state.context);
         restrict_subject(state, expression, pruned)?;
         return Ok(());
     }
@@ -478,7 +498,7 @@ fn disjunctive<D: EvalDialect, C: Context>(
     side: Option<Outcomes>,
 ) -> Result<(), C::Error> {
     let count = terms.len();
-    let mut branches: Vec<Guarantees<C::Reference>> = Vec::with_capacity(count);
+    let mut branches: Vec<Guarantees<C::Reference, C::Type>> = Vec::with_capacity(count);
     let Some(side) = side else {
         for &term in terms {
             branches.push(branch(state, |s| node(s, term, distributed))?);
@@ -489,7 +509,7 @@ fn disjunctive<D: EvalDialect, C: Context>(
     };
     // The side holds the distributed outcome, so each term's two reads share
     // its narrowing.
-    let mut sides: Vec<Guarantees<C::Reference>> = Vec::with_capacity(count);
+    let mut sides: Vec<Guarantees<C::Reference, C::Type>> = Vec::with_capacity(count);
     for &term in terms {
         let mut narrowed = node_each(state, term, &[distributed, side])?.into_iter();
         branches.extend(narrowed.next());
@@ -504,10 +524,10 @@ fn disjunctive<D: EvalDialect, C: Context>(
 /// subject so no term's read is recomputed per term. The pass runs only when
 /// the chain reads its side outcome, so at least one branch stands and the
 /// join keeps its reads.
-fn disjunctive_side<R: Ord + Clone>(
-    sides: &[Guarantees<R>],
-    distributed: &[Guarantees<R>],
-) -> Guarantees<R> {
+fn disjunctive_side<R: Ord + Clone, H: Clone + Ord + Debug>(
+    sides: &[Guarantees<R, H>],
+    distributed: &[Guarantees<R, H>],
+) -> Guarantees<R, H> {
     let count = sides.len();
     let side_impossible: Vec<bool> = sides.iter().map(Guarantees::is_impossible).collect();
     let mut prefix_or = vec![false; count];
@@ -551,7 +571,7 @@ fn disjunctive_side<R: Ord + Clone>(
                 // Every non-impossible branch reads the subject; the join runs
                 // over their reads, each meeting the other terms' sides.
                 let mut side_values = Vec::with_capacity(side_readers.len() + 1);
-                let mut running: Option<Evaluation> = None;
+                let mut running: Option<Evaluation<H>> = None;
                 for &i in side_readers {
                     side_values.push(running.clone());
                     let value = sides[i].get(subject);
@@ -563,7 +583,7 @@ fn disjunctive_side<R: Ord + Clone>(
                         .or_else(|| value.cloned());
                 }
                 side_values.push(running);
-                let mut value: Option<Evaluation> = None;
+                let mut value: Option<Evaluation<H>> = None;
                 for i in (0..count).filter(|&i| !branch_impossible[i]) {
                     let own = distributed[i].get(subject);
                     let position = side_readers.iter().position(|&read| read == i);
@@ -605,10 +625,10 @@ fn disjunctive_side<R: Ord + Clone>(
 }
 
 /// Narrows `subject` to `value` when the reading settles one.
-fn restrict_some<R: Ord + Clone>(
-    guarantees: &mut Guarantees<R>,
+fn restrict_some<R: Ord + Clone, H: Clone + Ord + Debug>(
+    guarantees: &mut Guarantees<R, H>,
     subject: &Subject<R>,
-    value: Option<Evaluation>,
+    value: Option<Evaluation<H>>,
 ) {
     if let Some(value) = value {
         guarantees.restrict(subject.clone(), value);
@@ -616,7 +636,9 @@ fn restrict_some<R: Ord + Clone>(
 }
 
 /// The meet of the present values, `None` when none holds.
-fn meet_values<'a>(values: impl IntoIterator<Item = &'a Evaluation>) -> Option<Evaluation> {
+fn meet_values<'a, H: Clone + Ord + Debug + 'a>(
+    values: impl IntoIterator<Item = &'a Evaluation<H>>,
+) -> Option<Evaluation<H>> {
     values.into_iter().fold(None, |previous, value| {
         Some(match previous {
             Some(previous) => previous.meet(value),
@@ -671,7 +693,7 @@ fn in_list<D: EvalDialect, C: Context>(
     members: &[Expr],
     outcomes: Outcomes,
 ) -> Result<(), C::Error> {
-    let mut member_evaluations: Vec<Evaluation> = Vec::new();
+    let mut member_evaluations: Vec<Evaluation<C::Type>> = Vec::new();
     for member in members {
         member_evaluations.push(forward_of(state, member)?);
     }
@@ -759,21 +781,27 @@ fn subquery_column<D: EvalDialect, C: Context>(
     subquery: &Query,
     family: Family,
     outcomes: Outcomes,
-) -> Result<Option<Evaluation>, C::Error> {
+) -> Result<Option<Evaluation<C::Type>>, C::Error> {
     let columns = subquery_columns(state, subquery, family, outcomes)?;
-    Ok(columns.and_then(|columns| <[Evaluation; 1]>::try_from(columns).ok()).map(|[column]| column))
+    Ok(columns
+        .and_then(|columns| <[Evaluation<C::Type>; 1]>::try_from(columns).ok())
+        .map(|[column]| column))
 }
 
 /// The columns a quantified subquery operand compares against, `None` where
 /// the subquery narrows nothing. A possibly empty row set reads `FALSE` to
 /// `ANY` and `TRUE` to `ALL` whatever the left side is, so those outcomes
 /// carry no input value.
+#[expect(
+    clippy::type_complexity,
+    reason = "optional columns retain the context's type identity and resolution error"
+)]
 fn subquery_columns<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     subquery: &Query,
     family: Family,
     outcomes: Outcomes,
-) -> Result<Option<Vec<Evaluation>>, C::Error> {
+) -> Result<Option<Vec<Evaluation<C::Type>>>, C::Error> {
     let qe = state.context.query(subquery, state.guarantees)?;
     let Some(columns) = qe.columns else {
         return Ok(None);
@@ -876,38 +904,44 @@ fn listed_union<D: EvalDialect, C: Context>(
 /// which holds every one, integers among `numeric`s as `numeric`s, `jsonb`
 /// and `uuid` as the unmodelled types a column of each reads as, and text
 /// untyped, as the literal a column reads under its own type.
-fn typed_members(values: Values, null: bool) -> Evaluation {
+fn typed_members<H: Clone + Ord + Debug>(values: Values, null: bool) -> Evaluation<H> {
     let Values::Listed(listed) = values else {
-        return Evaluation::new(ScalarType::Unknown, null, false, values);
+        return Evaluation::new(None, null, false, values);
     };
     let kind = |value: &PgValue| {
         match value {
-            PgValue::Integer(_) => ScalarType::Integer(IntegerType::Bigint),
-            PgValue::Numeric(_) => ScalarType::Numeric,
-            PgValue::Boolean(_) => ScalarType::Boolean,
-            PgValue::Date(_) => ScalarType::Date,
-            PgValue::Timestamp(_) => ScalarType::Timestamp,
-            PgValue::Jsonb(_) => ScalarType::catalog("jsonb"),
-            PgValue::Uuid(_) => ScalarType::catalog("uuid"),
-            PgValue::Bpchar(_) => ScalarType::catalog("bpchar"),
-            PgValue::TimestampTz(_) => ScalarType::catalog("timestamptz"),
-            PgValue::Time(_) => ScalarType::catalog("time"),
-            PgValue::TimeTz(_) => ScalarType::catalog("timetz"),
-            PgValue::Interval(_) => ScalarType::catalog("interval"),
-            PgValue::Text(_) | PgValue::Array(_) => ScalarType::Unknown,
+            PgValue::Integer(_) => Some(Type::Builtin(BuiltinType::Bigint)),
+            PgValue::Numeric(_) => Some(Type::Builtin(BuiltinType::Numeric(None))),
+            PgValue::Boolean(_) => Some(Type::Builtin(BuiltinType::Boolean)),
+            PgValue::Date(_) => Some(Type::Builtin(BuiltinType::Date)),
+            PgValue::Timestamp(_) => Some(Type::Builtin(BuiltinType::Timestamp(None))),
+            PgValue::Jsonb(_) => Some(Type::Builtin(BuiltinType::Jsonb)),
+            PgValue::Uuid(_) => Some(Type::Builtin(BuiltinType::Uuid)),
+            PgValue::Bpchar(_) => Some(Type::Builtin(BuiltinType::Bpchar(None))),
+            PgValue::TimestampTz(_) => Some(Type::Builtin(BuiltinType::TimestampTz(None))),
+            PgValue::Time(_) => Some(Type::Builtin(BuiltinType::Time(None))),
+            PgValue::TimeTz(_) => Some(Type::Builtin(BuiltinType::TimeTz(None))),
+            PgValue::Interval(_) => {
+                Some(Type::Builtin(BuiltinType::Interval(IntervalTypmod::UNMODIFIED)))
+            }
+            PgValue::Text(_) | PgValue::Array(_) => None,
         }
     };
     let ty = listed.iter().map(kind).reduce(|ty, next| {
         if ty == next {
             ty
-        } else if ty.is_number() && next.is_number() {
-            ScalarType::Numeric
+        } else if ty.as_ref().is_some_and(|ty| {
+            matches!(ty, Type::Builtin(BuiltinType::Bigint | BuiltinType::Numeric(_)))
+        }) && next.as_ref().is_some_and(|ty| {
+            matches!(ty, Type::Builtin(BuiltinType::Bigint | BuiltinType::Numeric(_)))
+        }) {
+            Some(Type::Builtin(BuiltinType::Numeric(None)))
         } else {
-            ScalarType::Unknown
+            None
         }
     });
-    let ty = ty.unwrap_or(ScalarType::Unknown);
-    let listed = if ty == ScalarType::Numeric {
+    let ty = ty.flatten();
+    let listed = if ty == Some(Type::Builtin(BuiltinType::Numeric(None))) {
         listed
             .into_iter()
             .map(|value| {
@@ -928,9 +962,9 @@ fn typed_members(values: Values, null: bool) -> Evaluation {
 fn member_branch<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     value: &Expr,
-    other: &Evaluation,
+    other: &Evaluation<C::Type>,
     restrict: fn(BTreeSet<PgValue>) -> Restriction,
-) -> Result<Guarantees<C::Reference>, C::Error> {
+) -> Result<Guarantees<C::Reference, C::Type>, C::Error> {
     branch(state, |s| {
         restrict_non_null(s, value)?;
         let evaluation = forward_of(s, value)?;
@@ -984,7 +1018,7 @@ fn call_input<D: EvalDialect, C: Context>(
     let Some(sources) = null_sources(&callees, &arguments) else {
         return Ok(());
     };
-    let mut branches: Vec<Guarantees<C::Reference>> = Vec::with_capacity(sources.len());
+    let mut branches: Vec<Guarantees<C::Reference, C::Type>> = Vec::with_capacity(sources.len());
     for argument in sources {
         branches.push(branch(state, |s| restrict_none(s, argument))?);
     }
@@ -997,7 +1031,10 @@ fn call_input<D: EvalDialect, C: Context>(
 /// The arguments one of which is `NULL` when a call reaching `callees`
 /// returns `NULL`, `None` when the result may be `NULL` with each of them
 /// non-`NULL` or when one of them is no expression.
-fn null_sources<'a>(callees: &[Callee], arguments: &'a [Option<Expr>]) -> Option<Vec<&'a Expr>> {
+fn null_sources<'a, H: Clone + Ord + Debug>(
+    callees: &[Callee<H>],
+    arguments: &'a [Option<Expr>],
+) -> Option<Vec<&'a Expr>> {
     if callees.is_empty()
         || callees.iter().any(|callee| callee.nulls_on_non_null_arguments(arguments.len()))
     {
@@ -1020,7 +1057,10 @@ fn cast_input<D: EvalDialect, C: Context>(
 ) -> Result<(), C::Error> {
     let to = state.context.data_type(data_type);
     let operand_evaluation = forward_of(state, operand)?;
-    if *operand_evaluation.ty() == to || (to.is_text() && cast_text_limit(data_type).is_none()) {
+    if operand_evaluation.ty() == to.as_ref()
+        || (to.as_ref().is_some_and(|ty| ty.scalar(state.context).is_text())
+            && cast_text_limit(data_type).is_none())
+    {
         return node(state, operand, outcomes);
     }
     if outcomes.truth || outcomes.falsity {
@@ -1071,7 +1111,7 @@ fn boolean_value<D: EvalDialect, C: Context>(
     };
     let evaluation = forward_of(state, inner)?;
     // Only a `boolean` inner narrows to a `boolean` value.
-    let narrowed = if *evaluation.ty() == ScalarType::Boolean {
+    let narrowed = if evaluation.scalar(state.context) == ScalarType::Boolean {
         evaluation.with_values(Values::Listed(BTreeSet::from([PgValue::Boolean(value)])))
     } else {
         evaluation
@@ -1145,34 +1185,46 @@ fn comparison<D: EvalDialect, C: Context>(
     let left_evaluation = forward_of(state, left)?;
     let right_evaluation = forward_of(state, right)?;
     if matches!(op, CmpOp::Eq | CmpOp::NotEq)
-        && *left_evaluation.ty() == ScalarType::Boolean
-        && *right_evaluation.ty() == ScalarType::Boolean
+        && left_evaluation.scalar(state.context) == ScalarType::Boolean
+        && right_evaluation.scalar(state.context) == ScalarType::Boolean
         && state.budget.get() > 0
     {
         state.budget.set(state.budget.get() - 1);
         return boolean_equality(state, (left, right), op, outcomes.truth);
     }
     let left_restriction =
-        restriction(family, op, outcomes.truth, &right_evaluation, &left_evaluation);
+        restriction(family, op, outcomes.truth, &right_evaluation, &left_evaluation, state.context);
     apply(state, left, &left_evaluation, &left_restriction)?;
-    let right_restriction =
-        restriction(family, op.flipped(), outcomes.truth, &left_evaluation, &right_evaluation);
+    let right_restriction = restriction(
+        family,
+        op.flipped(),
+        outcomes.truth,
+        &left_evaluation,
+        &right_evaluation,
+        state.context,
+    );
     apply(state, right, &right_evaluation, &right_restriction)?;
     // A length-like call's argument carries the constraint on its length.
     if let Expr::Function(call) = left
         && let Some(arg) = length_argument(state, call)?
-        && let Some(length) = length_restriction(family, op, outcomes.truth, &right_evaluation)
+        && let Some(length) =
+            length_restriction(family, op, outcomes.truth, &right_evaluation, state.context)
     {
         apply_length(state, arg, &length)?;
     }
     if let Expr::Function(call) = right
         && let Some(arg) = length_argument(state, call)?
-        && let Some(length) =
-            length_restriction(family, op.flipped(), outcomes.truth, &left_evaluation)
+        && let Some(length) = length_restriction(
+            family,
+            op.flipped(),
+            outcomes.truth,
+            &left_evaluation,
+            state.context,
+        )
     {
         apply_length(state, arg, &length)?;
     }
-    let types = (left_evaluation.ty(), right_evaluation.ty());
+    let types = (&left_evaluation, &right_evaluation);
     relate(state, (left, right), types, op, outcomes.truth)
 }
 
@@ -1199,7 +1251,9 @@ fn boolean_equality<D: EvalDialect, C: Context>(
         })?);
     }
     merge(state, branches);
-    relate(state, (left, right), (&ScalarType::Boolean, &ScalarType::Boolean), op, is_true)
+    let left_evaluation = forward_of(state, left)?;
+    let right_evaluation = forward_of(state, right)?;
+    relate(state, (left, right), (&left_evaluation, &right_evaluation), op, is_true)
 }
 
 /// Records the relation `left op right` taking `is_true` leaves between two
@@ -1208,14 +1262,16 @@ fn boolean_equality<D: EvalDialect, C: Context>(
 fn relate<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     (left, right): (&Expr, &Expr),
-    (left_type, right_type): (&ScalarType, &ScalarType),
+    (left_type, right_type): (&Evaluation<C::Type>, &Evaluation<C::Type>),
     op: CmpOp,
     is_true: bool,
 ) -> Result<(), C::Error> {
     if state.guarantees.is_impossible() {
         return Ok(());
     }
-    let Some(order) = state.dialect.comparison_order(left_type, right_type, state.options) else {
+    let Some(order) =
+        state.dialect.comparison_order(left_type, right_type, state.options, state.context)
+    else {
         return Ok(());
     };
     let (Some(left), Some(right)) = (
@@ -1234,7 +1290,7 @@ fn relate<D: EvalDialect, C: Context>(
 fn comparison_with<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     left: &Expr,
-    right: &Evaluation,
+    right: &Evaluation<C::Type>,
     op: CmpOp,
     family: Family,
     outcomes: Outcomes,
@@ -1259,7 +1315,8 @@ fn comparison_with<D: EvalDialect, C: Context>(
     }
     restrict_non_null(state, left)?;
     let left_evaluation = forward_of(state, left)?;
-    let restriction = restriction(family, op, outcomes.truth, right, &left_evaluation);
+    let restriction =
+        restriction(family, op, outcomes.truth, right, &left_evaluation, state.context);
     apply(state, left, &left_evaluation, &restriction)
 }
 
@@ -1268,7 +1325,7 @@ fn comparison_with<D: EvalDialect, C: Context>(
 fn side_null_branch<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     side: &Expr,
-) -> Result<Guarantees<C::Reference>, C::Error> {
+) -> Result<Guarantees<C::Reference, C::Type>, C::Error> {
     let side = support::unnest(side);
     let side_evaluation = forward_of(state, side)?;
     if !side_evaluation.may_be_null() {
@@ -1288,7 +1345,8 @@ fn side_null_branch<D: EvalDialect, C: Context>(
                 let Some(sources) = null_sources(&callees, &arguments) else {
                     return restrict_none(s, side);
                 };
-                let mut branches: Vec<Guarantees<C::Reference>> = Vec::with_capacity(sources.len());
+                let mut branches: Vec<Guarantees<C::Reference, C::Type>> =
+                    Vec::with_capacity(sources.len());
                 for argument in sources {
                     branches.push(branch(s, |s2| restrict_none(s2, argument))?);
                 }
@@ -1403,24 +1461,32 @@ enum Restriction {
 
 /// How `left op right` taking `is_true` restricts the left side, from the
 /// right side's values.
-fn restriction(
+fn restriction<C: Context>(
     family: Family,
     op: CmpOp,
     is_true: bool,
-    right: &Evaluation,
-    left: &Evaluation,
+    right: &Evaluation<C::Type>,
+    left: &Evaluation<C::Type>,
+    context: &C,
 ) -> Restriction {
-    if !compatible(left.ty(), right.ty()) {
+    let left_scalar = left.scalar(context);
+    let right_scalar = right.scalar(context);
+    if !compatible(&left_scalar, &right_scalar)
+        || (matches!(left_scalar, ScalarType::Enum | ScalarType::Other | ScalarType::Array)
+            && !right_scalar.is_untyped()
+            && left.ty() != right.ty())
+    {
         return Restriction::Skip;
     }
     // A typed value side must not meet an untyped literal's raw datum.
-    if *left.ty() == ScalarType::UnknownLiteral && !right.ty().is_untyped() {
+    if left_scalar == ScalarType::UnknownLiteral && !right_scalar.is_untyped() {
         return Restriction::Skip;
     }
     // An untyped value side reads its values as the other side's type.
     let reinterpreted;
-    let right = if right.ty().is_untyped() && !left.ty().is_untyped() && !left.ty().is_text() {
-        let Some(read) = reinterpreted_as(right, left.ty()) else {
+    let right = if right_scalar.is_untyped() && !left_scalar.is_untyped() && !left_scalar.is_text()
+    {
+        let Some(read) = reinterpreted_as(right, left.ty(), context) else {
             return Restriction::Skip;
         };
         reinterpreted = read;
@@ -1428,6 +1494,7 @@ fn restriction(
     } else {
         right
     };
+    let right_scalar = right.scalar(context);
     match op {
         CmpOp::Eq | CmpOp::NotEq => {
             // A non-identity collation can equate distinct strings, so a
@@ -1438,16 +1505,16 @@ fn restriction(
                     _ => true,
                 }
             };
-            if !identity(left.ty()) || !identity(right.ty()) {
+            if !identity(&left_scalar) || !identity(&right_scalar) {
                 return Restriction::Skip;
             }
-            equality(family, op, is_true, right)
+            equality(family, op, is_true, right, context)
         }
         CmpOp::Less { strict } | CmpOp::Greater { strict } => {
             let greater = matches!(op, CmpOp::Greater { .. });
-            if right.ty().is_number() {
+            if right_scalar.is_number() {
                 ordering_numeric(family, greater, strict, is_true, &right.number_range())
-            } else if orderable(left.ty(), right.ty()) {
+            } else if orderable(&left_scalar, &right_scalar) {
                 if let Values::Listed(listed) = right.values()
                     && let (Some(min), Some(max)) =
                         (listed.iter().next(), listed.iter().next_back())
@@ -1465,17 +1532,22 @@ fn restriction(
 
 /// The listed `source` re-read as `target`, `NULL` where a value casts to
 /// `NULL`, and `None` when one cast stays undecided.
-fn reinterpreted_as(source: &Evaluation, target: &ScalarType) -> Option<Evaluation> {
+fn reinterpreted_as<C: Context>(
+    source: &Evaluation<C::Type>,
+    target: Option<&Type<C::Type>>,
+    context: &C,
+) -> Option<Evaluation<C::Type>> {
     let Values::Listed(listed) = source.values() else {
         return None;
     };
-    let fold =
-        crate::scalar::cast_datums(listed, |datum| crate::scalar::cast(datum, source.ty(), target));
+    let fold = crate::scalar::cast_datums(listed, |datum| {
+        crate::scalar::cast(datum, source.ty(), target, context)
+    });
     if fold.undecided {
         return None;
     }
     let null = source.may_be_null() || fold.null;
-    Some(Evaluation::new(target.clone(), null, source.may_raise(), Values::Listed(fold.values)))
+    Some(Evaluation::new(target.cloned(), null, source.may_raise(), Values::Listed(fold.values)))
 }
 
 /// Whether the categories can compare as values.
@@ -1501,7 +1573,13 @@ fn orderable(left: &ScalarType, right: &ScalarType) -> bool {
 }
 
 /// The set restriction of an equality outcome.
-fn equality(family: Family, op: CmpOp, is_true: bool, right: &Evaluation) -> Restriction {
+fn equality<C: Context>(
+    family: Family,
+    op: CmpOp,
+    is_true: bool,
+    right: &Evaluation<C::Type>,
+    context: &C,
+) -> Restriction {
     let set = match right.values() {
         Values::Listed(listed) if !listed.is_empty() => Some(listed.clone()),
         // A value-less other side reads `NULL` everywhere, so no input takes
@@ -1509,7 +1587,7 @@ fn equality(family: Family, op: CmpOp, is_true: bool, right: &Evaluation) -> Res
         Values::Listed(_) => return Restriction::Dead,
         Values::Unlisted(_) => {
             match point_of(&right.number_range()) {
-                Some(value) if right.ty().is_number() => {
+                Some(value) if right.scalar(context).is_number() => {
                     Some(BTreeSet::from([PgValue::Numeric(value)]))
                 }
                 _ => None,
@@ -1664,7 +1742,7 @@ fn ordering_datum(
 fn apply<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     expression: &Expr,
-    evaluation: &Evaluation,
+    evaluation: &Evaluation<C::Type>,
     restriction: &Restriction,
 ) -> Result<(), C::Error> {
     let Some(values) = apply_values(evaluation, restriction) else {
@@ -1676,7 +1754,10 @@ fn apply<D: EvalDialect, C: Context>(
 
 /// `evaluation`'s values narrowed by `restriction`, `None` when nothing
 /// satisfies it.
-fn apply_values(evaluation: &Evaluation, restriction: &Restriction) -> Option<Values> {
+fn apply_values<H: Clone + Ord + Debug>(
+    evaluation: &Evaluation<H>,
+    restriction: &Restriction,
+) -> Option<Values> {
     match restriction {
         Restriction::Skip => Some(evaluation.values().clone()),
         Restriction::Dead => None,
@@ -1690,7 +1771,10 @@ fn apply_values(evaluation: &Evaluation, restriction: &Restriction) -> Option<Va
 }
 
 /// The values of `evaluation` inside `range`, `None` when none lie in it.
-fn apply_interval(evaluation: &Evaluation, range: &Interval<PgNumeric>) -> Option<Values> {
+fn apply_interval<H: Clone + Ord + Debug>(
+    evaluation: &Evaluation<H>,
+    range: &Interval<PgNumeric>,
+) -> Option<Values> {
     match evaluation.values() {
         Values::Listed(listed) => {
             Some(Values::Listed(support::filter_listed_by_interval(listed, range)))
@@ -1709,7 +1793,11 @@ fn apply_interval(evaluation: &Evaluation, range: &Interval<PgNumeric>) -> Optio
 }
 
 /// The values of `evaluation` kept to, or dropped from, `set`.
-fn apply_set(evaluation: &Evaluation, set: &BTreeSet<PgValue>, keep: bool) -> Values {
+fn apply_set<H: Clone + Ord + Debug>(
+    evaluation: &Evaluation<H>,
+    set: &BTreeSet<PgValue>,
+    keep: bool,
+) -> Values {
     match evaluation.values() {
         Values::Listed(listed) => {
             let kept: BTreeSet<PgValue> =
@@ -1731,7 +1819,11 @@ fn apply_set(evaluation: &Evaluation, set: &BTreeSet<PgValue>, keep: bool) -> Va
 }
 
 /// The listed values between datum bounds; unknown values stay untouched.
-fn apply_side(evaluation: &Evaluation, low: Option<&Side>, high: Option<&Side>) -> Values {
+fn apply_side<H: Clone + Ord + Debug>(
+    evaluation: &Evaluation<H>,
+    low: Option<&Side>,
+    high: Option<&Side>,
+) -> Values {
     let Values::Listed(listed) = evaluation.values() else {
         return evaluation.values().clone();
     };
@@ -1780,14 +1872,15 @@ fn argument_at(call: &Function, position: usize) -> Option<&Expr> {
 }
 
 /// The restriction an ordering outcome sets on a length-like call's result.
-fn length_restriction(
+fn length_restriction<C: Context>(
     family: Family,
     op: CmpOp,
     is_true: bool,
-    other: &Evaluation,
+    other: &Evaluation<C::Type>,
+    context: &C,
 ) -> Option<Interval<PgNumeric>> {
-    let left = Evaluation::unknown(ScalarType::Numeric);
-    match restriction(family, op, is_true, other, &left) {
+    let left = Evaluation::unknown(Type::Builtin(BuiltinType::Numeric(None)));
+    match restriction(family, op, is_true, other, &left, context) {
         Restriction::Interval(range) => Some(range),
         Restriction::Keep(set) if set.len() == 1 => {
             let value = set.iter().next()?.as_numeric()?;
@@ -1805,12 +1898,14 @@ fn apply_length<D: EvalDialect, C: Context>(
     range: &Interval<PgNumeric>,
 ) -> Result<(), C::Error> {
     let evaluation = forward_of(state, arg)?;
-    if matches!(evaluation.ty(), ScalarType::Unknown | ScalarType::Other(_)) {
+    if matches!(evaluation.scalar(state.context), ScalarType::Unknown | ScalarType::Other) {
         // A type the evaluator does not model, such as `char(n)`, may hold
         // text of any length.
         return Ok(());
     }
-    if !evaluation.ty().is_text() && *evaluation.ty() != ScalarType::UnknownLiteral {
+    if !evaluation.scalar(state.context).is_text()
+        && evaluation.scalar(state.context) != ScalarType::UnknownLiteral
+    {
         // A length only bounds text; anything else cannot satisfy the
         // outcome.
         impossible(state);
@@ -1824,7 +1919,10 @@ fn apply_length<D: EvalDialect, C: Context>(
 }
 
 /// The values of `evaluation` whose lengths `range` admits.
-fn apply_length_values(evaluation: &Evaluation, range: &Interval<PgNumeric>) -> Option<Values> {
+fn apply_length_values<H: Clone + Ord + Debug>(
+    evaluation: &Evaluation<H>,
+    range: &Interval<PgNumeric>,
+) -> Option<Values> {
     match evaluation.values() {
         Values::Listed(listed) => {
             let kept: BTreeSet<PgValue> = listed
@@ -1901,24 +1999,34 @@ fn numeric_bound(bound: &Bound<PgNumeric>) -> Bound<u64> {
 
 #[cfg(test)]
 mod tests {
-    use sql_values::postgres::IntegerType;
+    use sql_values::postgres::BuiltinType;
     use sqlparser::dialect::PostgreSqlDialect;
 
     use super::*;
     use crate::{
-        Builtin, Guarantees, NullResult, Outcomes, Rows, ScalarType, TextRules, Values,
+        Builtin, Guarantees, NullResult, Outcomes, Rows, TextRules, Type, Values,
         postgres::PostgreSqlOptions,
         test_context::{ColumnContext, parse, strict_callee},
     };
 
     /// A nullable, non-raising column evaluation.
-    fn unknown_column(ty: ScalarType) -> Evaluation {
-        Evaluation::new(ty, true, false, Values::Unlisted(Unlisted::any()))
+    fn unknown_column(ty: Option<Type>) -> Evaluation {
+        Evaluation::<core::convert::Infallible>::new(
+            ty,
+            true,
+            false,
+            Values::Unlisted(Unlisted::any()),
+        )
     }
 
     /// A never-null, non-raising column evaluation.
-    fn plain_column(ty: ScalarType) -> Evaluation {
-        Evaluation::new(ty, false, false, Values::Unlisted(Unlisted::any()))
+    fn plain_column(ty: Option<Type>) -> Evaluation {
+        Evaluation::<core::convert::Infallible>::new(
+            ty,
+            false,
+            false,
+            Values::Unlisted(Unlisted::any()),
+        )
     }
 
     /// A boolean routine that runs on `NULL` input, returns `NULL` for a
@@ -1930,7 +2038,7 @@ mod tests {
             null_result: NullResult::AnyInput,
             volatility: crate::context::Volatility::Immutable,
             kind: crate::context::CalleeKind::Normal,
-            returns: ScalarType::Boolean,
+            returns: Some(Type::Builtin(BuiltinType::Boolean)),
             returns_set: false,
             error: true,
             inlinable: false,
@@ -1945,9 +2053,9 @@ mod tests {
 
     /// PostgreSQL's `length(text)`.
     fn length_callee() -> crate::Callee {
-        let mut callee = only_on_null_input(crate::test_context::strict_callee(
-            ScalarType::Integer(sql_values::postgres::IntegerType::Integer),
-        ));
+        let mut callee = only_on_null_input(crate::test_context::strict_callee(Some(
+            Type::Builtin(BuiltinType::Integer),
+        )));
         callee.builtin = Some(Builtin::Length);
         callee
     }
@@ -1978,7 +2086,9 @@ mod tests {
     /// Whether the subject may be `NULL`, reading an unrestricted subject as
     /// nullable.
     fn nullable(guarantees: &Guarantees<String>, name: &str) -> bool {
-        guarantees.reference(&name.to_string()).is_none_or(Evaluation::may_be_null)
+        guarantees
+            .reference(&name.to_string())
+            .is_none_or(Evaluation::<core::convert::Infallible>::may_be_null)
     }
 
     #[test]
@@ -1986,7 +2096,7 @@ mod tests {
         let expression = parse("x IN ('a', 'b')");
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
             &expression,
             Outcomes::TRUE,
         );
@@ -2003,7 +2113,7 @@ mod tests {
     /// raise or a rounded one.
     #[test]
     fn typed_members_compare_under_their_own_type() {
-        let x = plain_column(ScalarType::Integer(IntegerType::Integer));
+        let x = plain_column(Some(Type::Builtin(BuiltinType::Integer)));
         let admits = |sql: &str, outcomes: Outcomes, value: i64| {
             let guarantees = implied_with(
                 ColumnContext::new().with_column("x", x.clone()),
@@ -2027,28 +2137,45 @@ mod tests {
     /// integer among `numeric`s reads as a `numeric`.
     #[test]
     fn typed_members_of_each_type_narrow_their_column() {
-        let implied = |name: &str, ty: ScalarType, sql: &str, outcomes: Outcomes| {
+        let implied = |name: &str, ty: Option<Type>, sql: &str, outcomes: Outcomes| {
             implied_with(
                 ColumnContext::new().with_column(name, plain_column(ty)),
                 &parse(sql),
                 outcomes,
             )
         };
-        let n = implied("n", ScalarType::Numeric, "n IN (1, 1.5)", Outcomes::TRUE);
+        let n = implied(
+            "n",
+            Some(Type::Builtin(BuiltinType::Numeric(None))),
+            "n IN (1, 1.5)",
+            Outcomes::TRUE,
+        );
         let n = column(&n, "n");
         assert!(n.may_be(&PgValue::Numeric(PgNumeric::from(1))));
         assert!(!n.may_be(&PgValue::Numeric(PgNumeric::from(2))));
-        let b = implied("b", ScalarType::Boolean, "b IN (true)", Outcomes::TRUE);
+        let b =
+            implied("b", Some(Type::Builtin(BuiltinType::Boolean)), "b IN (true)", Outcomes::TRUE);
         let b = column(&b, "b");
         assert!(b.may_be(&PgValue::Boolean(true)) && !b.may_be(&PgValue::Boolean(false)));
-        let d = implied("d", ScalarType::Date, "d IN (DATE '2024-03-01')", Outcomes::TRUE);
+        let d = implied(
+            "d",
+            Some(Type::Builtin(BuiltinType::Date)),
+            "d IN (DATE '2024-03-01')",
+            Outcomes::TRUE,
+        );
         let d = column(&d, "d");
         let day =
             |text: &str| PgValue::Date(sql_values::postgres::parse_date(text).expect("a date"));
         assert!(d.may_be(&day("2024-03-01")) && !d.may_be(&day("2025-01-01")));
         let ts = "ts IN (TIMESTAMP '2024-03-01 10:00')";
-        assert!(!implied("ts", ScalarType::Timestamp, ts, Outcomes::TRUE).is_impossible());
-        assert!(!implied("ts", ScalarType::Timestamp, ts, Outcomes::FALSE).is_impossible());
+        assert!(
+            !implied("ts", Some(Type::Builtin(BuiltinType::Timestamp(None))), ts, Outcomes::TRUE)
+                .is_impossible()
+        );
+        assert!(
+            !implied("ts", Some(Type::Builtin(BuiltinType::Timestamp(None))), ts, Outcomes::FALSE)
+                .is_impossible()
+        );
     }
 
     /// `jsonb` members read as the type a `jsonb` column has, so they
@@ -2058,8 +2185,14 @@ mod tests {
         let jsonb =
             |text: &str| PgValue::Jsonb(sql_values::postgres::PgJsonb::parse(text).unwrap());
         let context = ColumnContext::new()
-            .with_column("j", plain_column(ScalarType::catalog("jsonb")))
-            .with_column("k", Evaluation::known(jsonb("[1, 2]"), ScalarType::catalog("jsonb")));
+            .with_column("j", plain_column(Some(Type::Builtin(BuiltinType::Jsonb))))
+            .with_column(
+                "k",
+                Evaluation::<core::convert::Infallible>::known(
+                    jsonb("[1, 2]"),
+                    Some(Type::Builtin(BuiltinType::Jsonb)),
+                ),
+            );
         let guarantees = implied_with(context, &parse("j IN (k)"), Outcomes::TRUE);
         let j = column(&guarantees, "j");
         assert!(j.may_be(&jsonb("[1, 2]")));
@@ -2074,20 +2207,29 @@ mod tests {
         let member = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
         let other = "00000000-0000-0000-0000-000000000000";
         let context = ColumnContext::new()
-            .with_column("u", plain_column(ScalarType::catalog("uuid")))
-            .with_column("k", Evaluation::known(uuid(member), ScalarType::catalog("uuid")));
+            .with_column("u", plain_column(Some(Type::Builtin(BuiltinType::Uuid))))
+            .with_column(
+                "k",
+                Evaluation::<core::convert::Infallible>::known(
+                    uuid(member),
+                    Some(Type::Builtin(BuiltinType::Uuid)),
+                ),
+            );
         let guarantees = implied_with(context, &parse("u IN (k)"), Outcomes::TRUE);
         let u = column(&guarantees, "u");
         assert!(u.may_be(&uuid(member)));
         assert!(!u.may_be(&uuid(other)));
 
-        let uuids = typed_members(Values::Listed([uuid(member), uuid(other)].into()), false);
-        assert_eq!(uuids.ty(), &ScalarType::catalog("uuid"));
-        let mixed = typed_members(
+        let uuids = typed_members::<core::convert::Infallible>(
+            Values::Listed([uuid(member), uuid(other)].into()),
+            false,
+        );
+        assert_eq!(uuids.ty(), Some(&Type::Builtin(BuiltinType::Uuid)));
+        let mixed = typed_members::<core::convert::Infallible>(
             Values::Listed([uuid(member), PgValue::Text(other.into())].into()),
             false,
         );
-        assert_eq!(mixed.ty(), &ScalarType::Unknown);
+        assert_eq!(mixed.ty(), None);
     }
 
     #[test]
@@ -2102,15 +2244,16 @@ mod tests {
             (BuiltinType::Interval(IntervalTypmod::UNMODIFIED), "1 month"),
         ] {
             let value = cast_literal(Literal::Quoted(input), target).unwrap().into();
-            let members = typed_members(Values::Listed([value].into()), false);
-            assert_eq!(members.ty(), &ScalarType::catalog(target.catalog_name()));
+            let members =
+                typed_members::<core::convert::Infallible>(Values::Listed([value].into()), false);
+            assert_eq!(members.ty(), Some(&Type::Builtin(target)));
         }
     }
 
     #[test]
     fn a_false_equality_keeps_the_apart_values_of_a_multi_value_side() {
-        let x = Evaluation::new(
-            ScalarType::Text(TextRules::DEFAULT),
+        let x = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Text)),
             false,
             false,
             Values::Listed(BTreeSet::from([
@@ -2136,8 +2279,11 @@ mod tests {
         let expression = parse("f(x)");
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
-                .with_callee("f", crate::test_context::strict_callee(ScalarType::Boolean))
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
+                .with_callee(
+                    "f",
+                    crate::test_context::strict_callee(Some(Type::Builtin(BuiltinType::Boolean))),
+                )
                 .with_callee("f", other),
             &expression,
             Outcomes::TRUE,
@@ -2150,7 +2296,7 @@ mod tests {
         let expression = parse("length(x) <= 10");
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
                 .with_callee("length", length_callee()),
             &expression,
             Outcomes::NOT_FALSE,
@@ -2167,7 +2313,7 @@ mod tests {
         let expression = parse("length(x) < 3 AND length(x) > 10");
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", plain_column(ScalarType::Text(TextRules::DEFAULT)))
+                .with_column("x", plain_column(Some(Type::Builtin(BuiltinType::Text))))
                 .with_callee("length", length_callee()),
             &expression,
             Outcomes::NOT_FALSE,
@@ -2176,7 +2322,7 @@ mod tests {
 
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
                 .with_callee("length", length_callee()),
             &expression,
             Outcomes::NOT_FALSE,
@@ -2191,8 +2337,8 @@ mod tests {
         let expression = parse("(a IS NULL AND b IS NULL) OR (a IS NOT NULL AND b IS NOT NULL)");
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("a", Evaluation::null(ScalarType::Unknown))
-                .with_column("b", unknown_column(ScalarType::Unknown)),
+                .with_column("a", Evaluation::<core::convert::Infallible>::null(None))
+                .with_column("b", unknown_column(None)),
             &expression,
             Outcomes::NOT_FALSE,
         );
@@ -2205,7 +2351,7 @@ mod tests {
         let expression = parse("x <> ''");
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
             &expression,
             Outcomes::TRUE,
         );
@@ -2219,7 +2365,8 @@ mod tests {
     fn greater_bounds_from_below() {
         let expression = parse("x > 5");
         let guarantees = implied_with(
-            ColumnContext::new().with_column("x", unknown_column(ScalarType::Numeric)),
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None))))),
             &expression,
             Outcomes::TRUE,
         );
@@ -2233,7 +2380,8 @@ mod tests {
     fn greater_equal_false_bounds_from_above() {
         let expression = parse("x >= 5");
         let guarantees = implied_with(
-            ColumnContext::new().with_column("x", unknown_column(ScalarType::Numeric)),
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None))))),
             &expression,
             Outcomes::FALSE,
         );
@@ -2247,7 +2395,8 @@ mod tests {
     fn equality_keeps_the_value() {
         let expression = parse("x = 7");
         let guarantees = implied_with(
-            ColumnContext::new().with_column("x", unknown_column(ScalarType::Numeric)),
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None))))),
             &expression,
             Outcomes::TRUE,
         );
@@ -2263,7 +2412,7 @@ mod tests {
         let expression = parse("x = 3.5");
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Integer(IntegerType::Integer))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Integer)))),
             &expression,
             Outcomes::TRUE,
         );
@@ -2274,7 +2423,8 @@ mod tests {
     fn between_bounds_both_sides() {
         let expression = parse("x BETWEEN 1 AND 10");
         let guarantees = implied_with(
-            ColumnContext::new().with_column("x", unknown_column(ScalarType::Numeric)),
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None))))),
             &expression,
             Outcomes::TRUE,
         );
@@ -2289,7 +2439,8 @@ mod tests {
     fn not_comparison_flips_the_outcome() {
         let expression = parse("NOT (x < 3)");
         let guarantees = implied_with(
-            ColumnContext::new().with_column("x", unknown_column(ScalarType::Numeric)),
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None))))),
             &expression,
             Outcomes::TRUE,
         );
@@ -2303,7 +2454,7 @@ mod tests {
     fn is_null_makes_the_column_always_null() {
         let expression = parse("x IS NULL");
         let guarantees = implied_with(
-            ColumnContext::new().with_column("x", unknown_column(ScalarType::Unknown)),
+            ColumnContext::new().with_column("x", unknown_column(None)),
             &expression,
             Outcomes::TRUE,
         );
@@ -2315,7 +2466,7 @@ mod tests {
     fn is_not_null_makes_the_column_non_null() {
         let expression = parse("x IS NOT NULL");
         let guarantees = implied_with(
-            ColumnContext::new().with_column("x", unknown_column(ScalarType::Unknown)),
+            ColumnContext::new().with_column("x", unknown_column(None)),
             &expression,
             Outcomes::TRUE,
         );
@@ -2328,7 +2479,7 @@ mod tests {
         let expression = parse("(v)::text = 'read'::text");
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("v", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("v", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
             &expression,
             Outcomes::TRUE,
         );
@@ -2344,7 +2495,7 @@ mod tests {
         let expression = parse("v = ANY ((ARRAY['read', 'write'])::varchar(2)[])");
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("v", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("v", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
             &expression,
             Outcomes::TRUE,
         );
@@ -2361,7 +2512,7 @@ mod tests {
         let expression = parse("(v)::varchar(2) = 're'");
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("v", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("v", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
             &expression,
             Outcomes::TRUE,
         );
@@ -2372,8 +2523,11 @@ mod tests {
     fn a_case_insensitive_column_cast_keeps_the_restriction_off_the_column() {
         let expression = parse("(v)::text = 'read'::text");
         let guarantees = implied_with(
-            ColumnContext::new()
-                .with_column("v", unknown_column(ScalarType::Text(TextRules::UNKNOWN))),
+            ColumnContext::new().with_column(
+                "v",
+                unknown_column(Some(Type::Builtin(BuiltinType::Text)))
+                    .with_collation(TextRules::UNKNOWN),
+            ),
             &expression,
             Outcomes::TRUE,
         );
@@ -2385,8 +2539,8 @@ mod tests {
         let expression = parse("x = ANY (ARRAY[col])");
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
-                .with_column("col", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
+                .with_column("col", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
             &expression,
             Outcomes::TRUE,
         );
@@ -2412,9 +2566,9 @@ mod tests {
 
     #[test]
     fn numeric_any_all_restrict_as_postgres_reads_them() {
-        let x = plain_column(ScalarType::Numeric);
-        let v = Evaluation::new(
-            ScalarType::Integer(IntegerType::Integer),
+        let x = plain_column(Some(Type::Builtin(BuiltinType::Numeric(None))));
+        let v = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Integer)),
             false,
             false,
             Values::Listed(BTreeSet::from([PgValue::Integer(3), PgValue::Integer(5)])),
@@ -2462,8 +2616,8 @@ mod tests {
 
     /// Non-`NULL` integers holding `values`.
     fn listed_integers(values: &[i64]) -> Evaluation {
-        Evaluation::new(
-            ScalarType::Integer(IntegerType::Integer),
+        Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Integer)),
             false,
             false,
             Values::Listed(values.iter().copied().map(PgValue::Integer).collect()),
@@ -2473,7 +2627,7 @@ mod tests {
     /// The nullable integer columns `o` and `k` beside a nested query
     /// projecting `{1, 2}` and `{5}` over `rows`.
     fn row_context(rows: Rows) -> ColumnContext {
-        let int = || unknown_column(ScalarType::Integer(IntegerType::Integer));
+        let int = || unknown_column(Some(Type::Builtin(BuiltinType::Integer)));
         ColumnContext::new()
             .with_column("o", int())
             .with_column("k", int())
@@ -2545,11 +2699,15 @@ mod tests {
     /// whatever `x` holds.
     #[test]
     fn an_in_subquery_over_an_always_null_column_reads_false_on_empty_rows() {
-        let v =
-            Evaluation::new(ScalarType::Integer(IntegerType::Integer), true, false, Values::none());
+        let v = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Integer)),
+            true,
+            false,
+            Values::none(),
+        );
         let guarantees = quantified_over(
             Rows { none: true, one: false, many: true },
-            unknown_column(ScalarType::Integer(IntegerType::Integer)),
+            unknown_column(Some(Type::Builtin(BuiltinType::Integer))),
             v,
             "x IN (SELECT v FROM q)",
             Outcomes::FALSE,
@@ -2561,18 +2719,23 @@ mod tests {
     /// over two distinct cast members never does either.
     #[test]
     fn a_member_set_no_value_can_satisfy_is_impossible_to_read_true() {
-        let v =
-            Evaluation::new(ScalarType::Integer(IntegerType::Integer), true, false, Values::none());
+        let v = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Integer)),
+            true,
+            false,
+            Values::none(),
+        );
         let guarantees = quantified_over(
             Rows { none: false, one: true, many: true },
-            unknown_column(ScalarType::Integer(IntegerType::Integer)),
+            unknown_column(Some(Type::Builtin(BuiltinType::Integer))),
             v,
             "x IN (SELECT v FROM q)",
             Outcomes::TRUE,
         );
         assert!(guarantees.is_impossible());
         let guarantees = implied_with(
-            ColumnContext::new().with_column("x", unknown_column(ScalarType::Numeric)),
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None))))),
             &parse("x = ALL (ARRAY[1, 2]::numeric[])"),
             Outcomes::TRUE,
         );
@@ -2583,8 +2746,8 @@ mod tests {
     /// so `IN` reads its values as a possibility, not as members all at once.
     #[test]
     fn an_in_list_member_that_is_not_a_constant_reads_one_value() {
-        let listed = Evaluation::new(
-            ScalarType::Integer(IntegerType::Integer),
+        let listed = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Integer)),
             false,
             false,
             Values::Listed(BTreeSet::from([PgValue::Integer(1), PgValue::Integer(2)])),
@@ -2611,9 +2774,17 @@ mod tests {
     /// equality outcome.
     #[test]
     fn a_value_less_side_admits_no_equality_outcome() {
-        let nothing = Evaluation::null(ScalarType::Integer(IntegerType::Integer));
+        let nothing = Evaluation::<core::convert::Infallible>::null(Some(Type::Builtin(
+            BuiltinType::Integer,
+        )));
         for is_true in [true, false] {
-            let restriction = super::equality(Family::Single, CmpOp::Eq, is_true, &nothing);
+            let restriction = super::equality(
+                Family::Single,
+                CmpOp::Eq,
+                is_true,
+                &nothing,
+                &ColumnContext::new(),
+            );
             assert!(matches!(restriction, Restriction::Dead));
         }
     }
@@ -2623,14 +2794,15 @@ mod tests {
     #[test]
     fn an_ordering_against_listed_text_keeps_an_unlisted_side_open() {
         let byte = |text: &str| PgValue::Text(text.to_string());
-        let v = Evaluation::new(
-            ScalarType::Text(TextRules::C),
+        let v = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Text)),
             false,
             false,
             Values::Listed(BTreeSet::from([byte("a"), byte("e")])),
-        );
+        )
+        .with_collation(TextRules::C);
         let guarantees = quantified(
-            plain_column(ScalarType::Text(TextRules::C)),
+            plain_column(Some(Type::Builtin(BuiltinType::Text))).with_collation(TextRules::C),
             v,
             "x < ANY (SELECT v FROM q)",
             Outcomes::TRUE,
@@ -2642,15 +2814,15 @@ mod tests {
     /// `<> ANY` reads `FALSE` on an empty row set whatever `x` holds.
     #[test]
     fn an_any_reading_false_over_possibly_empty_rows_admits_every_value() {
-        let v = Evaluation::new(
-            ScalarType::Integer(IntegerType::Integer),
+        let v = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Integer)),
             false,
             false,
             Values::Listed(BTreeSet::from([PgValue::Integer(1), PgValue::Integer(2)])),
         );
         let guarantees = quantified_over(
             Rows { none: true, one: false, many: true },
-            plain_column(ScalarType::Integer(IntegerType::Integer)),
+            plain_column(Some(Type::Builtin(BuiltinType::Integer))),
             v,
             "x <> ANY (SELECT v FROM q)",
             Outcomes::FALSE,
@@ -2661,8 +2833,8 @@ mod tests {
     /// `< ANY` reads `FALSE` on an empty row set whatever `x` holds.
     #[test]
     fn a_less_any_reading_false_over_possibly_empty_rows_admits_every_value() {
-        let v = Evaluation::new(
-            ScalarType::Numeric,
+        let v = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Numeric(None))),
             false,
             false,
             Values::Unlisted(Unlisted {
@@ -2676,7 +2848,7 @@ mod tests {
         );
         let guarantees = quantified_over(
             Rows { none: true, one: false, many: true },
-            plain_column(ScalarType::Numeric),
+            plain_column(Some(Type::Builtin(BuiltinType::Numeric(None)))),
             v,
             "x < ANY (SELECT v FROM q)",
             Outcomes::FALSE,
@@ -2690,14 +2862,14 @@ mod tests {
     fn a_listed_date_all_reading_true_keeps_the_values_past_the_min() {
         let day =
             |text: &str| PgValue::Date(sql_values::postgres::parse_date(text).expect("a date"));
-        let v = Evaluation::new(
-            ScalarType::Date,
+        let v = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Date)),
             false,
             false,
             Values::Listed(BTreeSet::from([day("2024-01-01"), day("2024-06-01")])),
         );
-        let x = Evaluation::new(
-            ScalarType::Date,
+        let x = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Date)),
             false,
             false,
             Values::Listed(BTreeSet::from([day("2024-03-01"), day("2025-01-01")])),
@@ -2717,7 +2889,7 @@ mod tests {
 
     #[test]
     fn a_null_member_keeps_the_rows_postgres_reads_as_null() {
-        let x = plain_column(ScalarType::Numeric);
+        let x = plain_column(Some(Type::Builtin(BuiltinType::Numeric(None))));
         let admits = |sql: &str, value: i64| {
             let guarantees = implied_with(
                 ColumnContext::new().with_column("x", x.clone()),
@@ -2738,7 +2910,8 @@ mod tests {
     #[test]
     fn any_reads_a_parenthesised_array() {
         let guarantees = implied_with(
-            ColumnContext::new().with_column("x", plain_column(ScalarType::Numeric)),
+            ColumnContext::new()
+                .with_column("x", plain_column(Some(Type::Builtin(BuiltinType::Numeric(None))))),
             &parse("x = ANY ((ARRAY[3, 5]))"),
             Outcomes::TRUE,
         );
@@ -2753,7 +2926,10 @@ mod tests {
     fn any_reads_every_element_of_a_multidimensional_constructor() {
         for sql in ["x = ANY (ARRAY[[1, 2], [3, 5]])", "x = ANY (ARRAY[[1, NULL], [3, 5]])"] {
             let guarantees = implied_with(
-                ColumnContext::new().with_column("x", plain_column(ScalarType::Numeric)),
+                ColumnContext::new().with_column(
+                    "x",
+                    plain_column(Some(Type::Builtin(BuiltinType::Numeric(None)))),
+                ),
                 &parse(sql),
                 Outcomes::TRUE,
             );
@@ -2766,7 +2942,10 @@ mod tests {
     /// An untyped literal term reads through the `boolean` input.
     #[test]
     fn an_untyped_literal_term_reads_as_a_boolean() {
-        let context = || ColumnContext::new().with_column("b", plain_column(ScalarType::Boolean));
+        let context = || {
+            ColumnContext::new()
+                .with_column("b", plain_column(Some(Type::Builtin(BuiltinType::Boolean))))
+        };
         assert!(!implied_with(context(), &parse("'t' AND b"), Outcomes::TRUE).is_impossible());
         assert!(!implied_with(context(), &parse("'f' OR b"), Outcomes::FALSE).is_impossible());
         assert!(implied_with(context(), &parse("'f' AND b"), Outcomes::TRUE).is_impossible());
@@ -2775,7 +2954,7 @@ mod tests {
     /// An untyped ordering bound reads as the column type.
     #[test]
     fn an_untyped_ordering_bound_reads_as_the_column_type() {
-        let x = plain_column(ScalarType::Numeric);
+        let x = plain_column(Some(Type::Builtin(BuiltinType::Numeric(None))));
         let admits = |sql: &str, outcomes: Outcomes, value: &str| {
             let guarantees = implied_with(
                 ColumnContext::new().with_column("x", x.clone()),
@@ -2794,7 +2973,7 @@ mod tests {
 
     #[test]
     fn an_untyped_literal_reads_as_the_column_type() {
-        let x = plain_column(ScalarType::Numeric);
+        let x = plain_column(Some(Type::Builtin(BuiltinType::Numeric(None))));
         // `x = '1'` reads the literal as `numeric`, so only one survives.
         let guarantees = implied_with(
             ColumnContext::new().with_column("x", x.clone()),
@@ -2816,7 +2995,7 @@ mod tests {
         assert!(evaluation.may_be(&PgValue::Numeric(PgNumeric::from(2))));
         assert!(!evaluation.may_be(&PgValue::Numeric(PgNumeric::from(3))));
         // `b = 'true'` reads the literal as `boolean`, so `b` stays true.
-        let b = plain_column(ScalarType::Boolean);
+        let b = plain_column(Some(Type::Builtin(BuiltinType::Boolean)));
         let guarantees = implied_with(
             ColumnContext::new().with_column("b", b.clone()),
             &parse("b = 'true'"),
@@ -2834,16 +3013,23 @@ mod tests {
         );
         assert!(guarantees.is_impossible());
         // An unlisted untyped side reads no membership.
-        let any = Evaluation::new(
-            ScalarType::UnknownLiteral,
+        let any = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Unknown)),
             false,
             false,
             Values::Unlisted(Unlisted::any()),
         );
-        assert!(super::reinterpreted_as(&any, &ScalarType::Numeric).is_none());
+        assert!(
+            super::reinterpreted_as(
+                &any,
+                Some(Type::Builtin(BuiltinType::Numeric(None))).as_ref(),
+                &ColumnContext::new()
+            )
+            .is_none()
+        );
         // A literal the type's input refuses drops out of the membership.
-        let literals = Evaluation::new(
-            ScalarType::UnknownLiteral,
+        let literals = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Unknown)),
             false,
             false,
             Values::Listed(BTreeSet::from([
@@ -2851,14 +3037,18 @@ mod tests {
                 PgValue::Text("abc".to_string()),
             ])),
         );
-        let read = super::reinterpreted_as(&literals, &ScalarType::Numeric);
+        let read = super::reinterpreted_as(
+            &literals,
+            Some(Type::Builtin(BuiltinType::Numeric(None))).as_ref(),
+            &ColumnContext::new(),
+        );
         assert_eq!(
-            read.as_ref().and_then(Evaluation::constant),
+            read.as_ref().and_then(Evaluation::<core::convert::Infallible>::constant),
             Some(&PgValue::Numeric(PgNumeric::from(1)))
         );
         // A `jsonb` `null` re-read as a scalar type is `NULL`.
-        let mixed = Evaluation::new(
-            ScalarType::Unknown,
+        let mixed = Evaluation::<core::convert::Infallible>::new(
+            None,
             false,
             false,
             Values::Listed(BTreeSet::from([
@@ -2866,15 +3056,19 @@ mod tests {
                 PgValue::Jsonb(sql_values::postgres::PgJsonb::parse("null").unwrap()),
             ])),
         );
-        let read = super::reinterpreted_as(&mixed, &ScalarType::Integer(IntegerType::Integer))
-            .expect("every member casts");
+        let read = super::reinterpreted_as(
+            &mixed,
+            Some(Type::Builtin(BuiltinType::Integer)).as_ref(),
+            &ColumnContext::new(),
+        )
+        .expect("every member casts");
         assert!(read.may_be_null());
         assert_eq!(read.constant_value(), Some(&PgValue::Integer(1)));
     }
 
     #[test]
     fn not_equal_quantifiers_restrict_as_postgres_reads_them() {
-        let x = plain_column(ScalarType::Numeric);
+        let x = plain_column(Some(Type::Builtin(BuiltinType::Numeric(None))));
         let admits = |guarantees: &Guarantees<String>, value: i64| {
             column(guarantees, "x").may_be(&PgValue::Numeric(PgNumeric::from(value)))
         };
@@ -2924,7 +3118,8 @@ mod tests {
     #[test]
     fn an_all_null_over_a_null_member_keeps_the_equal_value() {
         let guarantees = implied_with(
-            ColumnContext::new().with_column("x", unknown_column(ScalarType::Numeric)),
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None))))),
             &parse("x = ALL (ARRAY[1, NULL])"),
             Outcomes::NULL,
         );
@@ -2940,18 +3135,20 @@ mod tests {
         // `x` holds two byte-ordered values, and the query projects `a` and
         // `e` around them.
         let byte = |text: &str| PgValue::Text(text.to_string());
-        let x = Evaluation::new(
-            ScalarType::Text(TextRules::C),
+        let x = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Text)),
             false,
             false,
             Values::Listed(BTreeSet::from([byte("`"), byte("b")])),
-        );
-        let v = Evaluation::new(
-            ScalarType::Text(TextRules::C),
+        )
+        .with_collation(TextRules::C);
+        let v = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Text)),
             false,
             false,
             Values::Listed(BTreeSet::from([byte("a"), byte("e")])),
-        );
+        )
+        .with_collation(TextRules::C);
         let keeps: BTreeSet<PgValue> = [byte("`"), byte("b")].into();
         let only_b: BTreeSet<PgValue> = [byte("b")].into();
         let expected: &[(&str, Outcomes, &BTreeSet<PgValue>)] = &[
@@ -2987,10 +3184,10 @@ mod tests {
     impl EvalDialect for CountsAnyArgument {
         type Options = ();
 
-        fn counted_length_argument(
+        fn counted_length_argument<H>(
             &self,
             _call: &Function,
-            _callees: &[crate::Callee],
+            _callees: &[crate::Callee<H>],
             _options: &Self::Options,
         ) -> Option<usize> {
             Some(0)
@@ -3064,8 +3261,8 @@ mod tests {
     /// a condition read against every row reads against one row backward.
     #[test]
     fn a_subquery_condition_reads_any_row_backward() {
-        let int4 = ScalarType::Integer(sql_values::postgres::IntegerType::Integer);
-        let listed = Evaluation::new(
+        let int4 = Some(Type::Builtin(BuiltinType::Integer));
+        let listed = Evaluation::<core::convert::Infallible>::new(
             int4.clone(),
             false,
             false,
@@ -3084,7 +3281,7 @@ mod tests {
             assert!(x.is_none_or(|x| x.may_be(&PgValue::Integer(1))), "{sql}");
         }
         // An empty row set reads `FALSE` to `ANY` whatever `x` holds.
-        let one = Evaluation::known(PgValue::Integer(1), int4);
+        let one = Evaluation::<core::convert::Infallible>::known(PgValue::Integer(1), int4);
         let rows = Rows { none: true, one: true, many: false };
         let guarantees = quantified_over(
             rows,
@@ -3101,7 +3298,7 @@ mod tests {
     fn no_outcome_marks_the_guarantees_impossible() {
         let expression = parse("x IS NULL");
         let guarantees = implied_with(
-            ColumnContext::new().with_column("x", unknown_column(ScalarType::Unknown)),
+            ColumnContext::new().with_column("x", unknown_column(None)),
             &expression,
             Outcomes::NONE,
         );
@@ -3111,8 +3308,8 @@ mod tests {
     #[test]
     fn a_multi_outcome_admitting_no_single_is_impossible() {
         // `x` is certainly `true`, so `NOT TRUE` admits nothing.
-        let x = Evaluation::new(
-            ScalarType::Boolean,
+        let x = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Boolean)),
             false,
             false,
             Values::Listed(BTreeSet::from([PgValue::Boolean(true)])),
@@ -3128,7 +3325,7 @@ mod tests {
         // A `true` or `false` outcome narrows only the `NULL` possibility.
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
             &expression,
             Outcomes::TRUE,
         );
@@ -3136,15 +3333,15 @@ mod tests {
         assert!(!nullable(&guarantees, "x"));
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
             &expression,
             Outcomes::FALSE,
         );
         assert!(!guarantees.is_impossible());
         assert!(!nullable(&guarantees, "x"));
         // `x IS TRUE` keeps every value a non-`boolean` `x` may hold.
-        let x = Evaluation::new(
-            ScalarType::Numeric,
+        let x = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Numeric(None))),
             false,
             false,
             Values::Listed(BTreeSet::from([
@@ -3161,7 +3358,7 @@ mod tests {
         // A `NULL` outcome narrows a nullable subject to `NULL` alone.
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
             &expression,
             Outcomes::NULL,
         );
@@ -3169,7 +3366,7 @@ mod tests {
         // A never-`NULL` subject admits no outcome at all.
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", plain_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", plain_column(Some(Type::Builtin(BuiltinType::Text)))),
             &expression,
             Outcomes::NULL,
         );
@@ -3181,7 +3378,7 @@ mod tests {
         // Outer parentheses read the inner expression.
         let expression = parse("((x IS NULL))");
         let guarantees = implied_with(
-            ColumnContext::new().with_column("x", unknown_column(ScalarType::Unknown)),
+            ColumnContext::new().with_column("x", unknown_column(None)),
             &expression,
             Outcomes::TRUE,
         );
@@ -3194,13 +3391,15 @@ mod tests {
         // keeps the type with unlisted values, and the subject stays on the
         // expression it names.
         let guarantees = implied_with(
-            ColumnContext::new().with_column("x", unknown_column(ScalarType::Boolean)),
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Boolean)))),
             &parse("+x"),
             Outcomes::TRUE,
         );
         assert!(!guarantees.is_impossible());
         let guarantees = implied_with(
-            ColumnContext::new().with_column("x", plain_column(ScalarType::Boolean)),
+            ColumnContext::new()
+                .with_column("x", plain_column(Some(Type::Builtin(BuiltinType::Boolean)))),
             &parse("+x"),
             Outcomes::NULL,
         );
@@ -3213,8 +3412,8 @@ mod tests {
     fn an_operator_less_binary_op_rules_out_the_outcome() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Boolean))
-                .with_column("y", unknown_column(ScalarType::Boolean)),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Boolean))))
+                .with_column("y", unknown_column(Some(Type::Builtin(BuiltinType::Boolean)))),
             &parse("x + y"),
             Outcomes::TRUE,
         );
@@ -3225,8 +3424,8 @@ mod tests {
     fn a_true_conjunction_makes_both_sides_true() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("a", unknown_column(ScalarType::Boolean))
-                .with_column("b", unknown_column(ScalarType::Boolean)),
+                .with_column("a", unknown_column(Some(Type::Builtin(BuiltinType::Boolean))))
+                .with_column("b", unknown_column(Some(Type::Builtin(BuiltinType::Boolean)))),
             &parse("a AND b"),
             Outcomes::TRUE,
         );
@@ -3244,8 +3443,8 @@ mod tests {
         // on its own, so each side is left open.
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("a", unknown_column(ScalarType::Boolean))
-                .with_column("b", unknown_column(ScalarType::Boolean)),
+                .with_column("a", unknown_column(Some(Type::Builtin(BuiltinType::Boolean))))
+                .with_column("b", unknown_column(Some(Type::Builtin(BuiltinType::Boolean)))),
             &parse("a AND b"),
             Outcomes::FALSE,
         );
@@ -3257,8 +3456,8 @@ mod tests {
     fn a_null_conjunction_keeps_a_null_side_and_a_true_side() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("a", unknown_column(ScalarType::Boolean))
-                .with_column("b", unknown_column(ScalarType::Boolean)),
+                .with_column("a", unknown_column(Some(Type::Builtin(BuiltinType::Boolean))))
+                .with_column("b", unknown_column(Some(Type::Builtin(BuiltinType::Boolean)))),
             &parse("a AND b"),
             Outcomes::NULL,
         );
@@ -3279,8 +3478,8 @@ mod tests {
         // own.
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("a", unknown_column(ScalarType::Boolean))
-                .with_column("b", unknown_column(ScalarType::Boolean)),
+                .with_column("a", unknown_column(Some(Type::Builtin(BuiltinType::Boolean))))
+                .with_column("b", unknown_column(Some(Type::Builtin(BuiltinType::Boolean)))),
             &parse("a OR b"),
             Outcomes::TRUE,
         );
@@ -3293,8 +3492,8 @@ mod tests {
     fn a_false_disjunction_makes_both_sides_false() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("a", unknown_column(ScalarType::Boolean))
-                .with_column("b", unknown_column(ScalarType::Boolean)),
+                .with_column("a", unknown_column(Some(Type::Builtin(BuiltinType::Boolean))))
+                .with_column("b", unknown_column(Some(Type::Builtin(BuiltinType::Boolean)))),
             &parse("a OR b"),
             Outcomes::FALSE,
         );
@@ -3310,8 +3509,8 @@ mod tests {
     fn a_null_disjunction_keeps_false_or_null_sides() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("a", unknown_column(ScalarType::Boolean))
-                .with_column("b", unknown_column(ScalarType::Boolean)),
+                .with_column("a", unknown_column(Some(Type::Builtin(BuiltinType::Boolean))))
+                .with_column("b", unknown_column(Some(Type::Builtin(BuiltinType::Boolean)))),
             &parse("a OR b"),
             Outcomes::NULL,
         );
@@ -3340,7 +3539,10 @@ mod tests {
         }
         let mut context = ColumnContext::new();
         for i in 0..33 {
-            context = context.with_column(&format!("a{i}"), unknown_column(ScalarType::Boolean));
+            context = context.with_column(
+                &format!("a{i}"),
+                unknown_column(Some(Type::Builtin(BuiltinType::Boolean))),
+            );
         }
         let guarantees = implied_with(context, &expression, Outcomes::TRUE);
         assert!(!guarantees.is_impossible());
@@ -3372,7 +3574,10 @@ mod tests {
         }
         let mut context = ColumnContext::new();
         for i in 0..33 {
-            context = context.with_column(&format!("a{i}"), unknown_column(ScalarType::Boolean));
+            context = context.with_column(
+                &format!("a{i}"),
+                unknown_column(Some(Type::Builtin(BuiltinType::Boolean))),
+            );
         }
         let guarantees = implied_with(context, &expression, Outcomes::NULL);
         assert!(!guarantees.is_impossible());
@@ -3390,8 +3595,8 @@ mod tests {
     #[test]
     fn a_boolean_overlap_keeps_the_outcome_on_the_pair() {
         let context = ColumnContext::new()
-            .with_column("a", plain_column(ScalarType::Unknown))
-            .with_column("b", plain_column(ScalarType::Unknown));
+            .with_column("a", plain_column(None))
+            .with_column("b", plain_column(None));
         let guarantees = implied_with(context, &parse("a && b"), Outcomes::TRUE);
         // PostgreSQL has no input narrowing for `&&`, so only the pair itself
         // carries the outcome
@@ -3405,8 +3610,8 @@ mod tests {
     #[test]
     fn an_unnarrowed_condition_leaves_its_inputs_open() {
         let context = ColumnContext::new()
-            .with_column("a", plain_column(ScalarType::Unknown))
-            .with_column("b", plain_column(ScalarType::Unknown));
+            .with_column("a", plain_column(None))
+            .with_column("b", plain_column(None));
         let guarantees = implied_with(context, &parse("a + b"), Outcomes::TRUE);
         assert!(!guarantees.is_impossible());
         assert!(guarantees.reference(&"a".to_string()).is_none());
@@ -3414,15 +3619,15 @@ mod tests {
 
     #[test]
     fn a_null_conjunction_past_an_admitted_side_is_impossible() {
-        let b = Evaluation::new(
-            ScalarType::Boolean,
+        let b = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Boolean)),
             false,
             false,
             Values::Listed(BTreeSet::from([PgValue::Boolean(false)])),
         );
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("a", unknown_column(ScalarType::Boolean))
+                .with_column("a", unknown_column(Some(Type::Builtin(BuiltinType::Boolean))))
                 .with_column("b", b),
             &parse("a AND b"),
             Outcomes::NULL,
@@ -3436,8 +3641,8 @@ mod tests {
         // being null needs the false terms clear of `false`, so no branch
         // stands
         let false_column = || {
-            Evaluation::new(
-                ScalarType::Boolean,
+            Evaluation::<core::convert::Infallible>::new(
+                Some(Type::Builtin(BuiltinType::Boolean)),
                 false,
                 false,
                 Values::Listed(BTreeSet::from([PgValue::Boolean(false)])),
@@ -3447,7 +3652,7 @@ mod tests {
             ColumnContext::new()
                 .with_column("a", false_column())
                 .with_column("b", false_column())
-                .with_column("c", unknown_column(ScalarType::Boolean)),
+                .with_column("c", unknown_column(Some(Type::Builtin(BuiltinType::Boolean)))),
             &parse("a AND b AND c"),
             Outcomes::NULL,
         );
@@ -3459,8 +3664,8 @@ mod tests {
         // The fixed call `f(1)` reads on its side only, and the always-null
         // cast reads in its branch only
         let context = ColumnContext::new()
-            .with_column("s", unknown_column(ScalarType::Boolean))
-            .with_callee("f", strict_callee(ScalarType::Boolean));
+            .with_column("s", unknown_column(Some(Type::Builtin(BuiltinType::Boolean))))
+            .with_callee("f", strict_callee(Some(Type::Builtin(BuiltinType::Boolean))));
         let guarantees = implied_with(context, &parse("NULL::text AND f(1) AND s"), Outcomes::NULL);
         assert!(!guarantees.is_impossible());
         assert!(nullable(&guarantees, "s"));
@@ -3469,7 +3674,7 @@ mod tests {
     #[test]
     fn a_null_any_over_a_null_array_keeps_the_value_open() {
         let context = ColumnContext::new()
-            .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)));
+            .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))));
         let guarantees = implied_with(context, &parse("x = ANY (NULL::text[])"), Outcomes::NULL);
         assert!(!guarantees.is_impossible());
         assert!(nullable(&guarantees, "x"));
@@ -3478,8 +3683,8 @@ mod tests {
     #[test]
     fn a_null_coalesced_conjunction_points_at_its_arguments() {
         let context = ColumnContext::new()
-            .with_column("s", unknown_column(ScalarType::Boolean))
-            .with_column("t", unknown_column(ScalarType::Boolean));
+            .with_column("s", unknown_column(Some(Type::Builtin(BuiltinType::Boolean))))
+            .with_column("t", unknown_column(Some(Type::Builtin(BuiltinType::Boolean))));
         let guarantees =
             implied_with(context, &parse("coalesce(s, t) AND coalesce(s, t)"), Outcomes::NULL);
         assert!(!guarantees.is_impossible());
@@ -3492,9 +3697,9 @@ mod tests {
     #[test]
     fn a_null_conjunction_with_a_call_keeps_the_side_meets() {
         let context = ColumnContext::new()
-            .with_column("s", unknown_column(ScalarType::Boolean))
-            .with_column("t", unknown_column(ScalarType::Boolean))
-            .with_callee("f", strict_callee(ScalarType::Boolean));
+            .with_column("s", unknown_column(Some(Type::Builtin(BuiltinType::Boolean))))
+            .with_column("t", unknown_column(Some(Type::Builtin(BuiltinType::Boolean))))
+            .with_callee("f", strict_callee(Some(Type::Builtin(BuiltinType::Boolean))));
         let guarantees =
             implied_with(context, &parse("coalesce(s, t) AND s AND f(s)"), Outcomes::NULL);
         assert!(!guarantees.is_impossible());
@@ -3508,15 +3713,15 @@ mod tests {
     fn a_null_conjunction_reads_a_column_on_one_side_and_in_a_branch() {
         // `s > 0` reads `s` in its own branch and on its side, and the strict
         // call reads `s` on its side alone
-        let s = Evaluation::new(
-            ScalarType::Integer(IntegerType::Integer),
+        let s = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Integer)),
             true,
             false,
             Values::Unlisted(Unlisted::any()),
         );
         let context = ColumnContext::new()
             .with_column("s", s)
-            .with_callee("f", strict_callee(ScalarType::Boolean));
+            .with_callee("f", strict_callee(Some(Type::Builtin(BuiltinType::Boolean))));
         let guarantees = implied_with(context, &parse("s > 0 AND f(s)"), Outcomes::NULL);
         assert!(!guarantees.is_impossible());
         let s = column(&guarantees, "s");
@@ -3529,15 +3734,15 @@ mod tests {
     fn a_null_conjunction_reads_a_column_in_a_branch_and_on_one_side() {
         // The strict call reads `s` on its side alone, and `s > 0` reads `s`
         // in its own branch and on its side
-        let s = Evaluation::new(
-            ScalarType::Integer(IntegerType::Integer),
+        let s = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Integer)),
             true,
             false,
             Values::Unlisted(Unlisted::any()),
         );
         let context = ColumnContext::new()
             .with_column("s", s)
-            .with_callee("f", strict_callee(ScalarType::Boolean));
+            .with_callee("f", strict_callee(Some(Type::Builtin(BuiltinType::Boolean))));
         let guarantees = implied_with(context, &parse("f(s) AND s > 0"), Outcomes::NULL);
         assert!(!guarantees.is_impossible());
         let s = column(&guarantees, "s");
@@ -3550,15 +3755,15 @@ mod tests {
     fn a_null_conjunction_meets_a_column_read_on_two_sides() {
         // Both comparisons read `s` on their sides, and the third term leaves
         // a side open, so the open sides settle `s` at their meet
-        let s = Evaluation::new(
-            ScalarType::Integer(IntegerType::Integer),
+        let s = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Integer)),
             true,
             false,
             Values::Unlisted(Unlisted::any()),
         );
         let context = ColumnContext::new()
             .with_column("s", s)
-            .with_column("c", unknown_column(ScalarType::Boolean));
+            .with_column("c", unknown_column(Some(Type::Builtin(BuiltinType::Boolean))));
         let guarantees = implied_with(context, &parse("s > 0 AND s < 10 AND c"), Outcomes::NULL);
         assert!(!guarantees.is_impossible());
         let s = column(&guarantees, "s");
@@ -3573,7 +3778,7 @@ mod tests {
 
     #[test]
     fn is_null_tests_take_no_null_outcome() {
-        let context = || ColumnContext::new().with_column("x", unknown_column(ScalarType::Unknown));
+        let context = || ColumnContext::new().with_column("x", unknown_column(None));
         let guarantees = implied_with(context(), &parse("x IS NULL"), Outcomes::NULL);
         assert!(guarantees.is_impossible());
         let guarantees = implied_with(context(), &parse("x IS NOT NULL"), Outcomes::NULL);
@@ -3591,20 +3796,20 @@ mod tests {
         // admits nothing.
         let expression = parse("x = NULL");
         let guarantees = implied_with(
-            ColumnContext::new().with_column("x", unknown_column(ScalarType::Unknown)),
+            ColumnContext::new().with_column("x", unknown_column(None)),
             &expression,
             Outcomes::TRUE,
         );
         assert!(guarantees.is_impossible());
         // Under `transform_null_equals` the form reads as `x IS NULL`.
         let guarantees = implied_null_equals(
-            ColumnContext::new().with_column("x", unknown_column(ScalarType::Unknown)),
+            ColumnContext::new().with_column("x", unknown_column(None)),
             &expression,
             Outcomes::TRUE,
         );
         assert!(column(&guarantees, "x").is_always_null());
         let guarantees = implied_null_equals(
-            ColumnContext::new().with_column("x", unknown_column(ScalarType::Unknown)),
+            ColumnContext::new().with_column("x", unknown_column(None)),
             &expression,
             Outcomes::FALSE,
         );
@@ -3613,7 +3818,10 @@ mod tests {
 
     #[test]
     fn is_true_tests_narrow_the_boolean() {
-        let context = || ColumnContext::new().with_column("x", unknown_column(ScalarType::Boolean));
+        let context = || {
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Boolean))))
+        };
         let guarantees = implied_with(context(), &parse("x IS TRUE"), Outcomes::TRUE);
         let x = column(&guarantees, "x");
         assert!(!x.may_be_null());
@@ -3649,14 +3857,14 @@ mod tests {
     #[test]
     fn a_distinct_from_true_keeps_a_null_or_a_different_side() {
         let value = |text: &str| PgValue::Text(text.to_string());
-        let x = Evaluation::new(
-            ScalarType::Text(TextRules::DEFAULT),
+        let x = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Text)),
             false,
             false,
             Values::Listed(BTreeSet::from([value("a")])),
         );
-        let y = Evaluation::new(
-            ScalarType::Text(TextRules::DEFAULT),
+        let y = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Text)),
             false,
             false,
             Values::Listed(BTreeSet::from([value("a"), value("b")])),
@@ -3682,14 +3890,14 @@ mod tests {
     #[test]
     fn a_not_distinct_from_true_keeps_a_null_or_an_equal_side() {
         let value = |text: &str| PgValue::Text(text.to_string());
-        let x = Evaluation::new(
-            ScalarType::Text(TextRules::DEFAULT),
+        let x = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Text)),
             false,
             false,
             Values::Listed(BTreeSet::from([value("a")])),
         );
-        let y = Evaluation::new(
-            ScalarType::Text(TextRules::DEFAULT),
+        let y = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Text)),
             false,
             false,
             Values::Listed(BTreeSet::from([value("a"), value("b")])),
@@ -3717,8 +3925,8 @@ mod tests {
         // values, so neither side is constrained on its own.
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
-                .with_column("y", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
+                .with_column("y", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
             &parse("x IS NOT DISTINCT FROM y"),
             Outcomes::FALSE,
         );
@@ -3730,8 +3938,8 @@ mod tests {
     /// A never-null `integer` `k` holding `value` alone, beside a nullable
     /// `integer` `a`.
     fn kind_and_a(value: i64) -> ColumnContext {
-        let integer = ScalarType::Integer(IntegerType::Integer);
-        let k = Evaluation::new(
+        let integer = Some(Type::Builtin(BuiltinType::Integer));
+        let k = Evaluation::<core::convert::Infallible>::new(
             integer.clone(),
             false,
             false,
@@ -3763,13 +3971,11 @@ mod tests {
     #[test]
     fn an_equality_of_null_tests_carries_one_side_to_the_other() {
         for (a, b_null) in [
-            (Evaluation::null(ScalarType::Unknown), true),
-            (plain_column(ScalarType::Unknown), false),
+            (Evaluation::<core::convert::Infallible>::null(None), true),
+            (plain_column(None), false),
         ] {
             let guarantees = implied_with(
-                ColumnContext::new()
-                    .with_column("a", a)
-                    .with_column("b", unknown_column(ScalarType::Unknown)),
+                ColumnContext::new().with_column("a", a).with_column("b", unknown_column(None)),
                 &parse("(a IS NULL) = (b IS NULL)"),
                 Outcomes::TRUE,
             );
@@ -3782,8 +3988,8 @@ mod tests {
     #[test]
     fn an_equality_of_conditions_reads_a_listed_side_as_false() {
         let value = |text: &str| PgValue::Text(text.to_string());
-        let kind = Evaluation::new(
-            ScalarType::Text(TextRules::DEFAULT),
+        let kind = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Text)),
             false,
             false,
             Values::Listed(BTreeSet::from([value("folder"), value("project")])),
@@ -3791,7 +3997,7 @@ mod tests {
         let guarantees = implied_with(
             ColumnContext::new().with_column("kind", kind).with_column(
                 "created_by_id",
-                unknown_column(ScalarType::Integer(IntegerType::Integer)),
+                unknown_column(Some(Type::Builtin(BuiltinType::Integer))),
             ),
             &parse("(kind = 'ownable') = (created_by_id IS NOT NULL)"),
             Outcomes::TRUE,
@@ -3808,7 +4014,7 @@ mod tests {
             sql = format!("({sql}) = (x IS NULL)");
         }
         let guarantees = implied_with(
-            ColumnContext::new().with_column("x", unknown_column(ScalarType::Unknown)),
+            ColumnContext::new().with_column("x", unknown_column(None)),
             &parse(&sql),
             Outcomes::TRUE,
         );
@@ -3819,8 +4025,8 @@ mod tests {
     fn a_null_equality_with_a_never_null_side_points_at_the_other() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", plain_column(ScalarType::Text(TextRules::DEFAULT)))
-                .with_column("y", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", plain_column(Some(Type::Builtin(BuiltinType::Text))))
+                .with_column("y", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
             &parse("x = y"),
             Outcomes::NULL,
         );
@@ -3832,8 +4038,8 @@ mod tests {
     fn a_null_comparison_with_two_never_null_sides_is_impossible() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", plain_column(ScalarType::Numeric))
-                .with_column("y", plain_column(ScalarType::Numeric)),
+                .with_column("x", plain_column(Some(Type::Builtin(BuiltinType::Numeric(None)))))
+                .with_column("y", plain_column(Some(Type::Builtin(BuiltinType::Numeric(None))))),
             &parse("x < y"),
             Outcomes::NULL,
         );
@@ -3844,7 +4050,7 @@ mod tests {
     fn a_null_equality_with_a_never_null_constant_side_points_at_the_other() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
             &parse("'a' = x"),
             Outcomes::NULL,
         );
@@ -3854,14 +4060,14 @@ mod tests {
     #[test]
     fn a_two_column_equality_restricts_both_sides() {
         let value = |text: &str| PgValue::Text(text.to_string());
-        let x = Evaluation::new(
-            ScalarType::Text(TextRules::DEFAULT),
+        let x = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Text)),
             false,
             false,
             Values::Listed(BTreeSet::from([value("a")])),
         );
-        let y = Evaluation::new(
-            ScalarType::Text(TextRules::DEFAULT),
+        let y = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Text)),
             false,
             false,
             Values::Listed(BTreeSet::from([value("a"), value("b")])),
@@ -3883,7 +4089,7 @@ mod tests {
         // false `<>` keeps the other side's values.
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
                 .with_column("y", y.clone()),
             &parse("x = y"),
             Outcomes::FALSE,
@@ -3891,7 +4097,7 @@ mod tests {
         assert!(!column(&guarantees, "x").may_be_null());
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
                 .with_column("y", y),
             &parse("x <> y"),
             Outcomes::FALSE,
@@ -3908,8 +4114,8 @@ mod tests {
         // comparison as an unknown boolean, which still rules out `NULL`.
         let guarantees = implied_generic(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
-                .with_column("y", unknown_column(ScalarType::Date)),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
+                .with_column("y", unknown_column(Some(Type::Builtin(BuiltinType::Date)))),
             &parse("x = y"),
             Outcomes::TRUE,
         );
@@ -3925,8 +4131,11 @@ mod tests {
         // Equality under a non-identity collation may equate distinct
         // strings, so no membership guarantee stands.
         let guarantees = implied_with(
-            ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::UNKNOWN))),
+            ColumnContext::new().with_column(
+                "x",
+                unknown_column(Some(Type::Builtin(BuiltinType::Text)))
+                    .with_collation(TextRules::UNKNOWN),
+            ),
             &parse("x = 'a'"),
             Outcomes::TRUE,
         );
@@ -3940,8 +4149,12 @@ mod tests {
         // A byte-ordered side against a plain collation reads no order.
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
-                .with_column("y", unknown_column(ScalarType::Text(TextRules::C))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
+                .with_column(
+                    "y",
+                    unknown_column(Some(Type::Builtin(BuiltinType::Text)))
+                        .with_collation(TextRules::C),
+                ),
             &parse("x < y"),
             Outcomes::TRUE,
         );
@@ -3954,7 +4167,10 @@ mod tests {
 
     #[test]
     fn a_single_value_equality_outcome_bounds_the_other_side() {
-        let context = || ColumnContext::new().with_column("x", unknown_column(ScalarType::Numeric));
+        let context = || {
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None)))))
+        };
         let guarantees = implied_with(context(), &parse("x <= 5"), Outcomes::TRUE);
         let x = column(&guarantees, "x");
         let Values::Unlisted(unlisted) = x.values() else { panic!("x stays unlisted") };
@@ -3979,7 +4195,10 @@ mod tests {
 
     #[test]
     fn a_single_value_equality_negation_keeps_or_excludes_it() {
-        let context = || ColumnContext::new().with_column("x", unknown_column(ScalarType::Numeric));
+        let context = || {
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None)))))
+        };
         // `x = 7` false keeps every value apart from seven.
         let guarantees = implied_with(context(), &parse("x = 7"), Outcomes::FALSE);
         let x = column(&guarantees, "x");
@@ -3998,8 +4217,8 @@ mod tests {
     #[test]
     fn a_numeric_point_reads_as_a_listed_value() {
         // `y` holds one numeric value the guarantees do not list.
-        let y = Evaluation::new(
-            ScalarType::Numeric,
+        let y = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Numeric(None))),
             false,
             false,
             Values::Unlisted(Unlisted {
@@ -4010,7 +4229,7 @@ mod tests {
         );
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Numeric))
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None)))))
                 .with_column("y", y),
             &parse("x = y"),
             Outcomes::TRUE,
@@ -4027,14 +4246,14 @@ mod tests {
         let day = |text: &str| {
             PgValue::Date(sql_values::postgres::parse_date(text).expect("the date parses"))
         };
-        let x = Evaluation::new(
-            ScalarType::Date,
+        let x = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Date)),
             false,
             false,
             Values::Listed(BTreeSet::from([day("2026-01-01"), day("2026-01-15")])),
         );
-        let y = Evaluation::new(
-            ScalarType::Date,
+        let y = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Date)),
             false,
             false,
             Values::Listed(BTreeSet::from([day("2026-01-10")])),
@@ -4056,15 +4275,15 @@ mod tests {
     #[test]
     fn an_in_list_with_a_column_member_keeps_the_union() {
         let value = |text: &str| PgValue::Text(text.to_string());
-        let y = Evaluation::new(
-            ScalarType::Text(TextRules::DEFAULT),
+        let y = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Text)),
             false,
             false,
             Values::Listed(BTreeSet::from([value("a"), value("b")])),
         );
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
                 .with_column("y", y.clone()),
             &parse("x IN (y, 'c')"),
             Outcomes::TRUE,
@@ -4079,7 +4298,7 @@ mod tests {
         // and `a` too, which `y` may not hold on its row.
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
                 .with_column("y", y.clone()),
             &parse("x NOT IN (y, 'c')"),
             Outcomes::TRUE,
@@ -4094,7 +4313,7 @@ mod tests {
         // `NULL` `x`; every other `x` compares to a value.
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
                 .with_column("y", y),
             &parse("x IN (y, 'c')"),
             Outcomes::NULL,
@@ -4108,7 +4327,10 @@ mod tests {
     #[test]
     fn an_in_list_with_a_null_member_reads_as_postgres_reads_it() {
         let numeric = |value: i64| PgValue::Numeric(PgNumeric::from(value));
-        let context = || ColumnContext::new().with_column("x", unknown_column(ScalarType::Numeric));
+        let context = || {
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None)))))
+        };
         // `x IN (1, NULL)` true holds only for `x = 1`, never false, and
         // `NULL` for every other `x`.
         let guarantees = implied_with(context(), &parse("x IN (1, NULL)"), Outcomes::TRUE);
@@ -4132,8 +4354,8 @@ mod tests {
     fn an_in_list_with_an_unlisted_member_keeps_no_values() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
-                .with_column("y", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
+                .with_column("y", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
             &parse("x IN (y)"),
             Outcomes::TRUE,
         );
@@ -4145,7 +4367,8 @@ mod tests {
     #[test]
     fn an_in_unnest_keeps_no_value_restriction() {
         let guarantees = implied_with(
-            ColumnContext::new().with_column("x", unknown_column(ScalarType::Numeric)),
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None))))),
             &parse("x IN UNNEST(ARRAY[1, 2])"),
             Outcomes::TRUE,
         );
@@ -4157,7 +4380,12 @@ mod tests {
     fn an_in_of_a_never_null_value_is_impossible_under_the_generic_dialect() {
         // PostgreSQL prunes the form to `NULL` first; the generic dialect
         // keeps the boolean unknown, and the `NULL` value admits no member.
-        let x = Evaluation::new(ScalarType::Numeric, true, false, Values::none());
+        let x = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Numeric(None))),
+            true,
+            false,
+            Values::none(),
+        );
         let guarantees = implied_generic(
             ColumnContext::new().with_column("x", x),
             &parse("x IN (1)"),
@@ -4171,8 +4399,8 @@ mod tests {
         let no_rows = Rows { none: true, one: false, many: false };
         let guarantees = quantified_over(
             no_rows,
-            unknown_column(ScalarType::Text(TextRules::DEFAULT)),
-            unknown_column(ScalarType::Text(TextRules::DEFAULT)),
+            unknown_column(Some(Type::Builtin(BuiltinType::Text))),
+            unknown_column(Some(Type::Builtin(BuiltinType::Text))),
             "x IN (SELECT v FROM q)",
             Outcomes::TRUE,
         );
@@ -4181,8 +4409,8 @@ mod tests {
         // nothing.
         let guarantees = quantified_over(
             no_rows,
-            unknown_column(ScalarType::Text(TextRules::DEFAULT)),
-            unknown_column(ScalarType::Text(TextRules::DEFAULT)),
+            unknown_column(Some(Type::Builtin(BuiltinType::Text))),
+            unknown_column(Some(Type::Builtin(BuiltinType::Text))),
             "x IN (SELECT v FROM q)",
             Outcomes::FALSE,
         );
@@ -4190,8 +4418,8 @@ mod tests {
         assert!(guarantees.reference(&"x".to_string()).is_none());
         let guarantees = quantified_over(
             no_rows,
-            unknown_column(ScalarType::Text(TextRules::DEFAULT)),
-            unknown_column(ScalarType::Text(TextRules::DEFAULT)),
+            unknown_column(Some(Type::Builtin(BuiltinType::Text))),
+            unknown_column(Some(Type::Builtin(BuiltinType::Text))),
             "x IN (SELECT v FROM q)",
             Outcomes::NULL,
         );
@@ -4202,15 +4430,15 @@ mod tests {
     fn an_in_subquery_keeps_the_projected_values() {
         let one = Rows { none: false, one: true, many: false };
         let value = |text: &str| PgValue::Text(text.to_string());
-        let v = Evaluation::new(
-            ScalarType::Text(TextRules::DEFAULT),
+        let v = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Text)),
             false,
             false,
             Values::Listed(BTreeSet::from([value("a"), value("b")])),
         );
         let guarantees = quantified_over(
             one,
-            unknown_column(ScalarType::Text(TextRules::DEFAULT)),
+            unknown_column(Some(Type::Builtin(BuiltinType::Text))),
             v,
             "x IN (SELECT v FROM q)",
             Outcomes::TRUE,
@@ -4225,15 +4453,15 @@ mod tests {
     fn an_in_subquery_null_outcome_admits_any_side() {
         let many = Rows { none: false, one: false, many: true };
         let value = |text: &str| PgValue::Text(text.to_string());
-        let v = Evaluation::new(
-            ScalarType::Text(TextRules::DEFAULT),
+        let v = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Text)),
             true,
             false,
             Values::Listed(BTreeSet::from([value("a")])),
         );
         let guarantees = quantified_over(
             many,
-            unknown_column(ScalarType::Text(TextRules::DEFAULT)),
+            unknown_column(Some(Type::Builtin(BuiltinType::Text))),
             v,
             "x IN (SELECT v FROM q)",
             Outcomes::NULL,
@@ -4249,14 +4477,14 @@ mod tests {
     fn an_in_subquery_with_no_admitted_side_is_impossible() {
         let many = Rows { none: false, one: false, many: true };
         let value = |text: &str| PgValue::Text(text.to_string());
-        let x = Evaluation::new(
-            ScalarType::Text(TextRules::DEFAULT),
+        let x = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Text)),
             false,
             false,
             Values::Listed(BTreeSet::from([value("a")])),
         );
-        let v = Evaluation::new(
-            ScalarType::Text(TextRules::DEFAULT),
+        let v = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Text)),
             false,
             false,
             Values::Listed(BTreeSet::from([value("a")])),
@@ -4271,14 +4499,14 @@ mod tests {
     fn an_in_subquery_null_outcome_with_a_certainly_non_null_column_keeps_a_null_side() {
         let many = Rows { none: false, one: false, many: true };
         let value = |text: &str| PgValue::Text(text.to_string());
-        let x = Evaluation::new(
-            ScalarType::Text(TextRules::DEFAULT),
+        let x = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Text)),
             true,
             false,
             Values::Listed(BTreeSet::from([value("a")])),
         );
-        let v = Evaluation::new(
-            ScalarType::Text(TextRules::DEFAULT),
+        let v = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Text)),
             false,
             false,
             Values::Listed(BTreeSet::from([value("a")])),
@@ -4293,9 +4521,14 @@ mod tests {
     /// non-`NULL` column keeps only the null side.
     #[test]
     fn a_quantified_null_outcome_with_a_certainly_non_null_column_keeps_a_null_side() {
-        let x = Evaluation::new(ScalarType::Numeric, true, false, Values::none());
-        let v = Evaluation::new(
-            ScalarType::Integer(IntegerType::Integer),
+        let x = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Numeric(None))),
+            true,
+            false,
+            Values::none(),
+        );
+        let v = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Integer)),
             false,
             false,
             Values::Listed(BTreeSet::from([PgValue::Integer(3)])),
@@ -4311,7 +4544,7 @@ mod tests {
         // stands.
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
             &parse("x IN (SELECT v FROM q)"),
             Outcomes::TRUE,
         );
@@ -4321,7 +4554,10 @@ mod tests {
 
     #[test]
     fn an_empty_array_any_reads_as_false_and_an_empty_array_all_as_true() {
-        let context = || ColumnContext::new().with_column("x", unknown_column(ScalarType::Numeric));
+        let context = || {
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None)))))
+        };
         // PostgreSQL reads `ANY` over an empty array as `FALSE` everywhere and
         // `ALL` over an empty array as `TRUE` everywhere.
         let guarantees = implied_with(context(), &parse("x = ANY (ARRAY[])"), Outcomes::TRUE);
@@ -4342,7 +4578,10 @@ mod tests {
 
     #[test]
     fn a_null_only_array_keeps_only_the_null_outcome() {
-        let context = || ColumnContext::new().with_column("x", unknown_column(ScalarType::Numeric));
+        let context = || {
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None)))))
+        };
         // `ANY` over `NULL` alone is `NULL` everywhere.
         let guarantees = implied_with(context(), &parse("x = ANY (ARRAY[NULL])"), Outcomes::TRUE);
         assert!(guarantees.is_impossible());
@@ -4360,7 +4599,8 @@ mod tests {
     #[test]
     fn a_cast_array_keeps_the_members_the_cast_folds() {
         let guarantees = implied_with(
-            ColumnContext::new().with_column("x", unknown_column(ScalarType::Numeric)),
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None))))),
             &parse("x = ANY ((ARRAY[1])::int[])"),
             Outcomes::TRUE,
         );
@@ -4376,14 +4616,14 @@ mod tests {
         // `(ARRAY[NULL])::text[]` holds no non-`NULL` member.
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
             &parse("x = ANY ((ARRAY[NULL])::text[])"),
             Outcomes::TRUE,
         );
         assert!(guarantees.is_impossible());
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
             &parse("x = ANY ((ARRAY[NULL])::text[])"),
             Outcomes::NULL,
         );
@@ -4395,8 +4635,8 @@ mod tests {
     fn an_any_over_a_plain_column_keeps_no_value_restriction() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
-                .with_column("y", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
+                .with_column("y", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
             &parse("x = ANY (y)"),
             Outcomes::TRUE,
         );
@@ -4404,8 +4644,8 @@ mod tests {
         assert!(guarantees.reference(&"x".to_string()).is_none());
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
-                .with_column("y", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
+                .with_column("y", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
             &parse("x = ALL (y)"),
             Outcomes::TRUE,
         );
@@ -4420,7 +4660,7 @@ mod tests {
         // as impossible.
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
             &parse("x ~~ ANY (ARRAY['a'])"),
             Outcomes::TRUE,
         );
@@ -4434,7 +4674,7 @@ mod tests {
         // `NULL ~~ ANY (ARRAY['a', NULL])` reads `NULL` in PostgreSQL.
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
             &parse("x ~~ ANY (ARRAY['a', NULL])"),
             Outcomes::NULL,
         );
@@ -4448,16 +4688,16 @@ mod tests {
         let no_rows = Rows { none: true, one: false, many: false };
         let guarantees = quantified_over(
             no_rows,
-            unknown_column(ScalarType::Text(TextRules::DEFAULT)),
-            unknown_column(ScalarType::Text(TextRules::DEFAULT)),
+            unknown_column(Some(Type::Builtin(BuiltinType::Text))),
+            unknown_column(Some(Type::Builtin(BuiltinType::Text))),
             "x = ANY (SELECT v FROM q)",
             Outcomes::TRUE,
         );
         assert!(guarantees.is_impossible());
         let guarantees = quantified_over(
             no_rows,
-            unknown_column(ScalarType::Text(TextRules::DEFAULT)),
-            unknown_column(ScalarType::Text(TextRules::DEFAULT)),
+            unknown_column(Some(Type::Builtin(BuiltinType::Text))),
+            unknown_column(Some(Type::Builtin(BuiltinType::Text))),
             "x = ANY (SELECT v FROM q)",
             Outcomes::FALSE,
         );
@@ -4465,16 +4705,16 @@ mod tests {
         assert!(guarantees.reference(&"x".to_string()).is_none());
         let guarantees = quantified_over(
             no_rows,
-            unknown_column(ScalarType::Text(TextRules::DEFAULT)),
-            unknown_column(ScalarType::Text(TextRules::DEFAULT)),
+            unknown_column(Some(Type::Builtin(BuiltinType::Text))),
+            unknown_column(Some(Type::Builtin(BuiltinType::Text))),
             "x = ANY (SELECT v FROM q)",
             Outcomes::NULL,
         );
         assert!(guarantees.is_impossible());
         let guarantees = quantified_over(
             no_rows,
-            unknown_column(ScalarType::Text(TextRules::DEFAULT)),
-            unknown_column(ScalarType::Text(TextRules::DEFAULT)),
+            unknown_column(Some(Type::Builtin(BuiltinType::Text))),
+            unknown_column(Some(Type::Builtin(BuiltinType::Text))),
             "x = ALL (SELECT v FROM q)",
             Outcomes::TRUE,
         );
@@ -4482,16 +4722,16 @@ mod tests {
         assert!(guarantees.reference(&"x".to_string()).is_none());
         let guarantees = quantified_over(
             no_rows,
-            unknown_column(ScalarType::Text(TextRules::DEFAULT)),
-            unknown_column(ScalarType::Text(TextRules::DEFAULT)),
+            unknown_column(Some(Type::Builtin(BuiltinType::Text))),
+            unknown_column(Some(Type::Builtin(BuiltinType::Text))),
             "x = ALL (SELECT v FROM q)",
             Outcomes::FALSE,
         );
         assert!(guarantees.is_impossible());
         let guarantees = quantified_over(
             no_rows,
-            unknown_column(ScalarType::Text(TextRules::DEFAULT)),
-            unknown_column(ScalarType::Text(TextRules::DEFAULT)),
+            unknown_column(Some(Type::Builtin(BuiltinType::Text))),
+            unknown_column(Some(Type::Builtin(BuiltinType::Text))),
             "x = ALL (SELECT v FROM q)",
             Outcomes::NULL,
         );
@@ -4501,7 +4741,8 @@ mod tests {
     #[test]
     fn a_null_any_over_a_null_member_keeps_a_null_or_an_apart_side() {
         let guarantees = implied_with(
-            ColumnContext::new().with_column("x", unknown_column(ScalarType::Numeric)),
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None))))),
             &parse("x = ANY (ARRAY[1, NULL])"),
             Outcomes::NULL,
         );
@@ -4514,13 +4755,17 @@ mod tests {
     #[test]
     fn a_quantified_outcome_over_an_unbounded_column_admits_every_value() {
         let many = Rows { none: false, one: false, many: true };
-        let v =
-            Evaluation::new(ScalarType::Numeric, false, false, Values::Unlisted(Unlisted::any()));
+        let v = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Numeric(None))),
+            false,
+            false,
+            Values::Unlisted(Unlisted::any()),
+        );
         // A row set may hold one value of an unbounded `v`, and every `x`
         // finds one on the side each reading needs.
         let guarantees = quantified_over(
             many,
-            unknown_column(ScalarType::Numeric),
+            unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None)))),
             v.clone(),
             "x < ANY (SELECT v FROM q)",
             Outcomes::FALSE,
@@ -4528,7 +4773,7 @@ mod tests {
         assert!(!guarantees.is_impossible());
         let guarantees = quantified_over(
             many,
-            unknown_column(ScalarType::Numeric),
+            unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None)))),
             v.clone(),
             "x > ANY (SELECT v FROM q)",
             Outcomes::FALSE,
@@ -4536,7 +4781,7 @@ mod tests {
         assert!(!guarantees.is_impossible());
         let guarantees = quantified_over(
             many,
-            unknown_column(ScalarType::Numeric),
+            unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None)))),
             v.clone(),
             "x < ALL (SELECT v FROM q)",
             Outcomes::TRUE,
@@ -4544,7 +4789,7 @@ mod tests {
         assert!(!guarantees.is_impossible());
         let guarantees = quantified_over(
             many,
-            unknown_column(ScalarType::Numeric),
+            unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None)))),
             v,
             "x > ALL (SELECT v FROM q)",
             Outcomes::TRUE,
@@ -4556,15 +4801,15 @@ mod tests {
     fn a_listed_quantified_equality_restricts_the_side() {
         let many = Rows { none: false, one: false, many: true };
         let value = |text: &str| PgValue::Text(text.to_string());
-        let v = Evaluation::new(
-            ScalarType::Text(TextRules::DEFAULT),
+        let v = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Text)),
             false,
             false,
             Values::Listed(BTreeSet::from([value("a"), value("b")])),
         );
         let guarantees = quantified_over(
             many,
-            unknown_column(ScalarType::Text(TextRules::DEFAULT)),
+            unknown_column(Some(Type::Builtin(BuiltinType::Text))),
             v.clone(),
             "x = ANY (SELECT v FROM q)",
             Outcomes::TRUE,
@@ -4574,7 +4819,7 @@ mod tests {
         assert!(!x.may_be(&value("c")));
         let guarantees = quantified_over(
             many,
-            unknown_column(ScalarType::Text(TextRules::DEFAULT)),
+            unknown_column(Some(Type::Builtin(BuiltinType::Text))),
             v.clone(),
             "x = ANY (SELECT v FROM q)",
             Outcomes::FALSE,
@@ -4585,7 +4830,7 @@ mod tests {
         assert!(x.may_be(&value("c")));
         let guarantees = quantified_over(
             many,
-            unknown_column(ScalarType::Text(TextRules::DEFAULT)),
+            unknown_column(Some(Type::Builtin(BuiltinType::Text))),
             v,
             "x <> ALL (SELECT v FROM q)",
             Outcomes::FALSE,
@@ -4602,9 +4847,9 @@ mod tests {
         let many = Rows { none: false, one: false, many: true };
         let guarantees = quantified_over(
             many,
-            unknown_column(ScalarType::Numeric),
-            Evaluation::new(
-                ScalarType::Numeric,
+            unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None)))),
+            Evaluation::<core::convert::Infallible>::new(
+                Some(Type::Builtin(BuiltinType::Numeric(None))),
                 true,
                 false,
                 Values::Listed(BTreeSet::from([PgValue::Numeric(PgNumeric::from(1))])),
@@ -4624,10 +4869,20 @@ mod tests {
         // keeps it an unknown boolean, and the certainly-`NULL` side admits
         // no member.
         let many = Rows { none: false, one: false, many: true };
-        let x = Evaluation::new(ScalarType::Numeric, true, false, Values::none());
+        let x = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Numeric(None))),
+            true,
+            false,
+            Values::none(),
+        );
         let context = ColumnContext::new().with_column("x", x).with_query(
             many,
-            Evaluation::new(ScalarType::Numeric, false, false, Values::Unlisted(Unlisted::any())),
+            Evaluation::<core::convert::Infallible>::new(
+                Some(Type::Builtin(BuiltinType::Numeric(None))),
+                false,
+                false,
+                Values::Unlisted(Unlisted::any()),
+            ),
         );
         let guarantees =
             implied_generic(context, &parse("x = ANY (SELECT v FROM q)"), Outcomes::TRUE);
@@ -4642,7 +4897,12 @@ mod tests {
             PgValue::Numeric(PgNumeric::from(20)),
         ]
         .into();
-        let x = Evaluation::new(ScalarType::Numeric, false, false, Values::Listed(values));
+        let x = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Numeric(None))),
+            false,
+            false,
+            Values::Listed(values),
+        );
         let guarantees = implied_with(
             ColumnContext::new().with_column("x", x),
             &parse("x NOT BETWEEN 1 AND 10"),
@@ -4660,7 +4920,8 @@ mod tests {
         // With both bounds non-`NULL`, the predicate is `NULL` only when
         // `x` is.
         let guarantees = implied_with(
-            ColumnContext::new().with_column("x", unknown_column(ScalarType::Numeric)),
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None))))),
             &parse("x BETWEEN 1 AND 10"),
             Outcomes::NULL,
         );
@@ -4671,21 +4932,21 @@ mod tests {
     fn a_cast_to_a_non_boolean_type_keeps_the_outcome_on_the_operand() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
             &parse("CAST(x AS boolean)"),
             Outcomes::TRUE,
         );
         assert!(!column(&guarantees, "x").may_be_null());
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
             &parse("CAST(x AS boolean)"),
             Outcomes::FALSE,
         );
         assert!(!column(&guarantees, "x").may_be_null());
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
             &parse("CAST(x AS boolean)"),
             Outcomes::NULL,
         );
@@ -4695,7 +4956,8 @@ mod tests {
     #[test]
     fn a_boolean_cast_passes_the_outcome_to_the_column() {
         let guarantees = implied_with(
-            ColumnContext::new().with_column("x", unknown_column(ScalarType::Boolean)),
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Boolean)))),
             &parse("CAST(x AS boolean)"),
             Outcomes::TRUE,
         );
@@ -4709,7 +4971,7 @@ mod tests {
     fn an_unbounded_varchar_cast_passes_the_restriction_to_the_column() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("v", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("v", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
             &parse("CAST(v AS VARCHAR) = 'a'"),
             Outcomes::TRUE,
         );
@@ -4724,8 +4986,11 @@ mod tests {
     fn a_window_call_keeps_no_input_restriction() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
-                .with_callee("f", crate::test_context::strict_callee(ScalarType::Boolean)),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
+                .with_callee(
+                    "f",
+                    crate::test_context::strict_callee(Some(Type::Builtin(BuiltinType::Boolean))),
+                ),
             &parse("f(x) OVER ()"),
             Outcomes::TRUE,
         );
@@ -4738,8 +5003,8 @@ mod tests {
         // PostgreSQL: `coalesce` is `NULL` exactly when every argument is.
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Boolean))
-                .with_column("y", unknown_column(ScalarType::Boolean)),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Boolean))))
+                .with_column("y", unknown_column(Some(Type::Builtin(BuiltinType::Boolean)))),
             &parse("coalesce(x, y)"),
             Outcomes::NULL,
         );
@@ -4749,8 +5014,8 @@ mod tests {
         // constrained.
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Boolean))
-                .with_column("y", unknown_column(ScalarType::Boolean)),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Boolean))))
+                .with_column("y", unknown_column(Some(Type::Builtin(BuiltinType::Boolean)))),
             &parse("coalesce(x, y)"),
             Outcomes::TRUE,
         );
@@ -4760,8 +5025,8 @@ mod tests {
         // The name reads case-insensitively.
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Boolean))
-                .with_column("y", unknown_column(ScalarType::Boolean)),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Boolean))))
+                .with_column("y", unknown_column(Some(Type::Builtin(BuiltinType::Boolean)))),
             &parse("COALESCE(x, y)"),
             Outcomes::NULL,
         );
@@ -4773,16 +5038,22 @@ mod tests {
     fn a_strict_call_true_keeps_the_argument_non_null() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
-                .with_callee("f", crate::test_context::strict_callee(ScalarType::Boolean)),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
+                .with_callee(
+                    "f",
+                    crate::test_context::strict_callee(Some(Type::Builtin(BuiltinType::Boolean))),
+                ),
             &parse("f(x)"),
             Outcomes::TRUE,
         );
         assert!(!column(&guarantees, "x").may_be_null());
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
-                .with_callee("f", crate::test_context::strict_callee(ScalarType::Boolean)),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
+                .with_callee(
+                    "f",
+                    crate::test_context::strict_callee(Some(Type::Builtin(BuiltinType::Boolean))),
+                ),
             &parse("f(x)"),
             Outcomes::FALSE,
         );
@@ -4794,8 +5065,11 @@ mod tests {
         let called_on_null = called_on_null(vec![0]);
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
-                .with_callee("f", crate::test_context::strict_callee(ScalarType::Boolean))
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
+                .with_callee(
+                    "f",
+                    crate::test_context::strict_callee(Some(Type::Builtin(BuiltinType::Boolean))),
+                )
                 .with_callee("f", called_on_null),
             &parse("f(x)"),
             Outcomes::TRUE,
@@ -4807,8 +5081,11 @@ mod tests {
     fn a_null_only_on_null_input_call_null_points_at_the_argument() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
-                .with_callee("f", only_on_null_input(strict_callee(ScalarType::Boolean))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
+                .with_callee(
+                    "f",
+                    only_on_null_input(strict_callee(Some(Type::Builtin(BuiltinType::Boolean)))),
+                ),
             &parse("f(x)"),
             Outcomes::NULL,
         );
@@ -4823,11 +5100,11 @@ mod tests {
         // PostgreSQL reads `NULL < 'b'` as `NULL`.
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
-                .with_column("y", plain_column(ScalarType::Text(TextRules::DEFAULT)))
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
+                .with_column("y", plain_column(Some(Type::Builtin(BuiltinType::Text))))
                 .with_callee(
                     "f",
-                    only_on_null_input(strict_callee(ScalarType::Text(TextRules::DEFAULT))),
+                    only_on_null_input(strict_callee(Some(Type::Builtin(BuiltinType::Text)))),
                 ),
             &parse("f(x) < y"),
             Outcomes::NULL,
@@ -4841,9 +5118,9 @@ mod tests {
     fn a_comparison_null_with_an_any_input_call_points_at_no_argument() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
-                .with_column("y", plain_column(ScalarType::Text(TextRules::DEFAULT)))
-                .with_callee("f", strict_callee(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
+                .with_column("y", plain_column(Some(Type::Builtin(BuiltinType::Text))))
+                .with_callee("f", strict_callee(Some(Type::Builtin(BuiltinType::Text)))),
             &parse("f(x) < y"),
             Outcomes::NULL,
         );
@@ -4855,8 +5132,8 @@ mod tests {
     fn a_null_only_on_null_input_called_on_null_callee_null_points_at_its_position() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
-                .with_column("y", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
+                .with_column("y", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
                 .with_callee("g", only_on_null_input(called_on_null(vec![1]))),
             &parse("g(x, y)"),
             Outcomes::NULL,
@@ -4869,7 +5146,7 @@ mod tests {
     fn a_called_on_null_callee_returning_null_on_any_input_points_at_nothing() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
                 .with_callee("g", called_on_null(vec![0])),
             &parse("g(x)"),
             Outcomes::NULL,
@@ -4884,9 +5161,12 @@ mod tests {
     fn a_null_result_of_strict_and_called_on_null_routines_points_at_every_argument() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
-                .with_column("y", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
-                .with_callee("f", only_on_null_input(strict_callee(ScalarType::Boolean)))
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
+                .with_column("y", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
+                .with_callee(
+                    "f",
+                    only_on_null_input(strict_callee(Some(Type::Builtin(BuiltinType::Boolean)))),
+                )
                 .with_callee("f", only_on_null_input(called_on_null(vec![0]))),
             &parse("f(x, y)"),
             Outcomes::NULL,
@@ -4915,9 +5195,12 @@ mod tests {
     fn a_null_only_on_null_input_call_over_no_argument_is_never_null() {
         let context = || {
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
                 .with_callee("g", only_on_null_input(called_on_null(Vec::new())))
-                .with_callee("now", only_on_null_input(strict_callee(ScalarType::Boolean)))
+                .with_callee(
+                    "now",
+                    only_on_null_input(strict_callee(Some(Type::Builtin(BuiltinType::Boolean)))),
+                )
         };
         for sql in ["g()", "g(x)", "now()", "now() IS NULL"] {
             let outcomes = if sql.ends_with("IS NULL") { Outcomes::TRUE } else { Outcomes::NULL };
@@ -4932,7 +5215,7 @@ mod tests {
         // pass states the conservative nothing on the argument.
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
                 .with_callee("length", length_callee()),
             &parse("length(x)"),
             Outcomes::NULL,
@@ -4945,8 +5228,11 @@ mod tests {
     fn a_named_argument_keeps_its_subject_non_null() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
-                .with_callee("f", crate::test_context::strict_callee(ScalarType::Boolean)),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
+                .with_callee(
+                    "f",
+                    crate::test_context::strict_callee(Some(Type::Builtin(BuiltinType::Boolean))),
+                ),
             &parse("f(a => x)"),
             Outcomes::TRUE,
         );
@@ -4956,8 +5242,10 @@ mod tests {
     #[test]
     fn a_wildcard_argument_keeps_no_subject() {
         let guarantees = implied_with(
-            ColumnContext::new()
-                .with_callee("f", crate::test_context::strict_callee(ScalarType::Boolean)),
+            ColumnContext::new().with_callee(
+                "f",
+                crate::test_context::strict_callee(Some(Type::Builtin(BuiltinType::Boolean))),
+            ),
             &parse("f(*)"),
             Outcomes::TRUE,
         );
@@ -4971,7 +5259,7 @@ mod tests {
         let called_on_null = called_on_null(vec![1]);
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
                 .with_callee("g", called_on_null),
             &parse("g(x)"),
             Outcomes::TRUE,
@@ -4986,7 +5274,7 @@ mod tests {
         // stands on the call alone.
         let never_raises = crate::Callee {
             error: false,
-            ..crate::test_context::strict_callee(ScalarType::Boolean)
+            ..crate::test_context::strict_callee(Some(Type::Builtin(BuiltinType::Boolean)))
         };
         let guarantees = implied_with(
             ColumnContext::new().with_callee("f", never_raises),
@@ -4999,10 +5287,10 @@ mod tests {
         // `NULL`, or the other side as `NULL`.
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
                 .with_callee(
                     "f",
-                    crate::test_context::strict_callee(ScalarType::Text(TextRules::DEFAULT)),
+                    crate::test_context::strict_callee(Some(Type::Builtin(BuiltinType::Text))),
                 ),
             &parse("f(x) = x"),
             Outcomes::NULL,
@@ -5015,7 +5303,7 @@ mod tests {
     fn a_length_call_null_equality_points_at_the_argument() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
                 .with_callee("length", length_callee()),
             &parse("length(x) = 5"),
             Outcomes::NULL,
@@ -5027,11 +5315,11 @@ mod tests {
     fn an_exists_keeps_no_column_restriction() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("v", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
+                .with_column("v", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
                 .with_query(
                     Rows { none: false, one: false, many: true },
-                    Evaluation::new(
-                        ScalarType::Text(TextRules::DEFAULT),
+                    Evaluation::<core::convert::Infallible>::new(
+                        Some(Type::Builtin(BuiltinType::Text)),
                         false,
                         false,
                         Values::Unlisted(Unlisted::any()),
@@ -5046,8 +5334,8 @@ mod tests {
     #[test]
     fn a_length_equality_keeps_the_values_of_that_length() {
         let value = |text: &str| PgValue::Text(text.to_string());
-        let x = Evaluation::new(
-            ScalarType::Text(TextRules::DEFAULT),
+        let x = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Text)),
             false,
             false,
             Values::Listed(BTreeSet::from([value("a"), value("bb")])),
@@ -5071,7 +5359,7 @@ mod tests {
         // a `<>` outcome, so the argument stays unconstrained.
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
                 .with_callee("length", length_callee()),
             &parse("length(x) <> 5"),
             Outcomes::TRUE,
@@ -5087,8 +5375,8 @@ mod tests {
             numbers: Interval::unbounded(),
             length: Interval { low: Bound::Excluded(5), high: Bound::Unbounded },
         };
-        let x = Evaluation::new(
-            ScalarType::Text(TextRules::DEFAULT),
+        let x = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Text)),
             false,
             false,
             Values::Unlisted(long),
@@ -5113,8 +5401,8 @@ mod tests {
             numbers: Interval::unbounded(),
             length: Interval { low: Bound::Included(u64::MAX), high: Bound::Unbounded },
         };
-        let x = Evaluation::new(
-            ScalarType::Text(TextRules::DEFAULT),
+        let x = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Text)),
             false,
             false,
             Values::Unlisted(huge),
@@ -5138,7 +5426,7 @@ mod tests {
         // A character length is never negative.
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
                 .with_callee("length", length_callee()),
             &parse("length(x) <= -3"),
             Outcomes::TRUE,
@@ -5153,7 +5441,7 @@ mod tests {
         // the sound open end, while a length is never negative.
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
                 .with_callee("length", length_callee()),
             &parse("length(x) < 5.5"),
             Outcomes::TRUE,
@@ -5169,12 +5457,10 @@ mod tests {
     fn a_counting_dialect_reads_the_first_argument_as_the_length() {
         let guarantees = implied_counting(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
                 .with_callee(
                     "f",
-                    crate::test_context::strict_callee(ScalarType::Integer(
-                        sql_values::postgres::IntegerType::Integer,
-                    )),
+                    crate::test_context::strict_callee(Some(Type::Builtin(BuiltinType::Integer))),
                 ),
             &parse("f(x) < 10"),
             Outcomes::TRUE,
@@ -5187,8 +5473,8 @@ mod tests {
 
     #[test]
     fn a_counting_dialect_over_an_unlisted_argument_keeps_nothing_when_it_conflicts() {
-        let x = Evaluation::new(
-            ScalarType::Text(TextRules::DEFAULT),
+        let x = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Text)),
             false,
             false,
             Values::Unlisted(Unlisted {
@@ -5200,9 +5486,7 @@ mod tests {
         let guarantees = implied_counting(
             ColumnContext::new().with_column("x", x).with_callee(
                 "f",
-                crate::test_context::strict_callee(ScalarType::Integer(
-                    sql_values::postgres::IntegerType::Integer,
-                )),
+                crate::test_context::strict_callee(Some(Type::Builtin(BuiltinType::Integer))),
             ),
             &parse("f(x) < 1"),
             Outcomes::TRUE,
@@ -5215,7 +5499,7 @@ mod tests {
     fn a_pattern_match_any_narrows_nothing() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
             &parse("x LIKE ANY (ARRAY['a%'])"),
             Outcomes::TRUE,
         );
@@ -5228,7 +5512,8 @@ mod tests {
     #[test]
     fn an_unregistered_subquery_any_narrows_nothing() {
         let guarantees = implied_with(
-            ColumnContext::new().with_column("x", unknown_column(ScalarType::Numeric)),
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None))))),
             &parse("x = ANY (SELECT v FROM q)"),
             Outcomes::TRUE,
         );
@@ -5243,8 +5528,8 @@ mod tests {
         let rows = Rows { none: true, one: true, many: false };
         let guarantees = quantified_over(
             rows,
-            unknown_column(ScalarType::Numeric),
-            unknown_column(ScalarType::Numeric),
+            unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None)))),
+            unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None)))),
             "x = ALL (SELECT v FROM q)",
             Outcomes::TRUE,
         );
@@ -5257,8 +5542,8 @@ mod tests {
     fn a_non_listed_cast_array_narrows_nothing() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Numeric))
-                .with_column("y", unknown_column(ScalarType::Numeric)),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None)))))
+                .with_column("y", unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None))))),
             &parse("x = ANY ((ARRAY[y])::numeric[])"),
             Outcomes::TRUE,
         );
@@ -5271,19 +5556,22 @@ mod tests {
     #[test]
     fn an_empty_cast_array_reads_the_empty_set_outcomes() {
         let guarantees = implied_with(
-            ColumnContext::new().with_column("x", unknown_column(ScalarType::Numeric)),
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None))))),
             &parse("x = ANY ((ARRAY[])::numeric[])"),
             Outcomes::FALSE,
         );
         assert!(!guarantees.is_impossible());
         let guarantees = implied_with(
-            ColumnContext::new().with_column("x", unknown_column(ScalarType::Numeric)),
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None))))),
             &parse("x = ALL ((ARRAY[])::numeric[])"),
             Outcomes::TRUE,
         );
         assert!(!guarantees.is_impossible());
         let guarantees = implied_with(
-            ColumnContext::new().with_column("x", unknown_column(ScalarType::Numeric)),
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None))))),
             &parse("x = ANY ((ARRAY[])::numeric[])"),
             Outcomes::TRUE,
         );
@@ -5295,8 +5583,8 @@ mod tests {
     fn an_in_with_a_non_listed_member_keeps_the_null_subject() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
-                .with_column("y", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
+                .with_column("y", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
             &parse("x IN (y, 'a')"),
             Outcomes::NULL,
         );
@@ -5307,8 +5595,8 @@ mod tests {
     #[test]
     fn an_all_null_over_a_nullable_column_keeps_the_null_subject() {
         let guarantees = quantified(
-            unknown_column(ScalarType::Text(TextRules::DEFAULT)),
-            unknown_column(ScalarType::Text(TextRules::DEFAULT)),
+            unknown_column(Some(Type::Builtin(BuiltinType::Text))),
+            unknown_column(Some(Type::Builtin(BuiltinType::Text))),
             "x = ALL (SELECT v FROM q)",
             Outcomes::NULL,
         );
@@ -5321,7 +5609,7 @@ mod tests {
         let called_on_null = called_on_null(vec![0]);
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
                 .with_callee("f", called_on_null.clone())
                 .with_callee("f", called_on_null),
             &parse("f(x)"),
@@ -5336,7 +5624,7 @@ mod tests {
         let called_on_null = only_on_null_input(called_on_null(vec![0]));
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
                 .with_callee("f", called_on_null.clone())
                 .with_callee("f", called_on_null),
             &parse("f(x)"),
@@ -5352,7 +5640,7 @@ mod tests {
         let called_on_null = only_on_null_input(called_on_null(vec![5]));
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
                 .with_callee("f", called_on_null),
             &parse("f(x)"),
             Outcomes::NULL,
@@ -5366,8 +5654,11 @@ mod tests {
     fn a_wildcard_call_null_keeps_no_subject() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
-                .with_callee("f", only_on_null_input(strict_callee(ScalarType::Boolean))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
+                .with_callee(
+                    "f",
+                    only_on_null_input(strict_callee(Some(Type::Builtin(BuiltinType::Boolean)))),
+                ),
             &parse("f(*) = x"),
             Outcomes::NULL,
         );
@@ -5389,7 +5680,7 @@ mod tests {
     fn a_try_cast_carries_no_value_restriction() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
             &parse("TRY_CAST(x AS text) = 'a'"),
             Outcomes::TRUE,
         );
@@ -5402,7 +5693,7 @@ mod tests {
     fn a_limited_string_cast_carries_no_value_restriction() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
             &parse("x::string(3) = 'a'"),
             Outcomes::TRUE,
         );
@@ -5414,7 +5705,7 @@ mod tests {
     fn is_null_admits_no_null_outcome() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
             &parse("x IS NULL"),
             Outcomes::NULL,
         );
@@ -5425,7 +5716,8 @@ mod tests {
     #[test]
     fn is_true_admits_no_null_outcome() {
         let guarantees = implied_with(
-            ColumnContext::new().with_column("x", unknown_column(ScalarType::Boolean)),
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Boolean)))),
             &parse("x IS TRUE"),
             Outcomes::NULL,
         );
@@ -5438,7 +5730,7 @@ mod tests {
     fn a_length_on_the_right_bounds_its_argument() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
                 .with_callee("char_length", length_callee()),
             &parse("3 < char_length(x)"),
             Outcomes::TRUE,
@@ -5454,9 +5746,9 @@ mod tests {
     fn a_null_nested_comparison_keeps_every_operand_nullable() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Numeric))
-                .with_column("y", unknown_column(ScalarType::Numeric))
-                .with_column("z", unknown_column(ScalarType::Numeric)),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None)))))
+                .with_column("y", unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None)))))
+                .with_column("z", unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None))))),
             &parse("x = (y > z)"),
             Outcomes::NULL,
         );
@@ -5470,8 +5762,13 @@ mod tests {
     fn an_in_over_an_always_null_member_is_impossible_to_read_true() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
-                .with_column("y", Evaluation::null(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
+                .with_column(
+                    "y",
+                    Evaluation::<core::convert::Infallible>::null(Some(Type::Builtin(
+                        BuiltinType::Text,
+                    ))),
+                ),
             &parse("x IN (y)"),
             Outcomes::TRUE,
         );
@@ -5482,7 +5779,8 @@ mod tests {
     #[test]
     fn an_all_over_two_values_is_impossible_to_read_true() {
         let guarantees = implied_with(
-            ColumnContext::new().with_column("x", unknown_column(ScalarType::Numeric)),
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None))))),
             &parse("x = ALL (ARRAY[1, 2])"),
             Outcomes::TRUE,
         );
@@ -5494,8 +5792,8 @@ mod tests {
     #[test]
     fn a_greater_any_reading_false_over_an_unbounded_value_admits_every_value() {
         let guarantees = quantified(
-            unknown_column(ScalarType::Numeric),
-            unknown_column(ScalarType::Numeric),
+            unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None)))),
+            unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None)))),
             "x > ANY (SELECT v FROM q)",
             Outcomes::FALSE,
         );
@@ -5507,8 +5805,8 @@ mod tests {
     fn a_non_byte_text_ordering_is_unrestricted() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Text(TextRules::DEFAULT)))
-                .with_column("y", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
+                .with_column("y", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
             &parse("x < y"),
             Outcomes::TRUE,
         );
@@ -5521,8 +5819,8 @@ mod tests {
     fn a_date_ordering_over_an_unlisted_date_is_unrestricted() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Date))
-                .with_column("y", unknown_column(ScalarType::Date)),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Date))))
+                .with_column("y", unknown_column(Some(Type::Builtin(BuiltinType::Date)))),
             &parse("x < y"),
             Outcomes::TRUE,
         );
@@ -5533,8 +5831,8 @@ mod tests {
     /// A listed date `ANY` reading false bounds the value from above.
     #[test]
     fn a_listed_date_any_reading_false_bounds_above() {
-        let v = Evaluation::new(
-            ScalarType::Date,
+        let v = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Date)),
             false,
             false,
             Values::Listed(BTreeSet::from([
@@ -5544,7 +5842,7 @@ mod tests {
         );
         let guarantees = quantified_over(
             Rows::ANY,
-            unknown_column(ScalarType::Date),
+            unknown_column(Some(Type::Builtin(BuiltinType::Date))),
             v,
             "x < ANY (SELECT v FROM q)",
             Outcomes::FALSE,
@@ -5555,8 +5853,8 @@ mod tests {
     /// A listed date `ALL` reading true bounds the value from above.
     #[test]
     fn a_listed_date_all_reading_true_bounds_above() {
-        let v = Evaluation::new(
-            ScalarType::Date,
+        let v = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Date)),
             false,
             false,
             Values::Listed(BTreeSet::from([
@@ -5566,7 +5864,7 @@ mod tests {
         );
         let guarantees = quantified_over(
             Rows::ANY,
-            unknown_column(ScalarType::Date),
+            unknown_column(Some(Type::Builtin(BuiltinType::Date))),
             v,
             "x > ALL (SELECT v FROM q)",
             Outcomes::TRUE,
@@ -5578,8 +5876,8 @@ mod tests {
     /// impossible.
     #[test]
     fn a_range_that_no_value_meets_is_impossible() {
-        let x = Evaluation::new(
-            ScalarType::Numeric,
+        let x = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Numeric(None))),
             false,
             false,
             Values::Unlisted(Unlisted {
@@ -5600,7 +5898,10 @@ mod tests {
     #[test]
     fn a_text_ordering_over_an_unlisted_value_keeps_it() {
         let guarantees = implied_with(
-            ColumnContext::new().with_column("x", unknown_column(ScalarType::Text(TextRules::C))),
+            ColumnContext::new().with_column(
+                "x",
+                unknown_column(Some(Type::Builtin(BuiltinType::Text))).with_collation(TextRules::C),
+            ),
             &parse("x < 'b'"),
             Outcomes::TRUE,
         );
@@ -5621,9 +5922,7 @@ mod tests {
         let guarantees = implied_counting(
             ColumnContext::new().with_callee(
                 "f",
-                crate::test_context::strict_callee(ScalarType::Integer(
-                    sql_values::postgres::IntegerType::Integer,
-                )),
+                crate::test_context::strict_callee(Some(Type::Builtin(BuiltinType::Integer))),
             ),
             &parse("f(*) < 10"),
             Outcomes::TRUE,
@@ -5636,10 +5935,7 @@ mod tests {
     fn a_length_over_a_non_text_value_is_impossible() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column(
-                    "x",
-                    unknown_column(ScalarType::Integer(sql_values::postgres::IntegerType::Integer)),
-                )
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Integer))))
                 .with_callee("char_length", length_callee()),
             &parse("char_length(x) = 3"),
             Outcomes::TRUE,
@@ -5652,9 +5948,9 @@ mod tests {
     #[test]
     fn a_length_over_an_unmodelled_value_bounds_nothing() {
         for (ty, sql) in [
-            (ScalarType::Date, "char_length(x::char(2)) < 5"),
-            (ScalarType::catalog("bpchar"), "char_length(x) < 5"),
-            (ScalarType::Unknown, "char_length(x) < 5"),
+            (Some(Type::Builtin(BuiltinType::Date)), "char_length(x::char(2)) < 5"),
+            (Some(Type::Builtin(BuiltinType::Bpchar(None))), "char_length(x) < 5"),
+            (None, "char_length(x) < 5"),
         ] {
             let guarantees = implied_with(
                 ColumnContext::new()
@@ -5673,6 +5969,7 @@ mod tests {
     struct RemappedText;
 
     impl Context for RemappedText {
+        type Type = core::convert::Infallible;
         type Reference = String;
         type Error = core::convert::Infallible;
 
@@ -5686,7 +5983,7 @@ mod tests {
             Ok((value.as_str() == "x").then(|| {
                 crate::context::Resolved {
                     reference: "x".to_string(),
-                    evaluation: unknown_column(ScalarType::Text(TextRules::DEFAULT)),
+                    evaluation: unknown_column(Some(Type::Builtin(BuiltinType::Text))),
                 }
             }))
         }
@@ -5698,11 +5995,11 @@ mod tests {
             Ok(alloc::vec::Vec::new())
         }
 
-        fn data_type(&self, data_type: &sqlparser::ast::DataType) -> ScalarType {
+        fn data_type(&self, data_type: &sqlparser::ast::DataType) -> Option<Type> {
             if matches!(data_type, sqlparser::ast::DataType::Text) {
-                ScalarType::Unknown
+                None
             } else {
-                ScalarType::from(data_type)
+                crate::data_type::builtin_type(data_type).map(Type::Builtin)
             }
         }
     }
@@ -5746,7 +6043,7 @@ mod tests {
         );
         assert_eq!(
             context.data_type(&sqlparser::ast::DataType::Integer(None)),
-            ScalarType::Integer(sql_values::postgres::IntegerType::Integer)
+            Some(Type::Builtin(BuiltinType::Integer))
         );
     }
 
@@ -5810,7 +6107,10 @@ mod tests {
         }
         let mut context = ColumnContext::new();
         for i in 0..terms {
-            context = context.with_column(&format!("c{i}"), unknown_column(ScalarType::Boolean));
+            context = context.with_column(
+                &format!("c{i}"),
+                unknown_column(Some(Type::Builtin(BuiltinType::Boolean))),
+            );
         }
         let guarantees = implied_on_small_stack(expression, context);
         assert!(!guarantees.is_impossible());
@@ -5833,7 +6133,10 @@ mod tests {
         }
         let mut context = ColumnContext::new();
         for i in 0..terms {
-            context = context.with_column(&format!("c{i}"), unknown_column(ScalarType::Boolean));
+            context = context.with_column(
+                &format!("c{i}"),
+                unknown_column(Some(Type::Builtin(BuiltinType::Boolean))),
+            );
         }
         let guarantees = implied_on_small_stack(expression, context);
         assert!(!guarantees.is_impossible());
@@ -5847,7 +6150,8 @@ mod tests {
         }
         let guarantees = implied_on_small_stack(
             expression,
-            ColumnContext::new().with_column("x", unknown_column(ScalarType::Boolean)),
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Boolean)))),
         );
         assert!(!guarantees.is_impossible());
     }
@@ -5860,7 +6164,8 @@ mod tests {
         }
         let guarantees = implied_on_small_stack(
             expression,
-            ColumnContext::new().with_column("x", unknown_column(ScalarType::Boolean)),
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Boolean)))),
         );
         assert!(!guarantees.is_impossible());
     }
@@ -5879,7 +6184,7 @@ mod tests {
         let guarantees = implied_on_small_stack(
             expression,
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Integer(IntegerType::Integer))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Integer)))),
         );
         assert!(!guarantees.is_impossible());
     }
@@ -5893,7 +6198,7 @@ mod tests {
         let guarantees = implied_on_small_stack(
             expression,
             ColumnContext::new()
-                .with_column("x", unknown_column(ScalarType::Integer(IntegerType::Integer))),
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Integer)))),
         );
         assert!(!guarantees.is_impossible());
     }
@@ -5905,13 +6210,75 @@ mod tests {
         for sql in ["rv.coalesce(x, y)", "\"coalesce\"(x, y)"] {
             let guarantees = implied_with(
                 ColumnContext::new()
-                    .with_column("x", unknown_column(ScalarType::Boolean))
-                    .with_column("y", unknown_column(ScalarType::Boolean)),
+                    .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Boolean))))
+                    .with_column("y", unknown_column(Some(Type::Builtin(BuiltinType::Boolean)))),
                 &parse(sql),
                 Outcomes::NULL,
             );
             assert!(guarantees.reference(&"x".to_string()).is_none(), "{sql}");
             assert!(guarantees.reference(&"y".to_string()).is_none(), "{sql}");
         }
+    }
+    struct CatalogColumn;
+
+    impl Context for CatalogColumn {
+        type Reference = &'static str;
+        type Type = u32;
+        type Error = core::convert::Infallible;
+
+        fn reference(
+            &mut self,
+            expression: &Expr,
+        ) -> Result<Option<crate::Resolved<&'static str, u32>>, Self::Error> {
+            Ok(matches!(expression, Expr::Identifier(identifier) if identifier.value == "x").then(
+                || {
+                    crate::Resolved {
+                        reference: "x",
+                        evaluation: Evaluation::new(
+                            Type::Catalog(41),
+                            true,
+                            false,
+                            Values::Unlisted(Unlisted::any()),
+                        )
+                        .with_collation(TextRules::C),
+                    }
+                },
+            ))
+        }
+
+        fn callees(&mut self, _call: &Function) -> Result<Vec<Callee<u32>>, Self::Error> {
+            Ok(Vec::new())
+        }
+
+        fn domain_base(&self, handle: &u32) -> Option<Type<u32>> {
+            (*handle == 41).then_some(Type::Builtin(BuiltinType::Text))
+        }
+    }
+
+    #[test]
+    fn text_cast_restriction_keeps_catalog_identity_and_collation() {
+        let guarantees = implied(
+            &parse("x::text = 'a'"),
+            Outcomes::TRUE,
+            &PostgreSqlDialect {},
+            &PostgreSqlOptions::default(),
+            &mut CatalogColumn,
+            &Guarantees::new(),
+        )
+        .unwrap();
+        let narrowed = guarantees.reference(&"x").unwrap();
+        assert_eq!(narrowed.ty(), Some(&Type::Catalog(41)));
+        assert_eq!(narrowed.collation(), TextRules::C);
+        assert_eq!(narrowed.constant(), Some(&PgValue::Text("a".into())));
+    }
+
+    #[test]
+    fn restrictions_keep_unrelated_catalog_types_apart() {
+        let left = Evaluation::known(PgValue::Text("a".into()), Type::Catalog(42));
+        let right = Evaluation::known(PgValue::Text("a".into()), Type::Catalog(43));
+        assert!(matches!(
+            restriction(Family::Single, CmpOp::Eq, true, &right, &left, &CatalogColumn),
+            Restriction::Skip
+        ));
     }
 }

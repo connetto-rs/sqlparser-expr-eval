@@ -8,7 +8,7 @@
 
 Reads a [`sqlparser`](https://docs.rs/sqlparser) expression into what it can evaluate to over every row: whether it can be `NULL`, which values it can take, and whether it can raise. Every answer over-approximates, so unknown is always a safe answer. Values and their PostgreSQL rules come from [`sql-values`](https://docs.rs/sql-values), re-exported as [`sql_values`]. The crate is `no_std`, needing only `alloc`.
 
-An [`EvalDialect`] carries engine settings in `Options`. A [`Context`] resolves columns, calls, collations, domain checks and subqueries. [`builtin_type`] resolves PostgreSQL type syntax to a [`BuiltinType`](sql_values::postgres::BuiltinType) with its modifiers, from which [`ScalarType`] derives the evaluator's categories.
+An [`EvalDialect`] carries engine settings in `Options`. A [`Context`] resolves columns, calls, collations, domain checks and subqueries. [`builtin_type`] resolves PostgreSQL type syntax to a [`BuiltinType`](sql_values::postgres::BuiltinType) with its modifiers. [`Type`] preserves built-in identities and caller-owned catalog handles, while [`ScalarType`] exposes evaluation categories.
 
 ```rust
 use sqlparser::{
@@ -18,22 +18,23 @@ use sqlparser::{
 };
 use sqlparser_expr_eval::{
     Callee, Context, Evaluation, Guarantees, Outcomes, PostgreSqlOptions, Resolved,
-    ScalarType, TextRules, Unlisted, Values, evaluate, implied,
-    sql_values::postgres::IntegerType,
+    Type, Unlisted, Values, evaluate, implied,
+    sql_values::postgres::BuiltinType,
 };
 
 /// `id INT NOT NULL` and `note TEXT`.
 struct Teams;
 
 impl Context for Teams {
+    type Type = core::convert::Infallible;
     type Reference = &'static str;
     type Error = core::convert::Infallible;
 
     fn reference(&mut self, expression: &Expr) -> Result<Option<Resolved<&'static str>>, Self::Error> {
         let Expr::Identifier(name) = expression else { return Ok(None) };
         let (reference, ty, null) = match name.value.as_str() {
-            "id" => ("id", ScalarType::Integer(IntegerType::Integer), false),
-            "note" => ("note", ScalarType::Text(TextRules::DEFAULT), true),
+            "id" => ("id", Type::Builtin(BuiltinType::Integer), false),
+            "note" => ("note", Type::Builtin(BuiltinType::Text), true),
             _ => return Ok(None),
         };
         let evaluation = Evaluation::new(ty, null, false, Values::Unlisted(Unlisted::any()));
@@ -101,7 +102,7 @@ use sqlparser::{
 };
 use sqlparser_expr_eval::{
     Callee, Comparison, Context, EvalDialect, Evaluation, Guarantees, Order, PostgreSqlOptions,
-    Resolved, ScalarType, evaluate,
+    Resolved, Type, evaluate,
 };
 
 /// The engine a query runs under, chosen at runtime, holding the settings
@@ -114,79 +115,82 @@ enum Engine {
 impl EvalDialect for Engine {
     type Options = ();
 
-    fn comparison(
+    fn comparison<C: Context>(
         &self,
-        left: Evaluation,
+        left: Evaluation<C::Type>,
         op: &BinaryOperator,
-        right: Evaluation,
+        right: Evaluation<C::Type>,
         _options: &(),
+        context: &C,
     ) -> Comparison {
         match self {
-            Self::Postgres(dialect, options) => dialect.comparison(left, op, right, options),
-            Self::Generic(dialect) => dialect.comparison(left, op, right, &()),
+            Self::Postgres(dialect, options) => dialect.comparison(left, op, right, options, context),
+            Self::Generic(dialect) => dialect.comparison(left, op, right, &(), context),
         }
     }
 
-    fn comparison_order(
+    fn comparison_order<C: Context>(
         &self,
-        left: &ScalarType,
-        right: &ScalarType,
+        left: &Evaluation<C::Type>,
+        right: &Evaluation<C::Type>,
         _options: &(),
+        context: &C,
     ) -> Option<Order> {
         match self {
-            Self::Postgres(dialect, options) => dialect.comparison_order(left, right, options),
-            Self::Generic(dialect) => dialect.comparison_order(left, right, &()),
+            Self::Postgres(dialect, options) => dialect.comparison_order(left, right, options, context),
+            Self::Generic(dialect) => dialect.comparison_order(left, right, &(), context),
         }
     }
 
-    fn concat(&self, left: &Evaluation, right: &Evaluation, _options: &()) -> Option<Evaluation> {
+    fn concat<C: Context>(&self, left: &Evaluation<C::Type>, right: &Evaluation<C::Type>, _options: &(), context: &C) -> Option<Evaluation<C::Type>> {
         match self {
-            Self::Postgres(dialect, options) => dialect.concat(left, right, options),
-            Self::Generic(dialect) => dialect.concat(left, right, &()),
+            Self::Postgres(dialect, options) => dialect.concat(left, right, options, context),
+            Self::Generic(dialect) => dialect.concat(left, right, &(), context),
         }
     }
 
-    fn arithmetic(
+    fn arithmetic<C: Context>(
         &self,
-        left: &Evaluation,
+        left: &Evaluation<C::Type>,
         op: &BinaryOperator,
-        right: &Evaluation,
+        right: &Evaluation<C::Type>,
         _options: &(),
-    ) -> Evaluation {
+        context: &C,
+    ) -> Evaluation<C::Type> {
         match self {
-            Self::Postgres(dialect, options) => dialect.arithmetic(left, op, right, options),
-            Self::Generic(dialect) => dialect.arithmetic(left, op, right, &()),
+            Self::Postgres(dialect, options) => dialect.arithmetic(left, op, right, options, context),
+            Self::Generic(dialect) => dialect.arithmetic(left, op, right, &(), context),
         }
     }
 
-    fn unary_plus_preserves(&self, inner: &Evaluation, _options: &()) -> bool {
+    fn unary_plus_preserves<C: Context>(&self, inner: &Evaluation<C::Type>, _options: &(), context: &C) -> bool {
         match self {
-            Self::Postgres(dialect, options) => dialect.unary_plus_preserves(inner, options),
-            Self::Generic(dialect) => dialect.unary_plus_preserves(inner, &()),
+            Self::Postgres(dialect, options) => dialect.unary_plus_preserves(inner, options, context),
+            Self::Generic(dialect) => dialect.unary_plus_preserves(inner, &(), context),
         }
     }
 
-    fn cast(
+    fn cast<C: Context>(
         &self,
-        source: Evaluation,
+        source: Evaluation<C::Type>,
         kind: &CastKind,
         data_type: &DataType,
-        to: ScalarType,
-        element_type: impl Fn(&DataType) -> ScalarType,
+        to: Option<Type<C::Type>>,
         _options: &(),
-    ) -> Evaluation {
+        context: &C,
+    ) -> Evaluation<C::Type> {
         match self {
             Self::Postgres(dialect, options) => {
-                dialect.cast(source, kind, data_type, to, &element_type, options)
+                dialect.cast(source, kind, data_type, to, options, context)
             }
-            Self::Generic(dialect) => dialect.cast(source, kind, data_type, to, &element_type, &()),
+            Self::Generic(dialect) => dialect.cast(source, kind, data_type, to, &(), context),
         }
     }
 
-    fn named_call(&self, name: &str, arguments: &[Evaluation], _options: &()) -> Option<Evaluation> {
+    fn named_call<C: Context>(&self, name: &str, arguments: &[Evaluation<C::Type>], _options: &(), context: &C) -> Option<Evaluation<C::Type>> {
         match self {
-            Self::Postgres(dialect, options) => dialect.named_call(name, arguments, options),
-            Self::Generic(dialect) => dialect.named_call(name, arguments, &()),
+            Self::Postgres(dialect, options) => dialect.named_call(name, arguments, options, context),
+            Self::Generic(dialect) => dialect.named_call(name, arguments, &(), context),
         }
     }
 
@@ -206,6 +210,7 @@ impl EvalDialect for Engine {
 /// A query with no columns of its own.
 struct Empty;
 impl Context for Empty {
+    type Type = core::convert::Infallible;
     type Reference = ();
     type Error = sqlparser::parser::ParserError;
     fn reference(&mut self, _expression: &Expr) -> Result<Option<Resolved<()>>, Self::Error> {
@@ -236,8 +241,8 @@ assert_eq!(postgres("'a' || 'b'")?.constant().map(ToString::to_string).as_deref(
 assert!(!generic("'a' || 'b'")?.may_raise());
 assert_eq!(postgres("+1")?.constant().map(ToString::to_string).as_deref(), Some("1"));
 assert!(!generic("+1")?.may_be_null());
-assert!(matches!(postgres("1::text")?.ty(), ScalarType::Text(_)));
-assert!(matches!(generic("1::text")?.ty(), ScalarType::Text(_)));
+assert!(postgres("1::text")?.ty() == Some(&Type::Builtin(sqlparser_expr_eval::sql_values::postgres::BuiltinType::Text)));
+assert!(generic("1::text")?.ty() == Some(&Type::Builtin(sqlparser_expr_eval::sql_values::postgres::BuiltinType::Text)));
 assert!(!postgres("coalesce(1)")?.may_be_null());
 assert!(generic("coalesce(1)")?.may_be_null());
 assert!(postgres("1 = NULL")?.is_always_null());

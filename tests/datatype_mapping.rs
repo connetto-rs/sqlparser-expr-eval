@@ -13,6 +13,28 @@ use sqlparser::{
 };
 use sqlparser_expr_eval::builtin_type;
 
+struct Builtins;
+
+impl sqlparser_expr_eval::Context for Builtins {
+    type Reference = ();
+    type Type = core::convert::Infallible;
+    type Error = core::convert::Infallible;
+
+    fn reference(
+        &mut self,
+        _expression: &sqlparser::ast::Expr,
+    ) -> Result<Option<sqlparser_expr_eval::Resolved<()>>, Self::Error> {
+        Ok(None)
+    }
+
+    fn callees(
+        &mut self,
+        _call: &sqlparser::ast::Function,
+    ) -> Result<Vec<sqlparser_expr_eval::Callee>, Self::Error> {
+        Ok(Vec::new())
+    }
+}
+
 struct Postgres(String);
 
 impl Postgres {
@@ -162,7 +184,8 @@ fn trigger_type_has_fixed_identity() {
 
 #[test]
 fn modifiers_and_scalar_categories_share_builtin_resolution() {
-    use sqlparser_expr_eval::{ScalarType, sql_values::postgres::BuiltinType};
+    use sqlparser_expr_eval::{Context, Type, sql_values::postgres::BuiltinType};
+    let context = Builtins;
     for (spelling, oid, typmod, output) in [
         ("char", 1042, 5, "character(1)"),
         ("pg_catalog.varchar(8)", 1043, 12, "character varying(8)"),
@@ -182,7 +205,11 @@ fn modifiers_and_scalar_categories_share_builtin_resolution() {
             (builtin.oid(), builtin.typmod(), builtin.to_string()),
             (oid, typmod, output.into())
         );
-        assert_eq!(ScalarType::from(&parsed), ScalarType::from(builtin));
+        assert_eq!(context.data_type(&parsed), Some(Type::Builtin(builtin)));
+        assert_eq!(
+            context.data_type(&parsed).unwrap().scalar(&context),
+            Type::Builtin(builtin).scalar(&context)
+        );
     }
     for spelling in [
         "varchar(0)",
@@ -209,8 +236,8 @@ fn modifiers_and_scalar_categories_share_builtin_resolution() {
         None
     );
     assert_eq!(
-        ScalarType::from(BuiltinType::IntegerArray).element(),
-        Some(ScalarType::from(BuiltinType::Integer))
+        Type::Builtin(BuiltinType::IntegerArray).element(&context),
+        Some(Type::Builtin(BuiltinType::Integer))
     );
 }
 

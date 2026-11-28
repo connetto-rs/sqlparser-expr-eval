@@ -1,19 +1,19 @@
 //! What the evaluator asks of the scope an expression is read in.
 
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 use core::fmt::Debug;
 
 use sqlparser::ast::{DataType, Expr, Function, ObjectName, Query};
 
-use super::{Evaluation, Guarantees, ScalarType, TextRules};
+use super::{Evaluation, Guarantees, TextRules, Type, builtin_type};
 
 /// A reference the context resolved, with what it can hold.
 #[derive(Debug, Clone)]
-pub struct Resolved<R> {
+pub struct Resolved<Reference, Handle = core::convert::Infallible> {
     /// The identity guarantees about the reference are keyed by.
-    pub reference: R,
+    pub reference: Reference,
     /// What the reference can hold before any guarantee narrows it.
-    pub evaluation: Evaluation,
+    pub evaluation: Evaluation<Handle>,
 }
 
 /// What a `NULL` argument does to a call.
@@ -96,7 +96,7 @@ pub enum Builtin {
 /// One function a call may reach.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
-pub struct Callee {
+pub struct Callee<Handle = core::convert::Infallible> {
     /// The built-in this is, when the evaluator knows how to fold it.
     pub builtin: Option<Builtin>,
     /// What a `NULL` argument does.
@@ -108,7 +108,7 @@ pub struct Callee {
     /// Ordinary, aggregate or window.
     pub kind: CalleeKind,
     /// The declared result type.
-    pub returns: ScalarType,
+    pub returns: Option<Type<Handle>>,
     /// Whether the function returns a set of rows.
     pub returns_set: bool,
     /// Whether running the function may raise an error. The evaluator
@@ -123,7 +123,7 @@ pub struct Callee {
     pub token: usize,
 }
 
-impl Callee {
+impl<Handle> Callee<Handle> {
     /// The callee with its declared reading.
     #[must_use]
     #[expect(
@@ -136,7 +136,7 @@ impl Callee {
         null_result: NullResult,
         volatility: Volatility,
         kind: CalleeKind,
-        returns: ScalarType,
+        returns: impl Into<Option<Type<Handle>>>,
         returns_set: bool,
         error: bool,
         inlinable: bool,
@@ -148,7 +148,7 @@ impl Callee {
             null_result,
             volatility,
             kind,
-            returns,
+            returns: returns.into(),
             returns_set,
             error,
             inlinable,
@@ -201,20 +201,20 @@ impl Rows {
 /// What a query can return.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
-pub struct QueryEvaluation {
+pub struct QueryEvaluation<Handle = core::convert::Infallible> {
     /// The row counts it may return.
     pub rows: Rows,
     /// What each output column can hold over the rows it returns, `None`
     /// when the outputs are not enumerated.
-    pub columns: Option<Vec<Evaluation>>,
+    pub columns: Option<Vec<Evaluation<Handle>>>,
     /// Whether running it may raise an error.
     pub error: bool,
 }
 
-impl QueryEvaluation {
+impl<Handle> QueryEvaluation<Handle> {
     /// The query's reading, with its row counts, output columns and error.
     #[must_use]
-    pub fn new(rows: Rows, columns: Option<Vec<Evaluation>>, error: bool) -> Self {
+    pub fn new(rows: Rows, columns: Option<Vec<Evaluation<Handle>>>, error: bool) -> Self {
         Self { rows, columns, error }
     }
 
@@ -234,6 +234,8 @@ impl QueryEvaluation {
 pub trait Context {
     /// The identity of a resolved reference.
     type Reference: Clone + Ord + Debug;
+    /// The identity of a catalog type.
+    type Type: Clone + Ord + Debug;
     /// The error resolution may raise.
     type Error;
 
@@ -243,17 +245,21 @@ pub trait Context {
     /// # Errors
     ///
     /// Returns the context's error when resolution fails.
+    #[expect(
+        clippy::type_complexity,
+        reason = "resolution carries independent reference, type, and error identities"
+    )]
     fn reference(
         &mut self,
         expression: &Expr,
-    ) -> Result<Option<Resolved<Self::Reference>>, Self::Error>;
+    ) -> Result<Option<Resolved<Self::Reference, Self::Type>>, Self::Error>;
 
     /// The functions `call` may reach, empty when none is known.
     ///
     /// # Errors
     ///
     /// Returns the context's error when resolution fails.
-    fn callees(&mut self, call: &Function) -> Result<Vec<Callee>, Self::Error>;
+    fn callees(&mut self, call: &Function) -> Result<Vec<Callee<Self::Type>>, Self::Error>;
 
     /// Evaluates the body of a `LANGUAGE sql` callee with its parameters
     /// bound to `arguments`, `None` when the body is not read.
@@ -263,9 +269,9 @@ pub trait Context {
     /// Returns the context's error when resolution fails.
     fn evaluate_body(
         &mut self,
-        callee: &Callee,
-        arguments: &[Evaluation],
-    ) -> Result<Option<Evaluation>, Self::Error> {
+        callee: &Callee<Self::Type>,
+        arguments: &[Evaluation<Self::Type>],
+    ) -> Result<Option<Evaluation<Self::Type>>, Self::Error> {
         let _ = (callee, arguments);
         Ok(None)
     }
@@ -280,7 +286,10 @@ pub trait Context {
     /// # Errors
     ///
     /// Returns the context's error when resolution fails.
-    fn expression(&mut self, expression: &Expr) -> Result<Option<Evaluation>, Self::Error> {
+    fn expression(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<Evaluation<Self::Type>>, Self::Error> {
         let _ = expression;
         Ok(None)
     }
@@ -294,50 +303,72 @@ pub trait Context {
     fn query(
         &mut self,
         query: &Query,
-        guarantees: &Guarantees<Self::Reference>,
-    ) -> Result<QueryEvaluation, Self::Error> {
+        guarantees: &Guarantees<Self::Reference, Self::Type>,
+    ) -> Result<QueryEvaluation<Self::Type>, Self::Error> {
         let _ = (query, guarantees);
         Ok(QueryEvaluation::unknown())
     }
 
-    /// The type a cast or a typed literal names. A context that knows the
-    /// schema answers [`ScalarType::Enum`] for an enum type, which the
-    /// parser reads as a custom type.
-    fn data_type(&self, data_type: &DataType) -> ScalarType {
-        ScalarType::from(data_type)
+    /// Resolves a cast or typed literal's type.
+    fn data_type(&self, data_type: &DataType) -> Option<Type<Self::Type>> {
+        builtin_type(data_type).map(Type::Builtin)
     }
 
-    /// Whether a cast or a typed literal of `data_type` checks the value it
-    /// converts to, as one to a PostgreSQL domain with a constraint, or to
-    /// an array of such a domain, does. The planner never folds such a cast,
-    /// unless it casts an untyped literal to an array, whose input function
-    /// runs the elements' checks as the literal is parsed.
+    /// The labels of an enum in declaration order.
+    fn enum_labels(&self, handle: &Self::Type) -> Option<&[String]> {
+        let _ = handle;
+        None
+    }
+
+    /// The underlying type of a domain.
+    fn domain_base(&self, handle: &Self::Type) -> Option<Type<Self::Type>> {
+        let _ = handle;
+        None
+    }
+
+    /// The named fields of a composite type.
+    #[expect(
+        clippy::type_complexity,
+        reason = "composite metadata borrows named fields with their exact type identities"
+    )]
+    fn composite_fields(&self, handle: &Self::Type) -> Option<&[(String, Type<Self::Type>)]> {
+        let _ = handle;
+        None
+    }
+
+    /// The element type of a catalog array.
+    fn array_element(&self, handle: &Self::Type) -> Option<Type<Self::Type>> {
+        let _ = handle;
+        None
+    }
+
+    /// The catalog array type for an element.
+    fn array_type(&self, element: &Type<Self::Type>) -> Option<Type<Self::Type>> {
+        let _ = element;
+        None
+    }
+
+    /// Whether converting to this catalog type requires value checks.
     ///
     /// # Errors
     ///
     /// Returns the context's error when resolution fails.
-    fn cast_checks(&mut self, data_type: &DataType) -> Result<bool, Self::Error> {
-        let _ = data_type;
+    fn cast_checks(&mut self, handle: &Self::Type) -> Result<bool, Self::Error> {
+        let _ = handle;
         Ok(false)
     }
 
-    /// What the checks of `data_type` make of `converted`, the value a cast
-    /// or a typed literal converts to, asked only when
-    /// [`cast_checks`](Self::cast_checks) answers `true`. A PostgreSQL
-    /// context reads a domain's constraints over `converted`, `NULL`
-    /// included, and answers a raise wherever one may refuse it. The
-    /// default may refuse any value. The evaluator keeps what the
-    /// conversion raises.
+    /// Applies catalog checks to the converted value, including `NULL`.
     ///
     /// # Errors
     ///
     /// Returns the context's error when resolution fails.
     fn checked_cast(
         &mut self,
-        data_type: &DataType,
-        converted: Evaluation,
-    ) -> Result<Evaluation, Self::Error> {
-        let _ = data_type;
+        handle: &Self::Type,
+        converted: Evaluation<Self::Type>,
+    ) -> Result<Evaluation<Self::Type>, Self::Error> {
+        let _ = handle;
         Ok(converted.with_error(true))
     }
 
@@ -369,7 +400,7 @@ pub trait Context {
 mod tests {
     use core::convert::Infallible;
 
-    use sql_values::postgres::IntegerType;
+    use sql_values::postgres::BuiltinType;
     use sqlparser::{
         ast::{Expr, Function, Ident, ObjectNamePart},
         dialect::{GenericDialect, PostgreSqlDialect},
@@ -377,8 +408,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        CalleeKind, Evaluation, NullInput, PostgreSqlOptions, ScalarType, TextRules, Values,
-        Volatility, forward::evaluate, guarantees::Guarantees, test_context::parse,
+        CalleeKind, Evaluation, NullInput, PostgreSqlOptions, TextRules, Type, Values, Volatility,
+        forward::evaluate, guarantees::Guarantees, test_context::parse,
     };
 
     /// A context that answers only `reference` and `callees`, so the default
@@ -388,6 +419,7 @@ mod tests {
 
     impl Context for Minimal {
         type Reference = &'static str;
+        type Type = Infallible;
         type Error = Infallible;
 
         fn reference(
@@ -398,7 +430,7 @@ mod tests {
                 Expr::Identifier(Ident { value, .. }) if value.as_str() == "x" => {
                     Ok(Some(Resolved {
                         reference: "x",
-                        evaluation: Evaluation::unknown(ScalarType::Text(TextRules::DEFAULT)),
+                        evaluation: Evaluation::unknown(Type::Builtin(BuiltinType::Text)),
                     }))
                 }
                 _ => Ok(None),
@@ -418,7 +450,7 @@ mod tests {
                 null_result: NullResult::AnyInput,
                 volatility: Volatility::Immutable,
                 kind: CalleeKind::Normal,
-                returns: ScalarType::Integer(IntegerType::Integer),
+                returns: Some(Type::Builtin(BuiltinType::Integer)),
                 returns_set: false,
                 error: false,
                 inlinable: false,
@@ -432,7 +464,7 @@ mod tests {
         let evaluation =
             evaluate(&parse("f('a')"), &GenericDialect, &(), &mut Minimal, &Guarantees::new())
                 .unwrap();
-        assert_eq!(*evaluation.ty(), ScalarType::Integer(IntegerType::Integer));
+        assert_eq!(evaluation.ty(), Some(&Type::Builtin(BuiltinType::Integer)));
         // An unknown routine may return `NULL` on non-`NULL` input, and `f`
         // is declared not to raise
         assert!(evaluation.may_be_null());
@@ -461,13 +493,14 @@ mod tests {
     fn an_unnamed_collation_is_unknown() {
         let explicit = TextRules { explicit: true, ..TextRules::UNKNOWN };
         for (sql, ty) in [
-            (r#"x COLLATE "C""#, ScalarType::Text(explicit)),
-            (r#"ARRAY[x] COLLATE "C""#, ScalarType::Array(crate::ArrayElement::Text(explicit))),
+            (r#"x COLLATE "C""#, Type::Builtin(BuiltinType::Text)),
+            (r#"ARRAY[x] COLLATE "C""#, Type::Builtin(BuiltinType::TextArray)),
         ] {
             let evaluation =
                 evaluate(&parse(sql), &GenericDialect, &(), &mut Minimal, &Guarantees::new())
                     .unwrap();
-            assert_eq!(*evaluation.ty(), ty, "{sql}");
+            assert_eq!(evaluation.ty(), Some(&ty), "{sql}");
+            assert_eq!(evaluation.collation(), explicit, "{sql}");
         }
     }
 
@@ -499,7 +532,7 @@ mod tests {
         let evaluation =
             evaluate(&parse("1::text"), &GenericDialect, &(), &mut Minimal, &Guarantees::new())
                 .unwrap();
-        assert_eq!(*evaluation.ty(), ScalarType::Text(TextRules::DEFAULT));
+        assert_eq!(evaluation.ty(), Some(&Type::Builtin(BuiltinType::Text)));
         assert!(!evaluation.is_always_null());
         // The default cast is conservative and may raise on a type change
         assert!(evaluation.may_raise());
@@ -517,22 +550,40 @@ mod tests {
 
     impl Context for Checking {
         type Reference = &'static str;
+        type Type = ();
         type Error = Infallible;
 
         fn reference(
             &mut self,
             _expression: &Expr,
-        ) -> Result<Option<Resolved<&'static str>>, Infallible> {
+        ) -> Result<Option<Resolved<&'static str, ()>>, Infallible> {
             Ok(None)
         }
 
-        fn callees(&mut self, _call: &Function) -> Result<Vec<Callee>, Infallible> {
+        fn callees(&mut self, _call: &Function) -> Result<Vec<Callee<()>>, Infallible> {
             Ok(Vec::new())
         }
 
-        fn cast_checks(&mut self, _data_type: &DataType) -> Result<bool, Infallible> {
+        fn cast_checks(&mut self, _handle: &()) -> Result<bool, Infallible> {
             Ok(true)
         }
+
+        fn data_type(&self, _data_type: &DataType) -> Option<Type<()>> {
+            Some(Type::Catalog(()))
+        }
+
+        fn domain_base(&self, _handle: &()) -> Option<Type<()>> {
+            Some(Type::Builtin(BuiltinType::Integer))
+        }
+    }
+
+    #[test]
+    fn catalog_metadata_defaults_to_unknown() {
+        let context = Checking;
+        assert!(context.enum_labels(&()).is_none());
+        assert!(context.composite_fields(&()).is_none());
+        assert!(context.array_element(&()).is_none());
+        assert!(context.array_type(&Type::Catalog(())).is_none());
     }
 
     /// A type whose checks the context does not read may refuse any value,
@@ -549,6 +600,7 @@ mod tests {
             )
             .unwrap();
             assert!(evaluation.may_raise() && !evaluation.always_raises(), "{sql}");
+            assert_eq!(evaluation.ty(), Some(&Type::Catalog(())), "{sql}");
         }
     }
 
@@ -557,12 +609,12 @@ mod tests {
         // `x` resolves to the column the context spells
         let evaluation =
             evaluate(&parse("x"), &GenericDialect, &(), &mut Minimal, &Guarantees::new()).unwrap();
-        assert_eq!(*evaluation.ty(), ScalarType::Text(TextRules::DEFAULT));
+        assert_eq!(evaluation.ty(), Some(&Type::Builtin(BuiltinType::Text)));
         assert!(evaluation.may_be_null());
         // `y` resolves to nothing, so the node reads unknown
         let evaluation =
             evaluate(&parse("y"), &GenericDialect, &(), &mut Minimal, &Guarantees::new()).unwrap();
-        assert!(matches!(evaluation.ty(), ScalarType::Unknown | ScalarType::UnknownLiteral));
+        assert!(evaluation.ty().is_none());
         // A call the context does not know keeps any value of an unknown type
         let evaluation =
             evaluate(&parse("g('a')"), &GenericDialect, &(), &mut Minimal, &Guarantees::new())

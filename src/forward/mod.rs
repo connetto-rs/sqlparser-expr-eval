@@ -10,8 +10,7 @@ use core::cell::Cell;
 use sqlparser::ast::Expr;
 
 use super::{
-    context::Context, dialect::EvalDialect, domain::Evaluation, guarantees::Guarantees,
-    scalar::ScalarType, support,
+    context::Context, dialect::EvalDialect, domain::Evaluation, guarantees::Guarantees, support,
 };
 
 /// How many times one top-level evaluation reads the right operand of an
@@ -41,8 +40,8 @@ pub fn evaluate<D: EvalDialect, C: Context>(
     dialect: &D,
     options: &D::Options,
     context: &mut C,
-    guarantees: &Guarantees<C::Reference>,
-) -> Result<Evaluation, C::Error> {
+    guarantees: &Guarantees<C::Reference, C::Type>,
+) -> Result<Evaluation<C::Type>, C::Error> {
     evaluate_within(expression, dialect, options, context, guarantees, &Cell::new(PATH_BUDGET))
 }
 
@@ -52,9 +51,9 @@ pub(super) fn evaluate_within<D: EvalDialect, C: Context>(
     dialect: &D,
     options: &D::Options,
     context: &mut C,
-    guarantees: &Guarantees<C::Reference>,
+    guarantees: &Guarantees<C::Reference, C::Type>,
     budget: &Cell<u32>,
-) -> Result<Evaluation, C::Error> {
+) -> Result<Evaluation<C::Type>, C::Error> {
     let mut state = State { dialect, options, context, guarantees, budget, depth: 0 };
     forward(&mut state, expression)
 }
@@ -66,7 +65,7 @@ pub(super) struct State<'a, D: EvalDialect, C: Context> {
     pub(super) dialect: &'a D,
     pub(super) options: &'a D::Options,
     pub(super) context: &'a mut C,
-    pub(super) guarantees: &'a Guarantees<C::Reference>,
+    pub(super) guarantees: &'a Guarantees<C::Reference, C::Type>,
     pub(super) budget: &'a Cell<u32>,
     /// How deep the pass has walked, for the depth limit.
     pub(super) depth: u32,
@@ -76,7 +75,7 @@ pub(super) struct State<'a, D: EvalDialect, C: Context> {
 fn forward<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     expression: &Expr,
-) -> Result<Evaluation, C::Error> {
+) -> Result<Evaluation<C::Type>, C::Error> {
     let mut expression = expression;
     while let Expr::Nested(inner) = expression {
         expression = inner;
@@ -84,16 +83,18 @@ fn forward<D: EvalDialect, C: Context>(
     if state.depth >= DEPTH_LIMIT {
         // Past the depth limit the node answers unknown, which is a safe
         // over-approximation.
-        return Ok(Evaluation::unknown(ScalarType::Unknown));
+        return Ok(Evaluation::unknown(None));
     }
     if let Some(resolved) = support::resolve_reference(state.context, expression)? {
-        let evaluation = resolved.evaluation;
-        return Ok(match state.guarantees.reference(&resolved.reference) {
-            Some(guarantee) => evaluation.meet(guarantee),
-            None => evaluation,
-        });
+        let mut evaluation = resolved.evaluation;
+        evaluation.normalise(state.context);
+        if let Some(guarantee) = state.guarantees.reference(&resolved.reference) {
+            evaluation = evaluation.meet(guarantee);
+            evaluation.normalise(state.context);
+        }
+        return Ok(evaluation);
     }
-    let evaluation = if let Some(answer) = state.context.expression(expression)? {
+    let mut evaluation = if let Some(answer) = state.context.expression(expression)? {
         answer
     } else {
         // An error abandons the pass, so only the success path restores the
@@ -103,20 +104,24 @@ fn forward<D: EvalDialect, C: Context>(
         state.depth -= 1;
         evaluation
     };
+    evaluation.normalise(state.context);
     // Only an expression some guarantee is about pays for resolving the
     // names that key it.
     if !state.guarantees.names_expression(expression) {
         return Ok(evaluation);
     }
-    Ok(match support::subject(state.dialect, state.options, state.context, expression)? {
-        Some(subject) => {
-            match state.guarantees.get(&subject) {
-                Some(guarantee) => evaluation.meet(guarantee),
-                None => evaluation,
+    let mut evaluation =
+        match support::subject(state.dialect, state.options, state.context, expression)? {
+            Some(subject) => {
+                match state.guarantees.get(&subject) {
+                    Some(guarantee) => evaluation.meet(guarantee),
+                    None => evaluation,
+                }
             }
-        }
-        None => evaluation,
-    })
+            None => evaluation,
+        };
+    evaluation.normalise(state.context);
+    Ok(evaluation)
 }
 
 /// The forward evaluation of a non-reference, non-nested node, nested
@@ -124,7 +129,7 @@ fn forward<D: EvalDialect, C: Context>(
 fn evaluate_node<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     expression: &Expr,
-) -> Result<Evaluation, C::Error> {
+) -> Result<Evaluation<C::Type>, C::Error> {
     Ok(match expression {
         Expr::Value(value) => literals::value(value),
         Expr::TypedString(typed) => {
@@ -171,15 +176,48 @@ fn evaluate_node<D: EvalDialect, C: Context>(
         Expr::Exists { subquery, negated } => functions::exists(state, subquery, *negated)?,
         Expr::Subquery(query) => functions::scalar_subquery(state, query)?,
         Expr::Array(array) => arrays::constructor(state, array)?,
-        _ => Evaluation::unknown(ScalarType::Unknown),
+        Expr::CompoundFieldAccess { root, access_chain } => {
+            field_access(state, root, access_chain)?
+        }
+        _ => Evaluation::unknown(None),
     })
+}
+
+fn field_access<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    root: &Expr,
+    access_chain: &[sqlparser::ast::AccessExpr],
+) -> Result<Evaluation<C::Type>, C::Error> {
+    let mut evaluation = forward(state, root)?;
+    for access in access_chain {
+        let sqlparser::ast::AccessExpr::Dot(Expr::Identifier(identifier)) = access else {
+            return Ok(Evaluation::unknown(None));
+        };
+        let identity = evaluation
+            .ty()
+            .and_then(|ty| ty.composite_fields(state.context))
+            .and_then(|fields| fields.iter().find(|(name, _)| name == &identifier.value))
+            .map(|(_, identity)| identity.clone());
+        let Some(identity) = identity else {
+            return Ok(Evaluation::unknown(None));
+        };
+        evaluation = if evaluation.values().is_empty() {
+            Evaluation::null(identity)
+                .with_null(evaluation.may_be_null())
+                .with_error(evaluation.may_raise())
+        } else {
+            Evaluation::unknown(identity).with_error(evaluation.may_raise())
+        };
+        evaluation.normalise(state.context);
+    }
+    Ok(evaluation)
 }
 
 #[cfg(test)]
 mod tests {
     use alloc::collections::BTreeSet;
 
-    use sql_values::postgres::{IntegerType, PgValue};
+    use sql_values::postgres::{BuiltinType, PgValue};
     use sqlparser::dialect::PostgreSqlDialect;
 
     use super::{
@@ -189,7 +227,7 @@ mod tests {
             domain::{Evaluation, Outcomes, Unlisted, Values},
             guarantees::Guarantees,
             postgres::PostgreSqlOptions,
-            scalar::{ScalarType, TextRules},
+            scalar::{ScalarType, Type},
             test_context::{self, ColumnContext, read, read_default},
         },
         evaluate,
@@ -214,7 +252,7 @@ mod tests {
         let context = ColumnContext::new().with_column(
             "t",
             Evaluation::new(
-                ScalarType::Text(TextRules::DEFAULT),
+                Type::Builtin(BuiltinType::Text),
                 true,
                 false,
                 Values::Unlisted(Unlisted::any()),
@@ -256,7 +294,7 @@ mod tests {
         let context = ColumnContext::new().with_column(
             "x",
             Evaluation::new(
-                ScalarType::Integer(IntegerType::Integer),
+                Type::Builtin(BuiltinType::Integer),
                 true,
                 false,
                 Values::Unlisted(Unlisted::any()),
@@ -269,16 +307,14 @@ mod tests {
 
     #[test]
     fn arithmetic_with_an_untyped_side_keeps_the_unknown_reading() {
-        let context =
-            ColumnContext::new().with_column("x", Evaluation::unknown(ScalarType::Unknown));
+        let context = ColumnContext::new().with_column("x", Evaluation::unknown(None));
         let evaluation = read(context, "x + 1");
         assert!(evaluation.is_uninformative());
     }
 
     #[test]
     fn a_concat_with_an_untyped_side_keeps_the_unknown_reading() {
-        let context =
-            ColumnContext::new().with_column("x", Evaluation::unknown(ScalarType::Unknown));
+        let context = ColumnContext::new().with_column("x", Evaluation::unknown(None));
         let evaluation = read(context, "x || 'a'");
         assert!(evaluation.is_uninformative());
     }
@@ -286,7 +322,7 @@ mod tests {
     #[test]
     fn date_adding_a_listed_numeric_shift_cannot_fold() {
         let date = Evaluation::new(
-            ScalarType::Date,
+            Type::Builtin(BuiltinType::Date),
             false,
             false,
             Values::Listed(BTreeSet::from([PgValue::Date(
@@ -294,7 +330,7 @@ mod tests {
             )])),
         );
         let days = Evaluation::new(
-            ScalarType::Integer(IntegerType::Integer),
+            Type::Builtin(BuiltinType::Integer),
             false,
             false,
             Values::Listed(BTreeSet::from([PgValue::Numeric(
@@ -305,7 +341,7 @@ mod tests {
         // A numeric shift stands for the same day count but cannot be folded
         // against a listed date, so the shift stays open
         let evaluation = read(context, "d + n");
-        assert_eq!(*evaluation.ty(), ScalarType::Date);
+        assert_eq!(evaluation.scalar(&ColumnContext::new()), ScalarType::Date);
         assert!(matches!(evaluation.values(), Values::Unlisted(_)));
     }
 
@@ -321,12 +357,12 @@ mod tests {
     fn an_array_with_a_non_constant_member_is_unlisted() {
         let evaluation = read(
             ColumnContext::new()
-                .with_column("x", Evaluation::unknown(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", Evaluation::unknown(Type::Builtin(BuiltinType::Text))),
             "ARRAY[x]",
         );
         assert_eq!(
-            *evaluation.ty(),
-            ScalarType::Array(crate::scalar::ArrayElement::Text(TextRules::DEFAULT))
+            evaluation.ty(),
+            Type::Builtin(BuiltinType::Text).array(&ColumnContext::new()).as_ref()
         );
         assert!(!matches!(evaluation.values(), Values::Listed(_)));
     }
@@ -334,7 +370,7 @@ mod tests {
     #[test]
     fn concat_call_skips_nulls() {
         let mut callee =
-            test_context::builtin_callee(Builtin::Concat, ScalarType::Text(TextRules::DEFAULT));
+            test_context::builtin_callee(Builtin::Concat, Type::Builtin(BuiltinType::Text));
         callee.null_input = NullInput::CalledOnNull(Vec::new());
         let evaluation =
             read(ColumnContext::new().with_callee("concat", callee), "concat('a', NULL)");
@@ -371,7 +407,7 @@ mod tests {
 
     /// A context with an integer `id`, nullable when `null`.
     fn id_column(null: bool) -> ColumnContext {
-        let id = ScalarType::Integer(IntegerType::Integer);
+        let id = Type::Builtin(BuiltinType::Integer);
         let values = Values::Unlisted(super::super::domain::Unlisted::any());
         ColumnContext::new().with_column("id", Evaluation::new(id, null, false, values))
     }
@@ -490,7 +526,7 @@ mod tests {
 
     #[test]
     fn a_called_on_null_callee_keeps_the_values() {
-        let strict = test_context::strict_callee(ScalarType::Text(TextRules::DEFAULT));
+        let strict = test_context::strict_callee(Type::Builtin(BuiltinType::Text));
         let called_on_null =
             Callee { null_input: NullInput::CalledOnNull(Vec::new()), token: 1, ..strict.clone() };
         let context =
@@ -502,9 +538,9 @@ mod tests {
 
     #[test]
     fn a_builtin_folds_only_when_every_callee_folds() {
-        let mut folding = test_context::strict_callee(ScalarType::Integer(IntegerType::Integer));
+        let mut folding = test_context::strict_callee(Type::Builtin(BuiltinType::Integer));
         folding.builtin = Some(Builtin::Length);
-        let opaque = test_context::strict_callee(ScalarType::Integer(IntegerType::Integer));
+        let opaque = test_context::strict_callee(Type::Builtin(BuiltinType::Integer));
         let context =
             ColumnContext::new().with_callee("length", folding).with_callee("length", opaque);
         let evaluation = read(context, "length('abc')");
@@ -514,9 +550,9 @@ mod tests {
 
     #[test]
     fn a_builtin_still_folds_with_equal_callees() {
-        let mut folding = test_context::strict_callee(ScalarType::Integer(IntegerType::Integer));
+        let mut folding = test_context::strict_callee(Type::Builtin(BuiltinType::Integer));
         folding.builtin = Some(Builtin::Length);
-        let mut equal = test_context::strict_callee(ScalarType::Integer(IntegerType::Integer));
+        let mut equal = test_context::strict_callee(Type::Builtin(BuiltinType::Integer));
         equal.builtin = Some(Builtin::Length);
         equal.token = 1;
         let context =
@@ -530,7 +566,7 @@ mod tests {
         let context = ColumnContext::new().with_column(
             "x",
             Evaluation::new(
-                ScalarType::Integer(IntegerType::Integer),
+                Type::Builtin(BuiltinType::Integer),
                 false,
                 false,
                 Values::Listed(alloc::collections::BTreeSet::from([PgValue::Integer(1)])),
@@ -545,7 +581,7 @@ mod tests {
         let context = ColumnContext::new().with_column(
             "x",
             Evaluation::new(
-                ScalarType::Integer(IntegerType::Integer),
+                Type::Builtin(BuiltinType::Integer),
                 false,
                 false,
                 Values::Listed(alloc::collections::BTreeSet::from([
@@ -566,7 +602,7 @@ mod tests {
     fn a_quantifier_over_a_sometimes_empty_result_takes_its_empty_reading() {
         let column = |value: i64| {
             Evaluation::new(
-                ScalarType::Integer(IntegerType::Integer),
+                Type::Builtin(BuiltinType::Integer),
                 false,
                 false,
                 Values::Listed(BTreeSet::from([PgValue::Integer(value)])),
@@ -590,7 +626,7 @@ mod tests {
         let context = ColumnContext::new().with_column(
             "x",
             Evaluation::new(
-                ScalarType::Integer(IntegerType::Integer),
+                Type::Builtin(BuiltinType::Integer),
                 false,
                 false,
                 Values::Listed(alloc::collections::BTreeSet::from([PgValue::Integer(2)])),
@@ -602,18 +638,18 @@ mod tests {
 
     #[test]
     fn alternative_callee_bodies_join_their_answers() {
-        let callee = test_context::strict_callee(ScalarType::Text(TextRules::DEFAULT));
+        let callee = test_context::strict_callee(Type::Builtin(BuiltinType::Text));
         let other = Callee { token: 1, ..callee.clone() };
         let context = ColumnContext::new()
             .with_callee("f", callee)
             .with_callee("f", other)
             .with_body(
                 0,
-                Evaluation::known(PgValue::Text("x".into()), ScalarType::Text(TextRules::DEFAULT)),
+                Evaluation::known(PgValue::Text("x".into()), Type::Builtin(BuiltinType::Text)),
             )
             .with_body(
                 1,
-                Evaluation::known(PgValue::Text("y".into()), ScalarType::Text(TextRules::DEFAULT)),
+                Evaluation::known(PgValue::Text("y".into()), Type::Builtin(BuiltinType::Text)),
             );
         let evaluation = read(context, "f('a')");
         assert!(evaluation.may_be(&PgValue::Text("x".into())));
@@ -645,7 +681,7 @@ mod tests {
     #[test]
     fn a_date_plus_days_folds_to_a_date() {
         let evaluation = read(ColumnContext::new(), "DATE '2026-01-01' + 5");
-        assert_eq!(*evaluation.ty(), ScalarType::Date);
+        assert_eq!(evaluation.scalar(&ColumnContext::new()), ScalarType::Date);
         assert!(evaluation.constant().is_some());
         assert!(!evaluation.may_be_null());
     }
@@ -674,7 +710,7 @@ mod tests {
     #[test]
     fn a_numeric_typmod_rounds_to_the_scale() {
         let evaluation = read(ColumnContext::new(), "1.9999::numeric(10, 4)");
-        assert_eq!(*evaluation.ty(), ScalarType::Numeric);
+        assert_eq!(evaluation.scalar(&ColumnContext::new()), ScalarType::Numeric);
         assert!(evaluation.constant().is_some());
     }
 
@@ -726,12 +762,17 @@ mod tests {
     }
 
     fn boolean_unknown() -> Evaluation {
-        Evaluation::new(ScalarType::Boolean, true, false, Values::Unlisted(Unlisted::any()))
+        Evaluation::new(
+            Type::Builtin(BuiltinType::Boolean),
+            true,
+            false,
+            Values::Unlisted(Unlisted::any()),
+        )
     }
 
     fn integer_unknown() -> Evaluation {
         Evaluation::new(
-            ScalarType::Integer(IntegerType::Integer),
+            Type::Builtin(BuiltinType::Integer),
             true,
             false,
             Values::Unlisted(Unlisted::any()),
@@ -860,7 +901,9 @@ mod tests {
         let answered = || {
             ColumnContext::new().with_expression(
                 cast,
-                Evaluation::unknown(ScalarType::catalog("uuid")).with_null(false).with_error(false),
+                Evaluation::unknown(Type::Builtin(BuiltinType::Uuid))
+                    .with_null(false)
+                    .with_error(false),
             )
         };
         assert!(!read(answered(), cast).may_raise());
@@ -874,10 +917,10 @@ mod tests {
     fn an_answered_node_meets_its_guarantee() {
         let context = || {
             ColumnContext::new()
-                .with_callee("f", test_context::strict_callee(ScalarType::Text(TextRules::DEFAULT)))
+                .with_callee("f", test_context::strict_callee(Type::Builtin(BuiltinType::Text)))
                 .with_expression(
                     "f()",
-                    Evaluation::unknown(ScalarType::Text(TextRules::DEFAULT)).with_error(false),
+                    Evaluation::unknown(Type::Builtin(BuiltinType::Text)).with_error(false),
                 )
         };
         let options = PostgreSqlOptions::default();
@@ -899,5 +942,201 @@ mod tests {
         )
         .expect("the context resolves");
         assert!(!read.may_be_null() && !read.may_raise());
+    }
+
+    struct CatalogContext {
+        labels: Vec<String>,
+        checks: usize,
+        fields: Vec<(String, Type<u32>)>,
+    }
+
+    impl crate::Context for CatalogContext {
+        type Reference = String;
+        type Type = u32;
+        type Error = core::convert::Infallible;
+
+        fn reference(
+            &mut self,
+            expression: &Expr,
+        ) -> Result<Option<crate::Resolved<String, u32>>, Self::Error> {
+            let Expr::Identifier(identifier) = expression else { return Ok(None) };
+            let identity = match identifier.value.as_str() {
+                "mood" => Type::Catalog(1),
+                "positive" => Type::Catalog(2),
+                "record" => Type::Catalog(4),
+                _ => return Ok(None),
+            };
+            Ok(Some(crate::Resolved {
+                reference: identifier.value.clone(),
+                evaluation: Evaluation::new(
+                    identity,
+                    false,
+                    false,
+                    Values::Unlisted(Unlisted::any()),
+                ),
+            }))
+        }
+
+        fn callees(
+            &mut self,
+            _: &sqlparser::ast::Function,
+        ) -> Result<Vec<Callee<u32>>, Self::Error> {
+            Ok(Vec::new())
+        }
+
+        fn data_type(&self, data_type: &sqlparser::ast::DataType) -> Option<Type<u32>> {
+            if let sqlparser::ast::DataType::Custom(name, _) = data_type {
+                match name.to_string().as_str() {
+                    "mood" => return Some(Type::Catalog(1)),
+                    "positive" => return Some(Type::Catalog(2)),
+                    _ => {}
+                }
+            }
+            crate::builtin_type(data_type).map(Type::Builtin)
+        }
+
+        fn enum_labels(&self, handle: &u32) -> Option<&[String]> {
+            (*handle == 1).then_some(self.labels.as_slice())
+        }
+
+        fn domain_base(&self, handle: &u32) -> Option<Type<u32>> {
+            (*handle == 2).then_some(Type::Builtin(BuiltinType::Integer))
+        }
+
+        fn composite_fields(&self, handle: &u32) -> Option<&[(String, Type<u32>)]> {
+            (*handle == 4).then_some(self.fields.as_slice())
+        }
+
+        fn array_element(&self, handle: &u32) -> Option<Type<u32>> {
+            (*handle == 3).then_some(Type::Catalog(1))
+        }
+
+        fn array_type(&self, element: &Type<u32>) -> Option<Type<u32>> {
+            (*element == Type::Catalog(1)).then_some(Type::Catalog(3))
+        }
+
+        fn cast_checks(&mut self, handle: &u32) -> Result<bool, Self::Error> {
+            Ok(*handle == 2)
+        }
+
+        fn checked_cast(
+            &mut self,
+            handle: &u32,
+            converted: Evaluation<u32>,
+        ) -> Result<Evaluation<u32>, Self::Error> {
+            assert_eq!(*handle, 2);
+            self.checks += 1;
+            Ok(match converted.constant() {
+                Some(PgValue::Integer(value)) if *value > 0 => converted,
+                _ => Evaluation::raising(Type::Catalog(*handle)),
+            })
+        }
+    }
+
+    fn catalog_context() -> CatalogContext {
+        CatalogContext {
+            labels: vec!["sad".into(), "happy".into()],
+            checks: 0,
+            fields: vec![("mood".into(), Type::Catalog(1)), ("positive".into(), Type::Catalog(2))],
+        }
+    }
+
+    fn catalog_read(context: &mut CatalogContext, expression: &str) -> Evaluation<u32> {
+        evaluate(
+            &test_context::parse(expression),
+            &PostgreSqlDialect {},
+            &PostgreSqlOptions::default(),
+            context,
+            &Guarantees::new(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn catalog_enum_references_are_normalised_before_restriction() {
+        let mut context = catalog_context();
+        let evaluation = catalog_read(&mut context, "mood");
+        assert_eq!(evaluation.ty(), Some(&Type::Catalog(1)));
+        assert!(evaluation.may_be(&PgValue::Text("happy".into())));
+        assert!(!evaluation.may_be(&PgValue::Text("missing".into())));
+        let options = PostgreSqlOptions::default();
+        let guarantees = implied(
+            &test_context::parse("mood = 'happy'"),
+            Outcomes::TRUE,
+            &PostgreSqlDialect {},
+            &options,
+            &mut context,
+            &Guarantees::new(),
+        )
+        .unwrap();
+        let restricted = evaluate(
+            &test_context::parse("mood"),
+            &PostgreSqlDialect {},
+            &options,
+            &mut context,
+            &guarantees,
+        )
+        .unwrap();
+        assert_eq!(restricted.ty(), Some(&Type::Catalog(1)));
+        assert_eq!(restricted.constant(), Some(&PgValue::Text("happy".into())));
+    }
+
+    #[test]
+    fn domain_casts_check_converted_values_and_keep_identity() {
+        let mut context = catalog_context();
+        let converted = catalog_read(&mut context, "'7'::positive");
+        assert_eq!(converted.ty(), Some(&Type::Catalog(2)));
+        assert_eq!(converted.constant(), Some(&PgValue::Integer(7)));
+        assert_eq!(context.checks, 1);
+        assert!(catalog_read(&mut context, "'-1'::positive").always_raises());
+        let joined = catalog_read(&mut context, "coalesce('7'::positive, '8'::positive)");
+        assert_eq!(joined.ty(), Some(&Type::Catalog(2)));
+    }
+
+    #[test]
+    fn catalog_arrays_preserve_their_element_identity() {
+        let mut context = catalog_context();
+        for expression in [
+            "ARRAY['happy'::mood]",
+            "ARRAY['happy']::mood[]",
+            "ARRAY['happy'::mood] || ARRAY['sad'::mood]",
+        ] {
+            let array = catalog_read(&mut context, expression);
+            assert_eq!(array.ty(), Some(&Type::Catalog(3)));
+            assert_eq!(array.ty().and_then(|ty| ty.element(&context)), Some(Type::Catalog(1)));
+        }
+    }
+
+    #[test]
+    fn composite_fields_keep_catalog_identity() {
+        let mut context = catalog_context();
+        let mood = catalog_read(&mut context, "(record).mood");
+        assert_eq!(mood.ty(), Some(&Type::Catalog(1)));
+        assert!(mood.may_be_null());
+        assert!(!mood.may_be(&PgValue::Text("missing".into())));
+        let positive = catalog_read(&mut context, "(record).positive");
+        assert_eq!(positive.ty(), Some(&Type::Catalog(2)));
+    }
+
+    #[test]
+    fn checked_array_elements_remain_runtime_casts() {
+        let mut context = catalog_context();
+        for expression in ["ARRAY[5]::positive[]", "ARRAY[[5]]::positive[][]"] {
+            assert!(
+                super::literals::checks_at_run_time(
+                    &mut context,
+                    &test_context::parse(expression),
+                )
+                .unwrap(),
+                "{expression}",
+            );
+        }
+        assert!(
+            !super::literals::checks_at_run_time(
+                &mut context,
+                &test_context::parse("'{5}'::positive[]"),
+            )
+            .unwrap(),
+        );
     }
 }
