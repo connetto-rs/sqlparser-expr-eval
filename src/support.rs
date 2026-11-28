@@ -477,6 +477,58 @@ pub(crate) fn unnest(mut expression: &Expr) -> &Expr {
     expression
 }
 
+/// The fields of a row constructor, `(a, b)` or a `ROW(...)` call the
+/// dialect reads as one, `None` for any other expression.
+pub(crate) fn row_fields<'a, D: EvalDialect>(
+    dialect: &D,
+    options: &D::Options,
+    expression: &'a Expr,
+) -> Option<Vec<&'a Expr>> {
+    match unnest(expression) {
+        Expr::Tuple(fields) => Some(fields.iter().collect()),
+        Expr::Function(call) if dialect.row_keyword_constructs_rows(options) => {
+            row_call_fields(call)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `expression` is spelled `ROW(...)`, which may build a row in a
+/// dialect that does not say how it reads the call.
+pub(crate) fn is_row_call(expression: &Expr) -> bool {
+    matches!(unnest(expression), Expr::Function(call) if row_call_fields(call).is_some())
+}
+
+/// The arguments of an unquoted, unqualified `ROW(...)` call passing plain
+/// expressions alone.
+fn row_call_fields(call: &Function) -> Option<Vec<&Expr>> {
+    if simple_name(&call.name).as_deref() != Some("row")
+        || call.filter.is_some()
+        || call.over.is_some()
+        || call.null_treatment.is_some()
+        || !call.within_group.is_empty()
+        || !matches!(call.parameters, FunctionArguments::None)
+    {
+        return None;
+    }
+    let FunctionArguments::List(FunctionArgumentList { duplicate_treatment: None, args, clauses }) =
+        &call.args
+    else {
+        return None;
+    };
+    if args.is_empty() || !clauses.is_empty() {
+        return None;
+    }
+    args.iter()
+        .map(|argument| {
+            match argument {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(field)) => Some(field),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 /// The terms of the flat left-nested `AND` or `OR` chain of `left` and
 /// `right`, read left to right, stopping at a different operator.
 #[must_use]

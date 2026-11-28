@@ -709,8 +709,8 @@ fn in_subquery<D: EvalDialect, C: Context>(
     subquery: &Query,
     outcomes: Outcomes,
 ) -> Result<(), C::Error> {
-    if let Expr::Tuple(fields) = support::unnest(value) {
-        return row_subquery(state, fields, subquery, CmpOp::Eq, Family::Any, outcomes);
+    if let Some(fields) = support::row_fields(state.dialect, state.options, value) {
+        return row_subquery(state, &fields, subquery, CmpOp::Eq, Family::Any, outcomes);
     }
     let Some(column) = subquery_column(state, subquery, Family::Any, outcomes)? else {
         return Ok(());
@@ -723,7 +723,7 @@ fn in_subquery<D: EvalDialect, C: Context>(
 /// The inputs of `(field, ...) op ANY/ALL (subquery)` taking one outcome.
 fn row_subquery<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
-    fields: &[Expr],
+    fields: &[&Expr],
     subquery: &Query,
     op: CmpOp,
     family: Family,
@@ -799,8 +799,8 @@ fn any_all<D: EvalDialect, C: Context>(
     };
     let other = match support::unnest(right) {
         Expr::Subquery(subquery) => {
-            if let Expr::Tuple(fields) = support::unnest(left) {
-                return row_subquery(state, fields, subquery, op, family, outcomes);
+            if let Some(fields) = support::row_fields(state.dialect, state.options, left) {
+                return row_subquery(state, &fields, subquery, op, family, outcomes);
             }
             let Some(column) = subquery_column(state, subquery, family, outcomes)? else {
                 return Ok(());
@@ -2476,6 +2476,7 @@ mod tests {
             (possibly_empty, "(o, k) <> ALL (SELECT * FROM q)", Outcomes::FALSE),
             (nonempty, "(o, k) = ALL (SELECT * FROM q)", Outcomes::TRUE),
             (nonempty, "(o, k) <> ANY (SELECT * FROM q)", Outcomes::FALSE),
+            (possibly_empty, "ROW(o, k) IN (SELECT * FROM q)", Outcomes::TRUE),
         ] {
             let guarantees = implied_with(row_context(rows), &parse(sql), outcomes);
             assert!(holds_only(column(&guarantees, "o"), &[1, 2]), "{sql}");
