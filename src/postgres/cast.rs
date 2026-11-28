@@ -401,7 +401,7 @@ mod tests {
     };
 
     type Element = fn(&DataType) -> ScalarType;
-    const ELEMENT: Element = ScalarType::of;
+    const ELEMENT: Element = |data_type| ScalarType::from(data_type);
 
     fn text(value: &str) -> Evaluation {
         Evaluation::known(PgValue::Text(value.to_string()), ScalarType::UnknownLiteral)

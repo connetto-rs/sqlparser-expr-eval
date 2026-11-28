@@ -133,13 +133,13 @@ impl Context for Ctx {
 
     fn data_type(&self, data_type: &DataType) -> ScalarType {
         let DataType::Custom(name, _) = data_type else {
-            return ScalarType::of(data_type);
+            return ScalarType::from(data_type);
         };
         let name = name.0.last().and_then(ObjectNamePart::as_ident);
         self.types
             .iter()
             .find(|(known, _)| name.is_some_and(|name| name.value == *known))
-            .map_or_else(|| ScalarType::of(data_type), |(_, ty)| ty.clone())
+            .map_or_else(|| ScalarType::from(data_type), |(_, ty)| ty.clone())
     }
 
     fn cast_checks(&mut self, data_type: &DataType) -> Result<bool, Self::Error> {

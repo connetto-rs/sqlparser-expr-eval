@@ -16,9 +16,9 @@ use sql_values::postgres::{
     BuiltinType, CastError, CastValue, IntegerType, PgArray, PgNumeric, PgValue, cast_value,
     number_constant,
 };
-use sqlparser::ast::{
-    ArrayElemTypeDef, DataType, GeometricTypeKind, ObjectName, ObjectNamePart, TimezoneInfo,
-};
+use sqlparser::ast::{ArrayElemTypeDef, DataType, ObjectName, ObjectNamePart};
+#[cfg(test)]
+use sqlparser::ast::{GeometricTypeKind, TimezoneInfo};
 
 /// What a text collation lets the evaluator decide about text values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -186,8 +186,8 @@ impl EnumType {
 /// use sqlparser_expr_eval::{OtherType, ScalarType};
 ///
 /// let uuid = ScalarType::Other(Some(OtherType::catalog("uuid")));
-/// assert_eq!(ScalarType::of(&DataType::Uuid), uuid);
-/// assert_ne!(ScalarType::of(&DataType::JSONB), uuid);
+/// assert_eq!(ScalarType::from(&DataType::Uuid), uuid);
+/// assert_ne!(ScalarType::from(&DataType::JSONB), uuid);
 /// assert_eq!(OtherType::new(String::from("uuid")), OtherType::catalog("uuid"));
 /// ```
 #[derive(Debug, Clone)]
@@ -476,43 +476,47 @@ impl Ord for Ordered<'_> {
     }
 }
 
-impl ScalarType {
-    /// The scalar type a PostgreSQL `DataType` spells.
-    #[must_use]
-    pub fn of(data_type: &DataType) -> Self {
-        match data_type {
-            DataType::Int2(_) | DataType::SmallInt(_) => ScalarType::Integer(IntegerType::Smallint),
-            DataType::Int(_) | DataType::Int4(_) | DataType::Integer(_) => {
-                ScalarType::Integer(IntegerType::Integer)
-            }
-            DataType::Int8(_) | DataType::BigInt(_) => ScalarType::Integer(IntegerType::Bigint),
-            DataType::Numeric(_) | DataType::Decimal(_) | DataType::Dec(_) => ScalarType::Numeric,
-            DataType::Float(_)
-            | DataType::Float4
-            | DataType::Float8
-            | DataType::Real
-            | DataType::Double(_)
-            | DataType::DoublePrecision => ScalarType::Float,
-            DataType::Text
-            | DataType::Varchar(_)
-            | DataType::CharacterVarying(_)
-            | DataType::CharVarying(_) => ScalarType::Text(TextRules::DEFAULT),
-            DataType::Boolean | DataType::Bool => ScalarType::Boolean,
-            DataType::Date => ScalarType::Date,
-            DataType::Timestamp(_, TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => {
-                ScalarType::Timestamp
-            }
-            DataType::Array(definition) => {
-                match array_element(definition) {
-                    Some(element) => ScalarType::Array(ArrayElement::of(&ScalarType::of(element))),
-                    None => ScalarType::Other(None),
+impl From<&DataType> for ScalarType {
+    fn from(data_type: &DataType) -> Self {
+        crate::builtin_type(data_type).map_or_else(
+            || {
+                match data_type {
+                    DataType::Custom(name, _) => ScalarType::Other(OtherType::spelled(name)),
+                    _ => ScalarType::Other(None),
+                }
+            },
+            Self::from,
+        )
+    }
+}
+
+impl From<BuiltinType> for ScalarType {
+    fn from(builtin: BuiltinType) -> Self {
+        match builtin {
+            BuiltinType::Smallint => Self::Integer(IntegerType::Smallint),
+            BuiltinType::Integer => Self::Integer(IntegerType::Integer),
+            BuiltinType::Bigint => Self::Integer(IntegerType::Bigint),
+            BuiltinType::Numeric(_) => Self::Numeric,
+            BuiltinType::Real | BuiltinType::DoublePrecision => Self::Float,
+            BuiltinType::Text | BuiltinType::Varchar(_) => Self::Text(TextRules::DEFAULT),
+            BuiltinType::Boolean => Self::Boolean,
+            BuiltinType::Date => Self::Date,
+            BuiltinType::Timestamp(_) => Self::Timestamp,
+            builtin => {
+                if let Some(name) = builtin.catalog_name().strip_prefix('_')
+                    && let Some(element) =
+                        BuiltinType::ALL.iter().find(|element| element.catalog_name() == name)
+                {
+                    Self::Array(ArrayElement::of(&Self::from(*element)))
+                } else {
+                    Self::catalog(builtin.catalog_name())
                 }
             }
-            DataType::Custom(name, _) => ScalarType::Other(OtherType::spelled(name)),
-            _ => ScalarType::Other(catalog_name(data_type).map(OtherType::catalog)),
         }
     }
+}
 
+impl ScalarType {
     /// The unmodelled built-in type PostgreSQL's catalog names `name`.
     pub(crate) const fn catalog(name: &'static str) -> Self {
         ScalarType::Other(Some(OtherType::catalog(name)))
@@ -574,49 +578,6 @@ impl ScalarType {
             _ => None,
         }
     }
-}
-
-/// The name in PostgreSQL's catalog of a type sqlparser spells by a variant
-/// of its own and the evaluator does not model, `None` for a type
-/// PostgreSQL does not have. The name carries no modifier, so `char(3)` and
-/// `char` both name `bpchar`.
-fn catalog_name(data_type: &DataType) -> Option<&'static str> {
-    Some(match data_type {
-        DataType::Uuid => BuiltinType::Uuid.catalog_name(),
-        DataType::JSON => BuiltinType::Json.catalog_name(),
-        DataType::JSONB => BuiltinType::Jsonb.catalog_name(),
-        DataType::Bytea => BuiltinType::Bytea.catalog_name(),
-        DataType::Regclass => BuiltinType::Regclass.catalog_name(),
-        DataType::TsVector => BuiltinType::Tsvector.catalog_name(),
-        DataType::TsQuery => BuiltinType::Tsquery.catalog_name(),
-        DataType::Interval { .. } => {
-            BuiltinType::Interval(sql_values::postgres::IntervalTypmod::UNMODIFIED).catalog_name()
-        }
-        DataType::Time(_, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz) => {
-            BuiltinType::TimeTz(None).catalog_name()
-        }
-        DataType::Time(_, TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => {
-            BuiltinType::Time(None).catalog_name()
-        }
-        DataType::Timestamp(_, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz) => {
-            BuiltinType::TimestampTz(None).catalog_name()
-        }
-        DataType::Character(_) | DataType::Char(_) => BuiltinType::Bpchar(None).catalog_name(),
-        DataType::Bit(_) => BuiltinType::Bit(None).catalog_name(),
-        DataType::BitVarying(_) | DataType::VarBit(_) => BuiltinType::Varbit(None).catalog_name(),
-        DataType::GeometricType(kind) => {
-            match kind {
-                GeometricTypeKind::Point => BuiltinType::Point.catalog_name(),
-                GeometricTypeKind::Line => BuiltinType::Line.catalog_name(),
-                GeometricTypeKind::LineSegment => BuiltinType::Lseg.catalog_name(),
-                GeometricTypeKind::GeometricBox => BuiltinType::Box.catalog_name(),
-                GeometricTypeKind::GeometricPath => BuiltinType::Path.catalog_name(),
-                GeometricTypeKind::Polygon => BuiltinType::Polygon.catalog_name(),
-                GeometricTypeKind::Circle => BuiltinType::Circle.catalog_name(),
-            }
-        }
-        _ => return None,
-    })
 }
 
 /// The element type an array type spells, `None` for an array that names
@@ -1043,60 +1004,72 @@ mod tests {
         use sqlparser::ast::ExactNumberInfo;
 
         assert_eq!(
-            ScalarType::of(&DataType::SmallInt(None)),
+            ScalarType::from(&DataType::SmallInt(None)),
             ScalarType::Integer(IntegerType::Smallint)
         );
         assert_eq!(
-            ScalarType::of(&DataType::Int2(None)),
+            ScalarType::from(&DataType::Int2(None)),
             ScalarType::Integer(IntegerType::Smallint)
         );
-        assert_eq!(ScalarType::of(&DataType::Int(None)), ScalarType::Integer(IntegerType::Integer));
         assert_eq!(
-            ScalarType::of(&DataType::Integer(None)),
+            ScalarType::from(&DataType::Int(None)),
             ScalarType::Integer(IntegerType::Integer)
         );
-        assert_eq!(ScalarType::of(&DataType::Int8(None)), ScalarType::Integer(IntegerType::Bigint));
         assert_eq!(
-            ScalarType::of(&DataType::BigInt(None)),
+            ScalarType::from(&DataType::Integer(None)),
+            ScalarType::Integer(IntegerType::Integer)
+        );
+        assert_eq!(
+            ScalarType::from(&DataType::Int8(None)),
             ScalarType::Integer(IntegerType::Bigint)
         );
-        assert_eq!(ScalarType::of(&DataType::Numeric(ExactNumberInfo::None)), ScalarType::Numeric);
         assert_eq!(
-            ScalarType::of(&DataType::Decimal(ExactNumberInfo::Precision(10))),
+            ScalarType::from(&DataType::BigInt(None)),
+            ScalarType::Integer(IntegerType::Bigint)
+        );
+        assert_eq!(
+            ScalarType::from(&DataType::Numeric(ExactNumberInfo::None)),
             ScalarType::Numeric
         );
         assert_eq!(
-            ScalarType::of(&DataType::Dec(ExactNumberInfo::PrecisionAndScale(10, 2))),
+            ScalarType::from(&DataType::Decimal(ExactNumberInfo::Precision(10))),
             ScalarType::Numeric
         );
-        assert_eq!(ScalarType::of(&DataType::Float(ExactNumberInfo::None)), ScalarType::Float);
-        assert_eq!(ScalarType::of(&DataType::Float4), ScalarType::Float);
-        assert_eq!(ScalarType::of(&DataType::Float8), ScalarType::Float);
-        assert_eq!(ScalarType::of(&DataType::Real), ScalarType::Float);
-        assert_eq!(ScalarType::of(&DataType::Double(ExactNumberInfo::None)), ScalarType::Float);
-        assert_eq!(ScalarType::of(&DataType::DoublePrecision), ScalarType::Float);
         assert_eq!(
-            ScalarType::of(&DataType::CharVarying(None)),
+            ScalarType::from(&DataType::Dec(ExactNumberInfo::PrecisionAndScale(10, 2))),
+            ScalarType::Numeric
+        );
+        assert_eq!(ScalarType::from(&DataType::Float(ExactNumberInfo::None)), ScalarType::Float);
+        assert_eq!(ScalarType::from(&DataType::Float4), ScalarType::Float);
+        assert_eq!(ScalarType::from(&DataType::Float8), ScalarType::Float);
+        assert_eq!(ScalarType::from(&DataType::Real), ScalarType::Float);
+        assert_eq!(
+            ScalarType::from(&DataType::Double(ExactNumberInfo::None)),
+            ScalarType::Other(None)
+        );
+        assert_eq!(ScalarType::from(&DataType::DoublePrecision), ScalarType::Float);
+        assert_eq!(
+            ScalarType::from(&DataType::CharVarying(None)),
             ScalarType::Text(TextRules::DEFAULT)
         );
-        assert_eq!(ScalarType::of(&DataType::Boolean), ScalarType::Boolean);
-        assert_eq!(ScalarType::of(&DataType::Bool), ScalarType::Boolean);
-        assert_eq!(ScalarType::of(&DataType::Date), ScalarType::Date);
+        assert_eq!(ScalarType::from(&DataType::Boolean), ScalarType::Boolean);
+        assert_eq!(ScalarType::from(&DataType::Bool), ScalarType::Boolean);
+        assert_eq!(ScalarType::from(&DataType::Date), ScalarType::Date);
         assert_eq!(
-            ScalarType::of(&DataType::Timestamp(None, TimezoneInfo::None)),
+            ScalarType::from(&DataType::Timestamp(None, TimezoneInfo::None)),
             ScalarType::Timestamp
         );
         assert_eq!(
-            ScalarType::of(&DataType::Timestamp(None, TimezoneInfo::WithoutTimeZone)),
+            ScalarType::from(&DataType::Timestamp(None, TimezoneInfo::WithoutTimeZone)),
             ScalarType::Timestamp
         );
         // A type the evaluator does not model stays `Other`, under its name
         assert_eq!(
-            ScalarType::of(&DataType::Time(None, TimezoneInfo::None)),
+            ScalarType::from(&DataType::Time(None, TimezoneInfo::None)),
             ScalarType::Other(Some(OtherType::catalog("time")))
         );
         // PostgreSQL has no `string` type
-        assert_eq!(ScalarType::of(&DataType::String(Some(3))), ScalarType::Other(None));
+        assert_eq!(ScalarType::from(&DataType::String(Some(3))), ScalarType::Other(None));
     }
 
     /// The type a PostgreSQL spelling names.
@@ -1106,7 +1079,7 @@ mod tests {
             .try_with_sql(spelling)
             .and_then(|mut parser| parser.parse_data_type())
             .unwrap();
-        ScalarType::of(&data_type)
+        ScalarType::from(&data_type)
     }
 
     #[test]
@@ -1155,7 +1128,7 @@ mod tests {
             (DataType::GeometricType(GeometricTypeKind::Polygon), "polygon"),
             (DataType::GeometricType(GeometricTypeKind::Circle), "circle"),
         ] {
-            assert_eq!(ScalarType::of(&data_type), named(name), "{data_type}");
+            assert_eq!(ScalarType::from(&data_type), named(name), "{data_type}");
         }
     }
 
@@ -1285,11 +1258,11 @@ mod tests {
         let int_array =
             DataType::Array(ArrayElemTypeDef::SquareBracket(Box::new(DataType::Int(None)), None));
         assert_eq!(
-            ScalarType::of(&int_array).element(),
+            ScalarType::from(&int_array).element(),
             Some(ScalarType::Integer(IntegerType::Integer))
         );
         assert_eq!(
-            ScalarType::of(&DataType::Array(ArrayElemTypeDef::None)),
+            ScalarType::from(&DataType::Array(ArrayElemTypeDef::None)),
             ScalarType::Other(None)
         );
     }

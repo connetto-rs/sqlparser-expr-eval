@@ -8,6 +8,7 @@ extern crate alloc;
 
 mod backward;
 mod context;
+mod data_type;
 mod dialect;
 mod domain;
 mod forward;
@@ -26,6 +27,7 @@ pub use context::{
     Builtin, Callee, CalleeKind, Context, NullInput, NullResult, QueryEvaluation, Resolved, Rows,
     Volatility,
 };
+pub use data_type::builtin_type;
 pub use dialect::EvalDialect;
 pub use domain::{Evaluation, Interval, Outcomes, Unlisted, Values};
 pub use forward::{

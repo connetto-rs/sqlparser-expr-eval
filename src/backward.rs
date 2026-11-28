@@ -318,7 +318,7 @@ fn value_preserving_text_cast<D: EvalDialect, C: Context>(
     if !matches!(kind, CastKind::Cast | CastKind::DoubleColon) {
         return Ok(false);
     }
-    if !ScalarType::of(data_type).is_text() || cast_text_limit(data_type).is_some() {
+    if !ScalarType::from(data_type).is_text() || cast_text_limit(data_type).is_some() {
         return Ok(false);
     }
     let operand = forward_of(state, operand)?;
@@ -4710,7 +4710,7 @@ mod tests {
         let guarantees = implied_with(
             ColumnContext::new()
                 .with_column("v", unknown_column(ScalarType::Text(TextRules::DEFAULT))),
-            &parse("CAST(v AS VARCHAR(MAX)) = 'a'"),
+            &parse("CAST(v AS VARCHAR) = 'a'"),
             Outcomes::TRUE,
         );
         let v = column(&guarantees, "v");
@@ -5702,7 +5702,7 @@ mod tests {
             if matches!(data_type, sqlparser::ast::DataType::Text) {
                 ScalarType::Unknown
             } else {
-                ScalarType::of(data_type)
+                ScalarType::from(data_type)
             }
         }
     }

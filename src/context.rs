@@ -304,7 +304,7 @@ pub trait Context {
     /// schema answers [`ScalarType::Enum`] for an enum type, which the
     /// parser reads as a custom type.
     fn data_type(&self, data_type: &DataType) -> ScalarType {
-        ScalarType::of(data_type)
+        ScalarType::from(data_type)
     }
 
     /// Whether a cast or a typed literal of `data_type` checks the value it

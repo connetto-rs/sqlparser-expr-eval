@@ -629,7 +629,12 @@ mod tests {
             .try_with_sql(sql)
             .and_then(|mut parser| parser.parse_data_type())
             .expect("a data type");
-        Evaluation::new(ScalarType::of(&data_type), true, false, Values::Unlisted(Unlisted::any()))
+        Evaluation::new(
+            ScalarType::from(&data_type),
+            true,
+            false,
+            Values::Unlisted(Unlisted::any()),
+        )
     }
 
     /// The array a context answers `ARRAY(query)` with for a query projecting

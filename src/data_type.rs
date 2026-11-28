@@ -1,0 +1,363 @@
+//! PostgreSQL built-in type resolution.
+
+use sql_values::postgres::{
+    BitLength, BuiltinType, CharLength, IntervalFields, IntervalTypmod, NumericTypmod,
+};
+use sqlparser::ast::{
+    ArrayElemTypeDef, CharacterLength, DataType, ExactNumberInfo, GeometricTypeKind, Ident,
+    ObjectName, TimezoneInfo, TypeModifier,
+};
+
+/// Resolves PostgreSQL syntax to a fixed built-in identity, rejecting unknown
+/// names and invalid modifiers.
+///
+/// ```
+/// use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+/// use sqlparser_expr_eval::builtin_type;
+///
+/// let data_type = Parser::new(&PostgreSqlDialect {})
+///     .try_with_sql("timestamp(3) with time zone[]")?
+///     .parse_data_type()?;
+/// let builtin = builtin_type(&data_type).expect("a built-in type");
+/// assert_eq!(builtin.oid(), 1185);
+/// assert_eq!(builtin.typmod(), 3);
+/// assert_eq!(builtin.to_string(), "timestamp(3) with time zone[]");
+/// # Ok::<(), sqlparser::parser::ParserError>(())
+/// ```
+#[must_use]
+pub fn builtin_type(data_type: &DataType) -> Option<BuiltinType> {
+    Some(match data_type {
+        DataType::Boolean | DataType::Bool => BuiltinType::Boolean,
+        DataType::Int2(None) | DataType::SmallInt(None) => BuiltinType::Smallint,
+        DataType::Int(None) | DataType::Int4(None) | DataType::Integer(None) => {
+            BuiltinType::Integer
+        }
+        DataType::Int8(None) | DataType::BigInt(None) => BuiltinType::Bigint,
+        DataType::Real | DataType::Float4 => BuiltinType::Real,
+        DataType::Float8 | DataType::DoublePrecision => BuiltinType::DoublePrecision,
+        DataType::Float(precision) => {
+            match precision {
+                ExactNumberInfo::None | ExactNumberInfo::Precision(25..=53) => {
+                    BuiltinType::DoublePrecision
+                }
+                ExactNumberInfo::Precision(1..=24) => BuiltinType::Real,
+                _ => return None,
+            }
+        }
+        DataType::Numeric(modifier) | DataType::Decimal(modifier) | DataType::Dec(modifier) => {
+            BuiltinType::Numeric(match modifier {
+                ExactNumberInfo::None => None,
+                ExactNumberInfo::Precision(precision) => Some(numeric(*precision, 0)?),
+                ExactNumberInfo::PrecisionAndScale(precision, scale) => {
+                    Some(numeric(*precision, *scale)?)
+                }
+            })
+        }
+        DataType::Character(length)
+        | DataType::Char(length)
+        | DataType::NationalCharacter(length)
+        | DataType::NationalChar(length)
+        | DataType::Nchar(length) => {
+            BuiltinType::Bpchar(character_length(length.as_ref(), Some(1))?)
+        }
+        DataType::CharacterVarying(length)
+        | DataType::CharVarying(length)
+        | DataType::Varchar(length)
+        | DataType::NationalCharacterVarying(length)
+        | DataType::NationalCharVarying(length)
+        | DataType::NcharVarying(length) => {
+            BuiltinType::Varchar(character_length(length.as_ref(), None)?)
+        }
+        DataType::Bit(length) => {
+            BuiltinType::Bit(Some(BitLength::new(u32::try_from(length.unwrap_or(1)).ok()?)?))
+        }
+        DataType::BitVarying(length) | DataType::VarBit(length) => {
+            BuiltinType::Varbit(match length {
+                Some(length) => Some(BitLength::new(u32::try_from(*length).ok()?)?),
+                None => None,
+            })
+        }
+        DataType::Time(precision, timezone) => {
+            let precision = time_precision(*precision)?;
+            match timezone {
+                TimezoneInfo::None | TimezoneInfo::WithoutTimeZone => BuiltinType::Time(precision),
+                TimezoneInfo::WithTimeZone | TimezoneInfo::Tz => BuiltinType::TimeTz(precision),
+            }
+        }
+        DataType::Timestamp(precision, timezone) => {
+            let precision = time_precision(*precision)?;
+            match timezone {
+                TimezoneInfo::None | TimezoneInfo::WithoutTimeZone => {
+                    BuiltinType::Timestamp(precision)
+                }
+                TimezoneInfo::WithTimeZone | TimezoneInfo::Tz => {
+                    BuiltinType::TimestampTz(precision)
+                }
+            }
+        }
+        DataType::Interval { fields, precision } => {
+            interval_type(fields.map(interval_fields), *precision)?
+        }
+        DataType::Date => BuiltinType::Date,
+        DataType::Text => BuiltinType::Text,
+        DataType::Bytea => BuiltinType::Bytea,
+        DataType::Uuid => BuiltinType::Uuid,
+        DataType::JSON => BuiltinType::Json,
+        DataType::JSONB => BuiltinType::Jsonb,
+        DataType::Regclass => BuiltinType::Regclass,
+        DataType::TsVector => BuiltinType::Tsvector,
+        DataType::TsQuery => BuiltinType::Tsquery,
+        DataType::GeometricType(kind) => {
+            match kind {
+                GeometricTypeKind::Point => BuiltinType::Point,
+                GeometricTypeKind::Line => BuiltinType::Line,
+                GeometricTypeKind::LineSegment => BuiltinType::Lseg,
+                GeometricTypeKind::GeometricBox => BuiltinType::Box,
+                GeometricTypeKind::GeometricPath => BuiltinType::Path,
+                GeometricTypeKind::Polygon => BuiltinType::Polygon,
+                GeometricTypeKind::Circle => BuiltinType::Circle,
+            }
+        }
+        DataType::Custom(name, modifiers) => catalog_type(name, modifiers)?,
+        DataType::Array(_) => array_data_type(data_type)?,
+        _ => return None,
+    })
+}
+
+fn array_data_type(mut data_type: &DataType) -> Option<BuiltinType> {
+    while let DataType::Array(definition) = data_type {
+        let (ArrayElemTypeDef::SquareBracket(element, length)
+        | ArrayElemTypeDef::Qualified(element, length)) = definition
+        else {
+            return None;
+        };
+        if length.is_some_and(|length| i32::try_from(length).is_err()) {
+            return None;
+        }
+        data_type = element;
+    }
+    array_type(builtin_type(data_type)?)
+}
+
+fn catalog_type(name: &ObjectName, modifiers: &[TypeModifier]) -> Option<BuiltinType> {
+    let identifier = match name.0.as_slice() {
+        [name] => name.as_ident()?,
+        [schema, name] if identifier_matches(schema.as_ident()?, "pg_catalog") => {
+            name.as_ident()?
+        }
+        _ => return None,
+    };
+    let builtin = BuiltinType::ALL
+        .iter()
+        .copied()
+        .find(|builtin| identifier_matches(identifier, builtin.catalog_name()))?;
+    let mut numbers = [0_i64; 2];
+    if modifiers.len() > numbers.len() {
+        return None;
+    }
+    for (number, modifier) in numbers.iter_mut().zip(modifiers) {
+        *number = match modifier {
+            TypeModifier::Number(number, false) => number.parse().ok()?,
+            _ => return None,
+        };
+    }
+    with_modifiers(builtin, &numbers[..modifiers.len()])
+}
+
+fn identifier_matches(identifier: &Ident, name: &str) -> bool {
+    match identifier.quote_style {
+        None => identifier.value.eq_ignore_ascii_case(name),
+        Some('"') => identifier.value == name,
+        _ => false,
+    }
+}
+
+fn numeric(precision: u64, scale: i64) -> Option<NumericTypmod> {
+    NumericTypmod::new(u16::try_from(precision).ok()?, i16::try_from(scale).ok()?)
+}
+
+#[expect(clippy::option_option, reason = "Distinguishes invalid modifiers from omitted modifiers.")]
+fn character_length(
+    length: Option<&CharacterLength>,
+    default: Option<usize>,
+) -> Option<Option<CharLength>> {
+    let length = match length {
+        Some(CharacterLength::IntegerLength { length, unit: None }) => {
+            Some(usize::try_from(*length).ok()?)
+        }
+        None => default,
+        _ => return None,
+    };
+    Some(match length {
+        Some(length) => Some(CharLength::new(length)?),
+        None => None,
+    })
+}
+
+#[expect(clippy::option_option, reason = "Distinguishes invalid modifiers from omitted modifiers.")]
+fn time_precision(precision: Option<u64>) -> Option<Option<u8>> {
+    Some(match precision {
+        Some(precision) => {
+            i32::try_from(precision).ok()?;
+            Some(u8::try_from(precision.min(6)).ok()?)
+        }
+        None => None,
+    })
+}
+
+fn interval_fields(fields: sqlparser::ast::IntervalFields) -> IntervalFields {
+    use sqlparser::ast::IntervalFields as Fields;
+    match fields {
+        Fields::Year => IntervalFields::Year,
+        Fields::Month => IntervalFields::Month,
+        Fields::Day => IntervalFields::Day,
+        Fields::Hour => IntervalFields::Hour,
+        Fields::Minute => IntervalFields::Minute,
+        Fields::Second => IntervalFields::Second,
+        Fields::YearToMonth => IntervalFields::YearToMonth,
+        Fields::DayToHour => IntervalFields::DayToHour,
+        Fields::DayToMinute => IntervalFields::DayToMinute,
+        Fields::DayToSecond => IntervalFields::DayToSecond,
+        Fields::HourToMinute => IntervalFields::HourToMinute,
+        Fields::HourToSecond => IntervalFields::HourToSecond,
+        Fields::MinuteToSecond => IntervalFields::MinuteToSecond,
+    }
+}
+
+fn with_modifiers(builtin: BuiltinType, modifiers: &[i64]) -> Option<BuiltinType> {
+    if modifiers.is_empty() {
+        return Some(builtin);
+    }
+    Some(match (builtin, modifiers) {
+        (BuiltinType::Numeric(_) | BuiltinType::NumericArray(_), [precision] | [precision, _]) => {
+            let modifier = Some(numeric(
+                u64::try_from(*precision).ok()?,
+                modifiers.get(1).copied().unwrap_or(0),
+            )?);
+            if matches!(builtin, BuiltinType::NumericArray(_)) {
+                BuiltinType::NumericArray(modifier)
+            } else {
+                BuiltinType::Numeric(modifier)
+            }
+        }
+        (BuiltinType::Interval(_) | BuiltinType::IntervalArray(_), [range] | [range, _]) => {
+            let modifier = interval_modifier(*range, modifiers.get(1).copied())?;
+            if matches!(builtin, BuiltinType::IntervalArray(_)) {
+                BuiltinType::IntervalArray(modifier)
+            } else {
+                BuiltinType::Interval(modifier)
+            }
+        }
+        (BuiltinType::Varchar(_), [length]) => {
+            BuiltinType::Varchar(Some(CharLength::new(usize::try_from(*length).ok()?)?))
+        }
+        (BuiltinType::VarcharArray(_), [length]) => {
+            BuiltinType::VarcharArray(Some(CharLength::new(usize::try_from(*length).ok()?)?))
+        }
+        (BuiltinType::Bpchar(_), [length]) => {
+            BuiltinType::Bpchar(Some(CharLength::new(usize::try_from(*length).ok()?)?))
+        }
+        (BuiltinType::BpcharArray(_), [length]) => {
+            BuiltinType::BpcharArray(Some(CharLength::new(usize::try_from(*length).ok()?)?))
+        }
+        (BuiltinType::Bit(_), [length]) => {
+            BuiltinType::Bit(Some(BitLength::new(u32::try_from(*length).ok()?)?))
+        }
+        (BuiltinType::BitArray(_), [length]) => {
+            BuiltinType::BitArray(Some(BitLength::new(u32::try_from(*length).ok()?)?))
+        }
+        (BuiltinType::Varbit(_), [length]) => {
+            BuiltinType::Varbit(Some(BitLength::new(u32::try_from(*length).ok()?)?))
+        }
+        (BuiltinType::VarbitArray(_), [length]) => {
+            BuiltinType::VarbitArray(Some(BitLength::new(u32::try_from(*length).ok()?)?))
+        }
+        (BuiltinType::Time(_), [precision]) => {
+            BuiltinType::Time(time_precision(Some(u64::try_from(*precision).ok()?))?)
+        }
+        (BuiltinType::TimeArray(_), [precision]) => {
+            BuiltinType::TimeArray(time_precision(Some(u64::try_from(*precision).ok()?))?)
+        }
+        (BuiltinType::TimeTz(_), [precision]) => {
+            BuiltinType::TimeTz(time_precision(Some(u64::try_from(*precision).ok()?))?)
+        }
+        (BuiltinType::TimeTzArray(_), [precision]) => {
+            BuiltinType::TimeTzArray(time_precision(Some(u64::try_from(*precision).ok()?))?)
+        }
+        (BuiltinType::Timestamp(_), [precision]) => {
+            BuiltinType::Timestamp(time_precision(Some(u64::try_from(*precision).ok()?))?)
+        }
+        (BuiltinType::TimestampArray(_), [precision]) => {
+            BuiltinType::TimestampArray(time_precision(Some(u64::try_from(*precision).ok()?))?)
+        }
+        (BuiltinType::TimestampTz(_), [precision]) => {
+            BuiltinType::TimestampTz(time_precision(Some(u64::try_from(*precision).ok()?))?)
+        }
+        (BuiltinType::TimestampTzArray(_), [precision]) => {
+            BuiltinType::TimestampTzArray(time_precision(Some(u64::try_from(*precision).ok()?))?)
+        }
+        _ => return None,
+    })
+}
+
+fn array_type(element: BuiltinType) -> Option<BuiltinType> {
+    Some(match element {
+        BuiltinType::Bpchar(modifier) => BuiltinType::BpcharArray(modifier),
+        BuiltinType::Varchar(modifier) => BuiltinType::VarcharArray(modifier),
+        BuiltinType::Numeric(modifier) => BuiltinType::NumericArray(modifier),
+        BuiltinType::Bit(modifier) => BuiltinType::BitArray(modifier),
+        BuiltinType::Varbit(modifier) => BuiltinType::VarbitArray(modifier),
+        BuiltinType::Time(modifier) => BuiltinType::TimeArray(modifier),
+        BuiltinType::TimeTz(modifier) => BuiltinType::TimeTzArray(modifier),
+        BuiltinType::Timestamp(modifier) => BuiltinType::TimestampArray(modifier),
+        BuiltinType::TimestampTz(modifier) => BuiltinType::TimestampTzArray(modifier),
+        BuiltinType::Interval(modifier) => BuiltinType::IntervalArray(modifier),
+        builtin => {
+            *BuiltinType::ALL.iter().find(|array| {
+                array.catalog_name().strip_prefix('_') == Some(builtin.catalog_name())
+            })?
+        }
+    })
+}
+
+fn interval_type(fields: Option<IntervalFields>, precision: Option<u64>) -> Option<BuiltinType> {
+    if precision.is_some()
+        && fields.is_some_and(|fields| {
+            !matches!(
+                fields,
+                IntervalFields::Second
+                    | IntervalFields::DayToSecond
+                    | IntervalFields::HourToSecond
+                    | IntervalFields::MinuteToSecond
+            )
+        })
+    {
+        return None;
+    }
+    Some(BuiltinType::Interval(IntervalTypmod::new(fields, time_precision(precision)?)?))
+}
+
+fn interval_modifier(range: i64, precision: Option<i64>) -> Option<IntervalTypmod> {
+    let fields = match range {
+        32767 => None,
+        4 => Some(IntervalFields::Year),
+        2 => Some(IntervalFields::Month),
+        8 => Some(IntervalFields::Day),
+        1024 => Some(IntervalFields::Hour),
+        2048 => Some(IntervalFields::Minute),
+        4096 => Some(IntervalFields::Second),
+        6 => Some(IntervalFields::YearToMonth),
+        1032 => Some(IntervalFields::DayToHour),
+        3080 => Some(IntervalFields::DayToMinute),
+        7176 => Some(IntervalFields::DayToSecond),
+        3072 => Some(IntervalFields::HourToMinute),
+        7168 => Some(IntervalFields::HourToSecond),
+        6144 => Some(IntervalFields::MinuteToSecond),
+        _ => return None,
+    };
+    let precision = match precision {
+        Some(precision) => time_precision(Some(u64::try_from(precision).ok()?))?,
+        None => None,
+    };
+    IntervalTypmod::new(fields, precision)
+}
