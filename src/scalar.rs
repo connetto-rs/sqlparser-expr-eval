@@ -7,7 +7,10 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use core::hash::{Hash, Hasher};
+use core::{
+    cmp::Ordering,
+    hash::{Hash, Hasher},
+};
 
 use sql_values::postgres::{
     CastError, CastTarget, CastValue, IntegerType, PgArray, PgNumeric, PgValue, cast_value,
@@ -371,6 +374,105 @@ impl ArrayElement {
     #[must_use]
     pub fn is_text(&self) -> bool {
         matches!(self, ArrayElement::Text(_))
+    }
+}
+
+/// How PostgreSQL's comparison operators order the non-`NULL` values of a
+/// type whose order the evaluator models.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ValueOrder<'a> {
+    /// The order of the [`PgValue`]s themselves.
+    Values,
+    /// The labels of an enum and the arrays of them, labels ordered by
+    /// declaration.
+    Labels(&'a EnumType),
+}
+
+impl<'a> ValueOrder<'a> {
+    /// The order of the values of `ty`, `None` for a float, whose values are
+    /// never folded, for text under a collation that does not order by byte,
+    /// for a type the evaluator does not model, and for an array of any of
+    /// these.
+    pub(crate) fn of(ty: &'a ScalarType) -> Option<Self> {
+        match ty {
+            ScalarType::Boolean
+            | ScalarType::Integer(_)
+            | ScalarType::Numeric
+            | ScalarType::Date
+            | ScalarType::Timestamp => Some(Self::Values),
+            ScalarType::Text(rules) => rules.byte_order.then_some(Self::Values),
+            ScalarType::Enum(enumeration) | ScalarType::Array(ArrayElement::Enum(enumeration)) => {
+                Some(Self::Labels(enumeration))
+            }
+            // `array_cmp` orders arrays element by element in the elements'
+            // order.
+            ScalarType::Array(element) => ValueOrder::of(&element.scalar()).and(Some(Self::Values)),
+            ScalarType::Float
+            | ScalarType::Unknown
+            | ScalarType::UnknownLiteral
+            | ScalarType::Other(_) => None,
+        }
+    }
+
+    /// The order of `left` to `right`.
+    pub(crate) fn compare(self, left: &PgValue, right: &PgValue) -> Ordering {
+        match (self, left, right) {
+            (Self::Labels(enumeration), PgValue::Text(left_label), PgValue::Text(right_label)) => {
+                enumeration.position(left_label).cmp(&enumeration.position(right_label))
+            }
+            // `array_cmp` orders the elements first, a `NULL` after every
+            // label, and two arrays of the same labels in the value order.
+            (Self::Labels(_), PgValue::Array(left_array), PgValue::Array(right_array)) => {
+                left_array.elements().iter().map(|element| self.element_key(element.as_ref())).cmp(
+                    right_array.elements().iter().map(|element| self.element_key(element.as_ref())),
+                )
+            }
+            _ => Ordering::Equal,
+        }
+        .then_with(|| left.cmp(right))
+    }
+
+    /// The key of an array element in this order, its absence, then its
+    /// value.
+    fn element_key<'b>(self, element: Option<&'b PgValue>) -> (bool, Option<Ordered<'b>>)
+    where
+        'a: 'b,
+    {
+        (element.is_none(), element.map(|value| Ordered::new(self, value)))
+    }
+}
+
+/// A value in the order of its type.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Ordered<'a> {
+    order: ValueOrder<'a>,
+    value: &'a PgValue,
+}
+
+impl<'a> Ordered<'a> {
+    /// `value` in `order`.
+    pub(crate) fn new(order: ValueOrder<'a>, value: &'a PgValue) -> Self {
+        Self { order, value }
+    }
+}
+
+impl PartialEq for Ordered<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Ordered<'_> {}
+
+impl PartialOrd for Ordered<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Ordered<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.order.compare(self.value, other.value)
     }
 }
 
