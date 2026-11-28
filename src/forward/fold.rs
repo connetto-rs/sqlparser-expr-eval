@@ -866,7 +866,7 @@ pub(super) fn binary<D: EvalDialect, C: Context>(
         }
         BinaryOperator::And | BinaryOperator::Or => {
             let and = *op == BinaryOperator::And;
-            and_or(state, &support::and_or_terms(left, right, and), and)
+            and_or(state, &support::and_or_terms(left, right, and), [left, right], and)
         }
         _ => {
             // An operator the reading does not model may raise or answer
@@ -885,14 +885,21 @@ pub(super) fn binary<D: EvalDialect, C: Context>(
 fn and_or<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     terms: &[&Expr],
+    operands: [&Expr; 2],
     and: bool,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let combine = if and { support::and_outcomes_set } else { support::or_outcomes_set };
     if state.dialect.folds_deciding_constants(state.options)
         && let Some(error) = folded_chain(state, terms, and)?
     {
+        if let Some(facts) = state.facts.as_mut() {
+            record_chain_aliases(facts, operands, and);
+        }
         let decided = if and { Outcomes::FALSE } else { Outcomes::TRUE };
         return Ok(Evaluation::condition(decided, error));
+    }
+    if state.facts.is_some() {
+        record_chain(state, operands, and)?;
     }
     let base = state.guarantees.clone();
     let mut prefix = Prefix::start(&base, and);
@@ -970,6 +977,133 @@ fn and_or<D: EvalDialect, C: Context>(
         outcomes = outcomes.union(if and { Outcomes::FALSE } else { Outcomes::TRUE });
     }
     Ok(Evaluation::condition(outcomes, error))
+}
+
+fn record_chain_aliases<Handle>(
+    facts: &mut super::facts::Collector<Handle>,
+    operands: [&Expr; 2],
+    and: bool,
+) {
+    let operator = if and { BinaryOperator::And } else { BinaryOperator::Or };
+    let mut pending = Vec::from(operands);
+    while let Some(node) = pending.pop() {
+        match node {
+            Expr::Nested(inner) => {
+                facts.aliases.push((
+                    super::facts::address(node),
+                    super::facts::address(support::unnest(inner)),
+                ));
+                pending.push(inner);
+            }
+            Expr::BinaryOp { left, op, right } if *op == operator => {
+                pending.extend([left.as_ref(), right.as_ref()]);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn record_chain<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    operands: [&Expr; 2],
+    and: bool,
+) -> Result<(), C::Error> {
+    let budget = state.budget.get();
+    let initial_budget = state.facts.as_ref().map_or(0, |facts| facts.budget);
+    let operator = if and { BinaryOperator::And } else { BinaryOperator::Or };
+    let combine = if and { support::and_outcomes_set } else { support::or_outcomes_set };
+    let mut pending = vec![(operands[1], false), (operands[0], false)];
+    let mut evaluations: Vec<Evaluation<C::Type>> = Vec::new();
+    let mut terms = Vec::new();
+    while let Some((node, expanded)) = pending.pop() {
+        match node {
+            Expr::Nested(inner) => {
+                if let Some(facts) = state.facts.as_mut() {
+                    facts.aliases.push((
+                        super::facts::address(node),
+                        super::facts::address(support::unnest(inner)),
+                    ));
+                }
+                pending.push((inner, false));
+            }
+            Expr::BinaryOp { left, op, right } if *op == operator => {
+                if expanded {
+                    let right = evaluations.remove(evaluations.len() - 1);
+                    let left = evaluations.remove(evaluations.len() - 1);
+                    let evaluation = Evaluation::condition(
+                        combine(left.outcomes(), right.outcomes()),
+                        left.may_raise() || right.may_raise(),
+                    );
+                    if let Some(facts) = state.facts.as_mut() {
+                        facts.record(node, &evaluation);
+                    }
+                    evaluations.push(evaluation);
+                } else {
+                    pending.extend([(node, true), (right, false), (left, false)]);
+                }
+            }
+            _ => {
+                state.budget.set(initial_budget);
+                let evaluation = support::as_condition(forward(state, node)?, state.context);
+                evaluations.push(evaluation);
+                terms.push(node);
+            }
+        }
+    }
+    state.budget.set(0);
+    let restrictions = if and {
+        [Outcomes::TRUE, Outcomes::NOT_FALSE]
+    } else {
+        [Outcomes::FALSE, Outcomes::NOT_TRUE]
+    };
+    let mut narrowed = Vec::with_capacity(terms.len());
+    for term in &terms {
+        narrowed.push(super::super::backward::implied_each_within(
+            term,
+            &restrictions,
+            state.dialect,
+            state.options,
+            state.context,
+            state.guarantees,
+            state.budget,
+        )?);
+    }
+    let mut prefixes = Vec::with_capacity(terms.len() + 1);
+    prefixes.push([state.guarantees.clone(), state.guarantees.clone()]);
+    for restrictions in &narrowed {
+        let previous = &prefixes[prefixes.len() - 1];
+        prefixes.push([previous[0].meet(&restrictions[0]), previous[1].meet(&restrictions[1])]);
+    }
+    let mut suffix = [state.guarantees.clone(), state.guarantees.clone()];
+    for position in (0..terms.len()).rev() {
+        let decisive = prefixes[position][0].meet(&suffix[0]);
+        let non_deciding = prefixes[position][1].meet(&suffix[1]);
+        let decisive = super::evaluate_within(
+            terms[position],
+            state.dialect,
+            state.options,
+            state.context,
+            &decisive,
+            state.budget,
+        )?;
+        let non_deciding = super::evaluate_within(
+            terms[position],
+            state.dialect,
+            state.options,
+            state.context,
+            &non_deciding,
+            state.budget,
+        )?;
+        if let Some(facts) = state.facts.as_mut() {
+            facts.terms.push((
+                super::facts::address(terms[position]),
+                super::facts::TermFacts { decisive, non_deciding },
+            ));
+        }
+        suffix = [narrowed[position][0].meet(&suffix[0]), narrowed[position][1].meet(&suffix[1])];
+    }
+    state.budget.set(budget);
+    Ok(())
 }
 
 /// The guarantees each outcome of the prefix of an `AND`/`OR` chain seen so
@@ -1070,6 +1204,15 @@ fn folded_chain<D: EvalDialect, C: Context>(
         if planner_constant(state.context, term)? {
             let evaluation = support::as_condition(forward(state, term)?, state.context);
             if evaluation.outcomes() == decided && !evaluation.may_raise() {
+                if let Some(facts) = state.facts.as_mut() {
+                    facts.terms.push((
+                        super::facts::address(term),
+                        super::facts::TermFacts {
+                            decisive: evaluation.clone(),
+                            non_deciding: evaluation,
+                        },
+                    ));
+                }
                 deciding = Some(position);
                 break;
             }
@@ -1263,7 +1406,7 @@ fn left_deep<D: EvalDialect, C: Context>(
     // top-down, the root first; the walk stops at a different class or a
     // non-operator.
     let mut triples: alloc::vec::Vec<(&BinaryOperator, &Expr, &Expr)> = alloc::vec::Vec::new();
-    let mut spine = support::unnest(left);
+    let mut spine = left;
     triples.push((op, spine, right));
     loop {
         let node = support::unnest(spine);
@@ -1273,8 +1416,8 @@ fn left_deep<D: EvalDialect, C: Context>(
         if chain_class(o) != Some(class) {
             break;
         }
-        spine = support::unnest(l);
-        triples.push((o, spine, support::unnest(r)));
+        spine = l;
+        triples.push((o, spine, r));
     }
     let strict = state.dialect.strict_operators_raise_with_operands(state.options);
     // The folded prefix's plan, read once an operand always raises and then
@@ -1282,6 +1425,12 @@ fn left_deep<D: EvalDialect, C: Context>(
     let mut planned: Option<Planned> = None;
     let mut acc = forward(state, spine)?;
     for (o, l, r) in triples.iter().rev() {
+        if let Some(facts) = state.facts.as_mut()
+            && let Expr::BinaryOp { op: operator, .. } = support::unnest(l)
+            && chain_class(operator) == Some(class)
+        {
+            facts.record_nested(l, &acc);
+        }
         let right = forward(state, r)?;
         let mut raises = strict && (acc.always_raises() || right.always_raises());
         if raises || planned.is_some() {
@@ -1449,12 +1598,34 @@ pub(crate) fn interval_contains_zero(interval: &Interval<PgNumeric>) -> bool {
 }
 
 pub(super) fn signed_literal<D: EvalDialect, C: Context>(
-    _state: &mut State<'_, D, C>,
+    state: &mut State<'_, D, C>,
     expr: &Expr,
 ) -> Option<Evaluation<C::Type>> {
+    // A minus chain over a number literal folds into the literal, typed the
+    // way PostgreSQL's `make_const` types the signed constant.
     if let Some((number, negated)) = support::signed_number(expr, true)
         && let Some((value, ty)) = scalar::number_literal(number, negated)
     {
+        if let Some(facts) = state.facts.as_mut() {
+            let mut occurrence = expr;
+            let mut negative = !negated;
+            let positive = scalar::number_literal(number, false)
+                .map(|(value, identity)| Evaluation::known(value, Type::Builtin(identity)));
+            let negative_value = scalar::number_literal(number, true)
+                .map(|(value, identity)| Evaluation::known(value, Type::Builtin(identity)));
+            loop {
+                if let Some(evaluation) = if negative { &negative_value } else { &positive } {
+                    facts.record_nested(occurrence, evaluation);
+                }
+                let Expr::UnaryOp { op: UnaryOperator::Minus, expr: inner } =
+                    support::unnest(occurrence)
+                else {
+                    break;
+                };
+                occurrence = inner;
+                negative = !negative;
+            }
+        }
         return Some(Evaluation::known(value, Type::Builtin(ty)));
     }
     None

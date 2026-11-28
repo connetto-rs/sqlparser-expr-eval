@@ -331,6 +331,15 @@ fn cast_description_error_reaches_evaluate() {
         &Guarantees::new(),
     );
     assert_eq!(result, Err("cast lookup failed"));
+    let facts = sqlparser_expr_eval::evaluate_with_facts(
+        &expression,
+        &dialect,
+        &sqlparser_expr_eval::PostgreSqlOptions::default(),
+        &mut FailingCast,
+        &Guarantees::new(),
+        sqlparser_expr_eval::EvaluationSettings::default(),
+    );
+    assert_eq!(facts.expect_err("cast lookup fails"), "cast lookup failed");
     let Expr::BinaryOp { left, right, .. } = &expression else { panic!("comparison") };
     let plan = OperatorCoercions { operator: 1, left: Some(bigint_conversion()), right: None };
     for (left, right, plan) in

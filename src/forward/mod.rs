@@ -1,13 +1,16 @@
 //! The forward pass: what an expression evaluates to over every row.
 
 mod arrays;
+mod facts;
 pub(crate) mod fold;
 mod functions;
 mod literals;
 mod resolved;
 
+use alloc::vec::Vec;
 use core::cell::Cell;
 
+pub use facts::{EvaluationSettings, ExpressionFacts, NodeFacts, TermFacts};
 use sqlparser::ast::Expr;
 
 use super::{
@@ -64,7 +67,8 @@ pub fn evaluate_comparison<D: EvalDialect, C: Context>(
     guarantees: &Guarantees<C::Reference, C::Type>,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let budget = Cell::new(PATH_BUDGET);
-    let mut state = State { dialect, options, context, guarantees, budget: &budget, depth: 0 };
+    let mut state =
+        State { dialect, options, context, guarantees, budget: &budget, depth: 0, facts: None };
     let left_value = forward(&mut state, left)?;
     let right_value = forward(&mut state, right)?;
     match plan {
@@ -90,6 +94,46 @@ pub fn evaluate_comparison<D: EvalDialect, C: Context>(
     }
 }
 
+/// Evaluates occurrences with uncorrelated leave-one-out readings that can miss
+/// correlated implications.
+///
+/// Flattened chain interiors combine uncorrelated child readings and may be
+/// weaker than standalone evaluation.
+///
+/// Context-answered, skipped and depth-limited occurrences have no entry.
+/// A zero correlation budget still collects leave-one-out readings.
+///
+/// # Errors
+///
+/// Returns the context's resolution error.
+pub fn evaluate_with_facts<'expression, D: EvalDialect, C: Context>(
+    expression: &'expression Expr,
+    dialect: &D,
+    options: &D::Options,
+    context: &mut C,
+    guarantees: &Guarantees<C::Reference, C::Type>,
+    settings: EvaluationSettings,
+) -> Result<ExpressionFacts<'expression, C::Type>, C::Error> {
+    let budget = Cell::new(settings.correlation_budget);
+    let mut facts = facts::Collector {
+        nodes: Vec::new(),
+        terms: Vec::new(),
+        aliases: Vec::new(),
+        budget: settings.correlation_budget,
+    };
+    let mut state = State {
+        dialect,
+        options,
+        context,
+        guarantees,
+        budget: &budget,
+        depth: 0,
+        facts: Some(&mut facts),
+    };
+    let evaluation = forward(&mut state, expression)?;
+    Ok(facts.finish(expression, evaluation))
+}
+
 /// [`evaluate`] drawing on the path budget of an enclosing pass.
 pub(super) fn evaluate_within<D: EvalDialect, C: Context>(
     expression: &Expr,
@@ -99,7 +143,7 @@ pub(super) fn evaluate_within<D: EvalDialect, C: Context>(
     guarantees: &Guarantees<C::Reference, C::Type>,
     budget: &Cell<u32>,
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    let mut state = State { dialect, options, context, guarantees, budget, depth: 0 };
+    let mut state = State { dialect, options, context, guarantees, budget, depth: 0, facts: None };
     forward(&mut state, expression)
 }
 
@@ -114,6 +158,7 @@ pub(super) struct State<'a, D: EvalDialect, C: Context> {
     pub(super) budget: &'a Cell<u32>,
     /// How deep the pass has walked, for the depth limit.
     pub(super) depth: u32,
+    facts: Option<&'a mut facts::Collector<C::Type>>,
 }
 
 /// The forward evaluation of one node, meeting its subject's guarantee.
@@ -121,14 +166,31 @@ fn forward<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     expression: &Expr,
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    let mut expression = expression;
-    while let Expr::Nested(inner) = expression {
-        expression = inner;
+    let original = expression;
+    let expression = support::unnest(expression);
+    let (evaluation, recorded) = forward_read(state, expression)?;
+    if recorded && let Some(facts) = state.facts.as_mut() {
+        let mut occurrence = original;
+        loop {
+            facts.record(occurrence, &evaluation);
+            if let Expr::Nested(inner) = occurrence {
+                occurrence = inner;
+            } else {
+                break;
+            }
+        }
     }
+    Ok(evaluation)
+}
+
+fn forward_read<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    expression: &Expr,
+) -> Result<(Evaluation<C::Type>, bool), C::Error> {
     if state.depth >= DEPTH_LIMIT {
         // Past the depth limit the node answers unknown, which is a safe
         // over-approximation.
-        return Ok(Evaluation::unknown(None));
+        return Ok((Evaluation::unknown(None), false));
     }
     if let Some(resolved) = support::resolve_reference(state.context, expression)? {
         let mut evaluation = resolved.evaluation;
@@ -137,9 +199,11 @@ fn forward<D: EvalDialect, C: Context>(
             evaluation = evaluation.meet(guarantee);
             evaluation.normalise(state.context);
         }
-        return Ok(evaluation);
+        return Ok((evaluation, true));
     }
-    let mut evaluation = if let Some(answer) = state.context.expression(expression)? {
+    let answer = state.context.expression(expression)?;
+    let recorded = answer.is_none();
+    let mut evaluation = if let Some(answer) = answer {
         answer
     } else {
         // An error abandons the pass, so only the success path restores the
@@ -153,7 +217,7 @@ fn forward<D: EvalDialect, C: Context>(
     // Only an expression some guarantee is about pays for resolving the
     // names that key it.
     if !state.guarantees.names_expression(expression) {
-        return Ok(evaluation);
+        return Ok((evaluation, recorded));
     }
     let mut evaluation =
         match support::subject(state.dialect, state.options, state.context, expression)? {
@@ -166,7 +230,7 @@ fn forward<D: EvalDialect, C: Context>(
             None => evaluation,
         };
     evaluation.normalise(state.context);
-    Ok(evaluation)
+    Ok((evaluation, recorded))
 }
 
 /// The forward evaluation of a non-reference, non-nested node, nested

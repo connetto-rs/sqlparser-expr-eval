@@ -29,10 +29,13 @@ pub(super) fn call<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     function: &Function,
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    let arguments = support::call_arguments(function);
+    let arguments = match &function.args {
+        FunctionArguments::List(list) => list.args.as_slice(),
+        _ => &[],
+    };
     let mut argument_evaluations: Vec<Evaluation<C::Type>> = Vec::new();
-    for argument in &arguments {
-        let Some(argument) = argument else {
+    for argument in arguments {
+        let Some(argument) = support::argument_expression(argument) else {
             argument_evaluations.push(Evaluation::impossible(None));
             continue;
         };

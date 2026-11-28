@@ -203,6 +203,17 @@ fn read(text: &str, mode: Mode) -> Evaluation<u32> {
     if matches!(mode, Mode::Length) {
         assert!(context.1);
     }
+    let facts = sqlparser_expr_eval::evaluate_with_facts(
+        &expression,
+        &dialect,
+        &PostgreSqlOptions::default(),
+        &mut context,
+        &Guarantees::new(),
+        sqlparser_expr_eval::EvaluationSettings::default(),
+    )
+    .expect("infallible catalog");
+    assert_eq!(facts.evaluation(), &evaluation);
+    assert_eq!(facts.get(&expression).expect("cast facts").base(), &evaluation);
     evaluation
 }
 

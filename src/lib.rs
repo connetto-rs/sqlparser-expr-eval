@@ -35,7 +35,8 @@ pub use data_type::builtin_type;
 pub use dialect::EvalDialect;
 pub use domain::{Evaluation, Interval, Outcomes, Unlisted, Values};
 pub use forward::{
-    evaluate, evaluate_comparison,
+    EvaluationSettings, ExpressionFacts, NodeFacts, TermFacts, evaluate, evaluate_comparison,
+    evaluate_with_facts,
     fold::{Comparison, RowKinds},
 };
 pub use guarantees::{Guarantees, Subject};

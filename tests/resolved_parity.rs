@@ -285,8 +285,25 @@ fn read(text: &str, catalog: bool) -> Evaluation<u32> {
     });
     let mut context =
         Catalog(catalog, occurrences, ["project".into(), "note".into(), "folder".into()]);
-    evaluate(&expression, &dialect, &PostgreSqlOptions::default(), &mut context, &Guarantees::new())
-        .expect("infallible catalog")
+    let evaluation = evaluate(
+        &expression,
+        &dialect,
+        &PostgreSqlOptions::default(),
+        &mut context,
+        &Guarantees::new(),
+    )
+    .expect("infallible catalog");
+    let facts = sqlparser_expr_eval::evaluate_with_facts(
+        &expression,
+        &dialect,
+        &PostgreSqlOptions::default(),
+        &mut context,
+        &Guarantees::new(),
+        sqlparser_expr_eval::EvaluationSettings::default(),
+    )
+    .expect("infallible catalog");
+    assert_eq!(facts.evaluation(), &evaluation);
+    evaluation
 }
 
 #[test]

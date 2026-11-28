@@ -11,8 +11,8 @@ use core::hint::black_box;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser_expr_eval::{
-    Builtin, Guarantees, Outcomes, PostgreSqlOptions, Type, evaluate, implied,
-    sql_values::postgres::BuiltinType,
+    Builtin, EvaluationSettings, Guarantees, Outcomes, PostgreSqlOptions, Type, evaluate,
+    evaluate_with_facts, implied, sql_values::postgres::BuiltinType,
 };
 
 #[path = "../tests/common/mod.rs"]
@@ -112,6 +112,35 @@ fn text_calls(criterion: &mut Criterion) {
     });
 }
 
+fn node_facts(criterion: &mut Criterion) {
+    for (name, sql) in [
+        ("facts/and_or", joined(8, " OR ", |index| format!("x = {index}"))),
+        (
+            "facts/text_calls",
+            joined(8, " AND ", |index| {
+                format!("(lower(s) = 'v{index}' OR length(s) < {index} OR s LIKE 'v{index}%')")
+            }),
+        ),
+    ] {
+        let expression = parse(&sql);
+        let mut context = context(0, false);
+        let guarantees = Guarantees::new();
+        criterion.bench_function(name, |bencher| {
+            bencher.iter(|| {
+                evaluate_with_facts(
+                    black_box(&expression),
+                    &PostgreSqlDialect {},
+                    &PostgreSqlOptions::default(),
+                    &mut context,
+                    &guarantees,
+                    EvaluationSettings::default(),
+                )
+                .expect("the context resolves")
+            });
+        });
+    }
+}
+
 /// Measures `implied` taking `outcomes` for each expression of `group`,
 /// built from each of `sizes` over a context holding that many integer
 /// columns, nullable when `nullable`.
@@ -207,6 +236,7 @@ criterion_group!(
     case_branches,
     arithmetic_fold,
     text_calls,
+    node_facts,
     relation_chain,
     bounds,
     disjoint_values,
