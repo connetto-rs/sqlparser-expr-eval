@@ -1,13 +1,14 @@
 //! PostgreSQL's recognitions of calls by name, before the context is asked.
 
 use alloc::{collections::BTreeSet, vec::Vec};
+use core::cmp::Ordering;
 
 use sql_values::postgres::PgValue;
 
 use crate::{
     domain::{Evaluation, Unlisted, Values},
     forward::fold::reinterpret_unknown,
-    scalar::{ArrayElement, ScalarType, TextRules},
+    scalar::{ArrayElement, ScalarType, TextRules, ValueOrder},
     support,
 };
 
@@ -240,24 +241,15 @@ fn extremum(
     if non_null.is_empty() {
         return Evaluation::null(ty).with_error(error);
     }
-    let ordered = !matches!(ty, ScalarType::Text(rules) if !rules.byte_order)
-        && !matches!(
-            ty,
-            ScalarType::UnknownLiteral
-                | ScalarType::Unknown
-                | ScalarType::Other(_)
-                | ScalarType::Float
-        );
-    // The extremum folds only when every argument is a constant.
-    let constants: Option<Vec<&PgValue>> = if ordered {
-        non_null.iter().map(|evaluation| evaluation.constant()).collect()
-    } else {
-        None
-    };
-    let best = constants.and_then(|constants| {
-        constants.into_iter().reduce(|best, datum| {
-            if (least && datum < best) || (!least && datum > best) { datum } else { best }
-        })
+    // The extremum folds only when every argument is a constant of a type
+    // whose order the evaluator models.
+    let wanted = if least { Ordering::Less } else { Ordering::Greater };
+    let best = ValueOrder::of(&ty).and_then(|order| {
+        let constants: Option<Vec<&PgValue>> =
+            non_null.iter().map(|evaluation| evaluation.constant()).collect();
+        constants?
+            .into_iter()
+            .reduce(|best, datum| if order.compare(datum, best) == wanted { datum } else { best })
     });
     let evaluation = if let Some(datum) = best {
         Evaluation::known(datum.clone(), ty)

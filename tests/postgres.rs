@@ -9,7 +9,7 @@ use sqlparser_expr_eval::{
     Builtin, Callee, CalleeKind, Collation, EnumType, Evaluation, Guarantees, Interval, NullInput,
     NullResult, Order, OtherType, Outcomes, PostgreSqlOptions, QueryEvaluation, Relation, Rows,
     ScalarType, Subject, TextRules, Values, Volatility, evaluate, implied,
-    sql_values::postgres::{IntegerType, PgNumeric, PgValue},
+    sql_values::postgres::{IntegerType, PgArray, PgNumeric, PgValue},
 };
 
 mod common;
@@ -884,6 +884,56 @@ fn enum_labels_order_by_declaration() {
     assert_eq!(read(project(), "kind > 'note'").outcomes(), Outcomes::FALSE);
     let narrowed = read(kinds(Some(&["note", "folder"])), "kind >= 'note'");
     assert_eq!(narrowed.outcomes(), Outcomes::TRUE);
+}
+
+#[test]
+fn enum_arrays_order_by_declaration() {
+    let project = || kinds(Some(&["project"]));
+    for (sql, decided) in [
+        ("ARRAY[kind] < ARRAY['folder'::resource_kind]", Outcomes::TRUE),
+        ("ARRAY[kind] > ARRAY['folder'::resource_kind]", Outcomes::FALSE),
+        ("ARRAY['project'::resource_kind] <= ARRAY['folder'::resource_kind]", Outcomes::TRUE),
+        ("ARRAY[kind, 'folder'] < ARRAY['folder'::resource_kind, kind]", Outcomes::TRUE),
+        // A `NULL` element sorts after every label.
+        ("ARRAY[NULL, kind] > ARRAY['folder'::resource_kind]", Outcomes::TRUE),
+        // A shorter array sorts first once its elements match.
+        ("ARRAY[kind] < ARRAY[kind, 'project']", Outcomes::TRUE),
+    ] {
+        let evaluation = read(project(), sql);
+        assert_eq!((evaluation.outcomes(), evaluation.may_raise()), (decided, false), "{sql}");
+    }
+}
+
+#[test]
+fn enum_extremum_orders_by_declaration() {
+    let folder = PgValue::Text("folder".into());
+    let project = PgValue::Text("project".into());
+    for (sql, extremum) in [
+        ("GREATEST('project'::resource_kind, 'folder')", folder.clone()),
+        ("LEAST('project'::resource_kind, 'folder')", project.clone()),
+        (
+            "GREATEST(ARRAY['project'::resource_kind], ARRAY['folder'::resource_kind])",
+            PgValue::Array(PgArray::new(vec![Some(folder)])),
+        ),
+        (
+            "LEAST(ARRAY['project'::resource_kind], ARRAY['folder'::resource_kind])",
+            PgValue::Array(PgArray::new(vec![Some(project)])),
+        ),
+    ] {
+        let evaluation = read(kinds(None), sql);
+        assert_eq!(evaluation.constant(), Some(&extremum), "{sql}");
+    }
+}
+
+#[test]
+fn a_text_array_extremum_folds_only_under_byte_order() {
+    let context = || Ctx::with_columns(Vec::new()).with_collation("C", TextRules::C);
+    // The default collation may sort `B` after `a`, as `en_US` does.
+    let collated = read(context(), "GREATEST(ARRAY['a'], ARRAY['B'])");
+    assert_eq!(collated.constant(), None);
+    let bytes = read(context(), "GREATEST(ARRAY['a' COLLATE \"C\"], ARRAY['B' COLLATE \"C\"])");
+    let a = PgValue::Array(PgArray::new(vec![Some(PgValue::Text("a".into()))]));
+    assert_eq!(bytes.constant(), Some(&a));
 }
 
 #[test]

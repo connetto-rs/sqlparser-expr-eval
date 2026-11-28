@@ -13,7 +13,7 @@ use super::{
         dialect::EvalDialect,
         domain::{Evaluation, Interval, Outcomes, Unlisted, Values},
         guarantees::Guarantees,
-        scalar::{self, ArrayElement, EnumType, ScalarType, TextRules},
+        scalar::{self, ArrayElement, EnumType, Ordered, ScalarType, TextRules, ValueOrder},
         support,
     },
     State, forward,
@@ -244,10 +244,20 @@ pub(crate) fn pair_analysis(
         {
             RowKinds::ANY
         }
-        Category::Timestamp | Category::Array(_) => {
-            value_order_pairs(left.values(), right.values(), op)
+        // Text elements left here equal by identity, and order by byte where
+        // the operator orders.
+        Category::Array(ScalarType::Text(_)) | Category::Timestamp => {
+            ordered_values(left.values(), right.values(), ValueOrder::Values, op)
         }
-        Category::Enum(enumeration) => enum_pairs(left.values(), right.values(), enumeration, op),
+        Category::Enum(enumeration) => {
+            ordered_values(left.values(), right.values(), ValueOrder::Labels(enumeration), op)
+        }
+        Category::Array(element) => {
+            match ValueOrder::of(element) {
+                Some(order) => ordered_values(left.values(), right.values(), order, op),
+                None => RowKinds::ANY,
+            }
+        }
     }
 }
 
@@ -604,30 +614,20 @@ fn text_pairs(
 }
 
 /// The kinds of answer a left value may give against the right ones under
-/// `op`, for dates, timestamps and arrays, whose operators follow the value
-/// order.
-fn value_order_pairs(left: &Values, right: &Values, op: &BinaryOperator) -> RowKinds {
-    let (Values::Listed(l), Values::Listed(r)) = (left, right) else {
+/// `op`, whose operators follow `order`.
+fn ordered_values(
+    left: &Values,
+    right: &Values,
+    order: ValueOrder<'_>,
+    op: &BinaryOperator,
+) -> RowKinds {
+    let (Values::Listed(left_values), Values::Listed(right_values)) = (left, right) else {
         return RowKinds::ANY;
     };
     // A date compares with a timestamp as `date_cmp_timestamp` does, which
     // the value order follows.
-    ordered_pairs(l.iter(), &r.iter(), op)
-}
-
-/// The kinds of answer a left label of `enumeration` may give against the
-/// right ones under `op`, whose operators follow the declaration order.
-fn enum_pairs(
-    left: &Values,
-    right: &Values,
-    enumeration: &EnumType,
-    op: &BinaryOperator,
-) -> RowKinds {
-    let (Values::Listed(l), Values::Listed(r)) = (left, right) else {
-        return RowKinds::ANY;
-    };
-    let position = |value: &PgValue| value.as_text().and_then(|label| enumeration.position(label));
-    ordered_pairs(l.iter().filter_map(position), &r.iter().filter_map(position), op)
+    let ordered = |value| Ordered::new(order, value);
+    ordered_pairs(left_values.iter().map(ordered), &right_values.iter().map(ordered), op)
 }
 
 /// The kinds of answer a left key may give against the right keys under
