@@ -13,7 +13,7 @@ use core::{
 };
 
 use sql_values::postgres::{
-    CastError, CastTarget, CastValue, IntegerType, PgArray, PgNumeric, PgValue, cast_value,
+    BuiltinType, CastError, CastValue, IntegerType, PgArray, PgNumeric, PgValue, cast_value,
     number_constant,
 };
 use sqlparser::ast::{
@@ -582,29 +582,37 @@ impl ScalarType {
 /// `char` both name `bpchar`.
 fn catalog_name(data_type: &DataType) -> Option<&'static str> {
     Some(match data_type {
-        DataType::Uuid => "uuid",
-        DataType::JSON => "json",
-        DataType::JSONB => "jsonb",
-        DataType::Bytea => "bytea",
-        DataType::Regclass => "regclass",
-        DataType::TsVector => "tsvector",
-        DataType::TsQuery => "tsquery",
-        DataType::Interval { .. } => "interval",
-        DataType::Time(_, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz) => "timetz",
-        DataType::Time(_, TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => "time",
-        DataType::Timestamp(_, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz) => "timestamptz",
-        DataType::Character(_) | DataType::Char(_) => "bpchar",
-        DataType::Bit(_) => "bit",
-        DataType::BitVarying(_) | DataType::VarBit(_) => "varbit",
+        DataType::Uuid => BuiltinType::Uuid.catalog_name(),
+        DataType::JSON => BuiltinType::Json.catalog_name(),
+        DataType::JSONB => BuiltinType::Jsonb.catalog_name(),
+        DataType::Bytea => BuiltinType::Bytea.catalog_name(),
+        DataType::Regclass => BuiltinType::Regclass.catalog_name(),
+        DataType::TsVector => BuiltinType::Tsvector.catalog_name(),
+        DataType::TsQuery => BuiltinType::Tsquery.catalog_name(),
+        DataType::Interval { .. } => {
+            BuiltinType::Interval(sql_values::postgres::IntervalTypmod::UNMODIFIED).catalog_name()
+        }
+        DataType::Time(_, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz) => {
+            BuiltinType::TimeTz(None).catalog_name()
+        }
+        DataType::Time(_, TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => {
+            BuiltinType::Time(None).catalog_name()
+        }
+        DataType::Timestamp(_, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz) => {
+            BuiltinType::TimestampTz(None).catalog_name()
+        }
+        DataType::Character(_) | DataType::Char(_) => BuiltinType::Bpchar(None).catalog_name(),
+        DataType::Bit(_) => BuiltinType::Bit(None).catalog_name(),
+        DataType::BitVarying(_) | DataType::VarBit(_) => BuiltinType::Varbit(None).catalog_name(),
         DataType::GeometricType(kind) => {
             match kind {
-                GeometricTypeKind::Point => "point",
-                GeometricTypeKind::Line => "line",
-                GeometricTypeKind::LineSegment => "lseg",
-                GeometricTypeKind::GeometricBox => "box",
-                GeometricTypeKind::GeometricPath => "path",
-                GeometricTypeKind::Polygon => "polygon",
-                GeometricTypeKind::Circle => "circle",
+                GeometricTypeKind::Point => BuiltinType::Point.catalog_name(),
+                GeometricTypeKind::Line => BuiltinType::Line.catalog_name(),
+                GeometricTypeKind::LineSegment => BuiltinType::Lseg.catalog_name(),
+                GeometricTypeKind::GeometricBox => BuiltinType::Box.catalog_name(),
+                GeometricTypeKind::GeometricPath => BuiltinType::Path.catalog_name(),
+                GeometricTypeKind::Polygon => BuiltinType::Polygon.catalog_name(),
+                GeometricTypeKind::Circle => BuiltinType::Circle.catalog_name(),
             }
         }
         _ => return None,
@@ -716,8 +724,8 @@ pub(crate) fn cast(datum: &PgValue, from: &ScalarType, to: &ScalarType) -> Cast 
         };
     }
     let target = match to {
-        // A date or a timestamp prints through `DateStyle`.
-        ScalarType::Text(_) if matches!(datum, PgValue::Date(_) | PgValue::Timestamp(_)) => {
+        // Session-dependent output stays undecided.
+        ScalarType::Text(_) if datum.output().is_none() => {
             return Cast::Unknown;
         }
         _ => {
@@ -767,16 +775,16 @@ fn enum_cast(datum: &PgValue, from: &ScalarType, to: &ScalarType) -> Option<Cast
 
 /// The cast target of a type without a modifier, `None` for a type the
 /// casts do not model.
-pub(crate) fn cast_target(ty: &ScalarType) -> Option<CastTarget> {
+pub(crate) fn cast_target(ty: &ScalarType) -> Option<BuiltinType> {
     Some(match ty {
-        ScalarType::Boolean => CastTarget::Boolean,
-        ScalarType::Integer(IntegerType::Smallint) => CastTarget::Smallint,
-        ScalarType::Integer(IntegerType::Integer) => CastTarget::Integer,
-        ScalarType::Integer(IntegerType::Bigint) => CastTarget::Bigint,
-        ScalarType::Numeric => CastTarget::Numeric(None),
-        ScalarType::Text(_) => CastTarget::Text,
-        ScalarType::Date => CastTarget::Date,
-        ScalarType::Timestamp => CastTarget::Timestamp(None),
+        ScalarType::Boolean => BuiltinType::Boolean,
+        ScalarType::Integer(IntegerType::Smallint) => BuiltinType::Smallint,
+        ScalarType::Integer(IntegerType::Integer) => BuiltinType::Integer,
+        ScalarType::Integer(IntegerType::Bigint) => BuiltinType::Bigint,
+        ScalarType::Numeric => BuiltinType::Numeric(None),
+        ScalarType::Text(_) => BuiltinType::Text,
+        ScalarType::Date => BuiltinType::Date,
+        ScalarType::Timestamp => BuiltinType::Timestamp(None),
         ScalarType::Unknown
         | ScalarType::UnknownLiteral
         | ScalarType::Float
@@ -788,7 +796,7 @@ pub(crate) fn cast_target(ty: &ScalarType) -> Option<CastTarget> {
 
 /// The cast of `datum` to an array of `element`, text read by `array_in` and
 /// an array cast element by element, and refused for any other value.
-pub(crate) fn array_cast(datum: &PgValue, element: CastTarget) -> Cast {
+pub(crate) fn array_cast(datum: &PgValue, element: BuiltinType) -> Cast {
     let cast = match datum {
         PgValue::Text(text) => PgArray::parse(text, element),
         PgValue::Array(array) => array.cast(element),
@@ -815,20 +823,15 @@ fn cast_source(datum: &PgValue, from: &ScalarType) -> Option<CastValue> {
     datum.clone().into_cast_value(width).ok()
 }
 
-/// The value a cast produced, a `char(n)` as the `text` it casts to, and
-/// undecided for a `timestamptz`, whose value the evaluator does not model.
+/// Preserves a cast result's PostgreSQL value.
 fn folded(value: CastValue) -> Cast {
-    match PgValue::try_from(value) {
-        Ok(value) => Cast::Folded(value),
-        Err(CastValue::Bpchar(text)) => Cast::Folded(PgValue::Text(text.as_text().into())),
-        Err(_) => Cast::Unknown,
-    }
+    Cast::Folded(value.into())
 }
 
 /// The value rounded half away from zero, as `numeric::bigint` rounds it,
 /// `None` for `NaN`, an infinity or a value past `bigint`.
 pub(crate) fn rounded_i64(value: &PgNumeric) -> Option<i64> {
-    match cast_value(CastValue::Numeric(value.clone()), CastTarget::Bigint) {
+    match cast_value(CastValue::Numeric(value.clone()), BuiltinType::Bigint) {
         Ok(Some(CastValue::Bigint(rounded))) => Some(rounded),
         _ => None,
     }
@@ -1174,10 +1177,32 @@ mod tests {
     fn every_cast_value_maps_to_a_value() {
         assert_eq!(
             folded(CastValue::Bpchar(PgBpchar::new(String::from("ab  ")))),
-            Cast::Folded(text("ab"))
+            Cast::Folded(PgValue::Bpchar(PgBpchar::new(String::from("ab  "))))
         );
         let instant = PgTimestampTz::from_pg_micros(0).unwrap();
-        assert_eq!(folded(CastValue::TimestampTz(instant)), Cast::Unknown);
+        assert_eq!(
+            folded(CastValue::TimestampTz(instant)),
+            Cast::Folded(PgValue::TimestampTz(instant))
+        );
+    }
+
+    #[test]
+    fn builtin_constants_cast_to_text_only_with_stable_output() {
+        use sql_values::postgres::{IntervalTypmod, Literal, cast_literal};
+
+        for (target, input, output) in [
+            (BuiltinType::Bpchar(None), "ab  ", Some("ab")),
+            (BuiltinType::TimestampTz(None), "2000-01-01 00:00+00", None),
+            (BuiltinType::Time(None), "12:34:56", Some("12:34:56")),
+            (BuiltinType::TimeTz(None), "12:34:56+02", Some("12:34:56+02")),
+            (BuiltinType::Interval(IntervalTypmod::UNMODIFIED), "1 month", None),
+        ] {
+            let value = cast_literal(Literal::Quoted(input), target).unwrap();
+            let Cast::Folded(value) = folded(value) else { panic!("constant must fold") };
+            let source = ScalarType::catalog(target.catalog_name());
+            let result = cast(&value, &source, &ScalarType::Text(TextRules::DEFAULT));
+            assert_eq!(result, output.map_or(Cast::Unknown, |output| Cast::Folded(text(output))));
+        }
     }
 
     #[test]
@@ -1272,8 +1297,8 @@ mod tests {
     /// Only text and arrays cast to an array.
     #[test]
     fn only_text_and_arrays_cast_to_an_array() {
-        assert_eq!(array_cast(&PgValue::Integer(1), CastTarget::Integer), Cast::Raises);
-        assert!(matches!(array_cast(&text("{1}"), CastTarget::Integer), Cast::Folded(_)));
+        assert_eq!(array_cast(&PgValue::Integer(1), BuiltinType::Integer), Cast::Raises);
+        assert!(matches!(array_cast(&text("{1}"), BuiltinType::Integer), Cast::Folded(_)));
     }
 
     /// A context's untyped non-text value casts to an enum undecided.

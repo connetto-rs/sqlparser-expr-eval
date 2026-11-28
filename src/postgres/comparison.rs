@@ -5,9 +5,10 @@ use sqlparser::ast::BinaryOperator;
 use crate::{
     domain::Evaluation,
     forward::fold::{
-        Category, Comparison, RowKinds, comparison_category, pair_analysis, reinterpret_unknown,
+        Category, Comparison, RowKinds, comparison_category, ordered_values, pair_analysis,
+        reinterpret_unknown,
     },
-    scalar::{ScalarType, TextRules},
+    scalar::{ScalarType, TextRules, ValueOrder},
 };
 
 /// The comparison of two already-evaluated operands under PostgreSQL's
@@ -52,7 +53,15 @@ pub(super) fn comparison(left: Evaluation, op: &BinaryOperator, right: Evaluatio
     );
     if !modelled {
         if valid_op && ordered_builtin(left.ty(), right.ty()) {
-            return Comparison::new(RowKinds::ANY, error);
+            let rows = match left.ty() {
+                ScalarType::Other(Some(kind))
+                    if matches!(kind.name(), "timestamptz" | "time" | "timetz" | "interval") =>
+                {
+                    ordered_values(left.values(), right.values(), ValueOrder::Values, op)
+                }
+                _ => RowKinds::ANY,
+            };
+            return Comparison::new(rows, error);
         }
         // An unmodelled type may have the operator, with any outcome.
         return crate::forward::fold::standard_comparison(&left, op, &right, true);
@@ -673,6 +682,54 @@ mod tests {
             assert!(!result.may_raise(), "{condition} never raises");
             assert!(result.may_be_true() && result.may_be_false(), "{condition} takes both truths");
         }
+    }
+
+    #[test]
+    fn temporal_constants_use_postgres_value_order() {
+        use sql_values::postgres::{BuiltinType, IntervalTypmod, Literal, cast_literal};
+
+        for (target, left, right, operator) in [
+            (
+                BuiltinType::TimestampTz(None),
+                "2000-01-01 00:00+00",
+                "1999-12-31 19:00-05",
+                BinaryOperator::Eq,
+            ),
+            (BuiltinType::Time(None), "23:59:59", "24:00:00", BinaryOperator::Lt),
+            (BuiltinType::TimeTz(None), "12:00:00+02", "10:00:00+00", BinaryOperator::Lt),
+            (
+                BuiltinType::Interval(IntervalTypmod::UNMODIFIED),
+                "1 month",
+                "30 days",
+                BinaryOperator::Eq,
+            ),
+        ] {
+            let operand = |input| {
+                Evaluation::known(
+                    cast_literal(Literal::Quoted(input), target).unwrap().into(),
+                    ScalarType::catalog(target.catalog_name()),
+                )
+            };
+            let result = comparison(operand(left), &operator, operand(right));
+            assert!(result.rows.may_be_true(), "{target}");
+            assert!(!result.rows.may_be_false(), "{target}");
+            assert!(!result.error, "{target}");
+        }
+    }
+
+    #[test]
+    fn bpchar_without_collation_rules_stays_undecided() {
+        use sql_values::postgres::PgBpchar;
+
+        let operand = |input: &str| {
+            Evaluation::known(
+                PgValue::Bpchar(PgBpchar::new(alloc::string::String::from(input))),
+                ScalarType::catalog("bpchar"),
+            )
+        };
+        let result = comparison(operand("a"), &BinaryOperator::Eq, operand("A"));
+        assert!(result.rows.may_be_true());
+        assert!(result.rows.may_be_false());
     }
 
     #[test]

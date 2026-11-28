@@ -889,6 +889,11 @@ fn typed_members(values: Values, null: bool) -> Evaluation {
             PgValue::Timestamp(_) => ScalarType::Timestamp,
             PgValue::Jsonb(_) => ScalarType::catalog("jsonb"),
             PgValue::Uuid(_) => ScalarType::catalog("uuid"),
+            PgValue::Bpchar(_) => ScalarType::catalog("bpchar"),
+            PgValue::TimestampTz(_) => ScalarType::catalog("timestamptz"),
+            PgValue::Time(_) => ScalarType::catalog("time"),
+            PgValue::TimeTz(_) => ScalarType::catalog("timetz"),
+            PgValue::Interval(_) => ScalarType::catalog("interval"),
             PgValue::Text(_) | PgValue::Array(_) => ScalarType::Unknown,
         }
     };
@@ -2083,6 +2088,23 @@ mod tests {
             false,
         );
         assert_eq!(mixed.ty(), &ScalarType::Unknown);
+    }
+
+    #[test]
+    fn builtin_constant_members_keep_their_catalog_type() {
+        use sql_values::postgres::{BuiltinType, IntervalTypmod, Literal, cast_literal};
+
+        for (target, input) in [
+            (BuiltinType::Bpchar(None), "ab  "),
+            (BuiltinType::TimestampTz(None), "2000-01-01 00:00+00"),
+            (BuiltinType::Time(None), "12:34:56"),
+            (BuiltinType::TimeTz(None), "12:34:56+02"),
+            (BuiltinType::Interval(IntervalTypmod::UNMODIFIED), "1 month"),
+        ] {
+            let value = cast_literal(Literal::Quoted(input), target).unwrap().into();
+            let members = typed_members(Values::Listed([value].into()), false);
+            assert_eq!(members.ty(), &ScalarType::catalog(target.catalog_name()));
+        }
     }
 
     #[test]

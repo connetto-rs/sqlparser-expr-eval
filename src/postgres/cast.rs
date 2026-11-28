@@ -4,7 +4,7 @@ use alloc::collections::BTreeSet;
 use core::ops::Bound;
 
 use sql_values::postgres::{
-    CastTarget, CastValue, CharLength, IntegerType, NumericTypmod, PgNumeric, PgValue, cast_value,
+    BuiltinType, CastValue, CharLength, IntegerType, NumericTypmod, PgNumeric, PgValue, cast_value,
 };
 use sqlparser::ast::{CastKind, CharacterLength, DataType, ExactNumberInfo};
 
@@ -135,7 +135,7 @@ enum ElementTarget {
     /// The casts do not model the type.
     Unmodelled,
     /// The target with its modifier.
-    Cast(CastTarget),
+    Cast(BuiltinType),
 }
 
 /// The cast target of an array's element type `ty`, spelled `element`, with
@@ -144,15 +144,15 @@ fn element_target(element: &DataType, ty: &ScalarType) -> ElementTarget {
     match modifier(element) {
         // `modifier` checks the limit against PostgreSQL's range.
         Modifier::Varchar(limit) => {
-            ElementTarget::Cast(CastTarget::Varchar(CharLength::new(limit)))
+            ElementTarget::Cast(BuiltinType::Varchar(CharLength::new(limit)))
         }
         Modifier::Refused => ElementTarget::Refused,
-        Modifier::Numeric(typmod) => ElementTarget::Cast(CastTarget::Numeric(Some(typmod))),
+        Modifier::Numeric(typmod) => ElementTarget::Cast(BuiltinType::Numeric(Some(typmod))),
         Modifier::None => {
             if let (ScalarType::Timestamp, DataType::Timestamp(Some(precision), _)) = (ty, element)
             {
                 let precision = u8::try_from((*precision).min(6)).unwrap_or(6);
-                return ElementTarget::Cast(CastTarget::Timestamp(Some(precision)));
+                return ElementTarget::Cast(BuiltinType::Timestamp(Some(precision)));
             }
             match scalar::cast_target(ty) {
                 Some(target) => ElementTarget::Cast(target),
@@ -243,7 +243,7 @@ fn states_modifier(data_type: &DataType) -> bool {
 
 /// The value cast to `numeric` under `typmod`, `None` when the cast raises.
 fn apply_typmod(value: &PgNumeric, typmod: NumericTypmod) -> Option<PgNumeric> {
-    match cast_value(CastValue::Numeric(value.clone()), CastTarget::Numeric(Some(typmod))) {
+    match cast_value(CastValue::Numeric(value.clone()), BuiltinType::Numeric(Some(typmod))) {
         Ok(Some(CastValue::Numeric(rounded))) => Some(rounded),
         _ => None,
     }
@@ -351,14 +351,14 @@ fn truncate_text(evaluation: &Evaluation, limit: usize) -> Evaluation {
 fn clip(value: &PgValue, limit: usize) -> PgValue {
     let clipped = match (value, CharLength::new(limit)) {
         (PgValue::Text(text), Some(length)) => {
-            cast_value(CastValue::Text(text.clone()), CastTarget::Varchar(Some(length)))
+            cast_value(CastValue::Text(text.clone()), BuiltinType::Varchar(Some(length)))
                 .ok()
                 .flatten()
         }
         _ => None,
     };
-    match clipped.map(PgValue::try_from) {
-        Some(Ok(clipped)) => clipped,
+    match clipped.map(PgValue::from) {
+        Some(clipped) => clipped,
         _ => value.clone(),
     }
 }

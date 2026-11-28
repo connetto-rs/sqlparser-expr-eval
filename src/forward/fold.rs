@@ -615,7 +615,7 @@ fn text_pairs(
 
 /// The kinds of answer a left value may give against the right ones under
 /// `op`, whose operators follow `order`.
-fn ordered_values(
+pub(crate) fn ordered_values(
     left: &Values,
     right: &Values,
     order: ValueOrder<'_>,
