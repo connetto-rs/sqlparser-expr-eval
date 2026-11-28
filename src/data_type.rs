@@ -107,6 +107,7 @@ pub fn builtin_type(data_type: &DataType) -> Option<BuiltinType> {
         DataType::Regclass => BuiltinType::Regclass,
         DataType::TsVector => BuiltinType::Tsvector,
         DataType::TsQuery => BuiltinType::Tsquery,
+        DataType::Trigger => BuiltinType::Trigger,
         DataType::GeometricType(kind) => {
             match kind {
                 GeometricTypeKind::Point => BuiltinType::Point,

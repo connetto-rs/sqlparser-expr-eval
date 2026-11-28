@@ -100,6 +100,8 @@ fn postgres_18_type_mapping() {
             ));
         }
     }
+    catalog_type_parity(&postgres);
+    variant_parity(&postgres);
     let removed = Command::new("docker")
         .args(["rm", "-f", "-v", &postgres.0])
         .output()
@@ -124,6 +126,38 @@ fn fixed_catalog_names_resolve_without_modifiers() {
             assert_eq!(builtin_type(&parsed), Some(*builtin), "{spelling}");
         }
     }
+}
+
+fn catalog_type_parity(postgres: &Postgres) {
+    use sqlparser_expr_eval::sql_values::postgres::BuiltinType;
+    let queries = BuiltinType::ALL.iter().map(|builtin| {
+        let spelling = builtin.to_string();
+        format!("SELECT '{spelling}'::regtype::oid::text || '|' || format_type('{spelling}'::regtype, -1)")
+    }).collect::<Vec<_>>().join(" UNION ALL ");
+    let result = postgres.query(&queries).expect("resolve catalog types");
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let output = String::from_utf8(result.stdout).expect("catalog type names");
+    assert_eq!(output.lines().count(), BuiltinType::ALL.len());
+    for (builtin, row) in BuiltinType::ALL.iter().zip(output.lines()) {
+        let spelling = builtin.to_string();
+        let parsed = Parser::new(&PostgreSqlDialect {})
+            .try_with_sql(&spelling)
+            .expect("tokenize type")
+            .parse_data_type()
+            .expect("parse type");
+        assert_eq!(builtin_type(&parsed), Some(*builtin), "{spelling}, {parsed:?}");
+        assert_eq!(row, format!("{}|{spelling}", builtin.oid()));
+    }
+    let result = postgres.query("CREATE FUNCTION mapping_trigger() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';").expect("declare trigger return");
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+}
+
+#[test]
+fn trigger_type_has_fixed_identity() {
+    assert_eq!(
+        builtin_type(&DataType::Trigger),
+        Some(sqlparser_expr_eval::sql_values::postgres::BuiltinType::Trigger)
+    );
 }
 
 #[test]
@@ -317,3 +351,165 @@ const SPELLINGS: &[&str] = &[
     "missing_type",
     "public.int4",
 ];
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "One case for every data type variant except table returns."
+)]
+fn data_type_variants() -> Vec<DataType> {
+    use sqlparser::ast::{
+        ArrayElemTypeDef, ExactNumberInfo, GeometricTypeKind, MapBracketKind, StructBracketKind,
+        TimezoneInfo,
+    };
+    vec![
+        DataType::Character(None),
+        DataType::Char(None),
+        DataType::CharacterVarying(None),
+        DataType::CharVarying(None),
+        DataType::Varchar(None),
+        DataType::Nvarchar(None),
+        DataType::NationalCharacter(None),
+        DataType::NationalCharacterVarying(None),
+        DataType::NationalChar(None),
+        DataType::NationalCharVarying(None),
+        DataType::Nchar(None),
+        DataType::NcharVarying(None),
+        DataType::Uuid,
+        DataType::CharacterLargeObject(None),
+        DataType::CharLargeObject(None),
+        DataType::Clob(None),
+        DataType::Binary(None),
+        DataType::Varbinary(None),
+        DataType::Blob(None),
+        DataType::TinyBlob,
+        DataType::MediumBlob,
+        DataType::LongBlob,
+        DataType::Bytes(None),
+        DataType::Numeric(ExactNumberInfo::None),
+        DataType::Decimal(ExactNumberInfo::None),
+        DataType::DecimalUnsigned(ExactNumberInfo::None),
+        DataType::BigNumeric(ExactNumberInfo::None),
+        DataType::BigDecimal(ExactNumberInfo::None),
+        DataType::Dec(ExactNumberInfo::None),
+        DataType::DecUnsigned(ExactNumberInfo::None),
+        DataType::Float(ExactNumberInfo::None),
+        DataType::FloatUnsigned(ExactNumberInfo::None),
+        DataType::TinyInt(None),
+        DataType::TinyIntUnsigned(None),
+        DataType::UTinyInt,
+        DataType::Int2(None),
+        DataType::Int2Unsigned(None),
+        DataType::SmallInt(None),
+        DataType::SmallIntUnsigned(None),
+        DataType::USmallInt,
+        DataType::MediumInt(None),
+        DataType::MediumIntUnsigned(None),
+        DataType::Int(None),
+        DataType::Int4(None),
+        DataType::Int8(None),
+        DataType::Int16,
+        DataType::Int32,
+        DataType::Int64,
+        DataType::Int128,
+        DataType::Int256,
+        DataType::Integer(None),
+        DataType::IntUnsigned(None),
+        DataType::Int4Unsigned(None),
+        DataType::IntegerUnsigned(None),
+        DataType::HugeInt,
+        DataType::UHugeInt,
+        DataType::UInt8,
+        DataType::UInt16,
+        DataType::UInt32,
+        DataType::UInt64,
+        DataType::UInt128,
+        DataType::UInt256,
+        DataType::BigInt(None),
+        DataType::BigIntUnsigned(None),
+        DataType::UBigInt,
+        DataType::Int8Unsigned(None),
+        DataType::Signed,
+        DataType::SignedInteger,
+        DataType::Unsigned,
+        DataType::UnsignedInteger,
+        DataType::Float4,
+        DataType::Float32,
+        DataType::Float64,
+        DataType::Real,
+        DataType::RealUnsigned,
+        DataType::Float8,
+        DataType::Double(ExactNumberInfo::None),
+        DataType::DoubleUnsigned(ExactNumberInfo::None),
+        DataType::DoublePrecision,
+        DataType::DoublePrecisionUnsigned,
+        DataType::Zerofill(Box::new(DataType::Text)),
+        DataType::Bool,
+        DataType::Boolean,
+        DataType::Date,
+        DataType::Date32,
+        DataType::Time(None, TimezoneInfo::None),
+        DataType::Datetime(None),
+        DataType::Datetime64(0, None),
+        DataType::Timestamp(None, TimezoneInfo::None),
+        DataType::TimestampNtz(None),
+        DataType::Interval { fields: None, precision: None },
+        DataType::JSON,
+        DataType::JSONB,
+        DataType::Regclass,
+        DataType::Text,
+        DataType::TinyText,
+        DataType::MediumText,
+        DataType::LongText,
+        DataType::String(None),
+        DataType::Collate(
+            Box::new(DataType::Text),
+            ObjectName(vec![ObjectNamePart::Identifier(Ident::new("C"))]),
+        ),
+        DataType::FixedString(1),
+        DataType::Bytea,
+        DataType::Bit(None),
+        DataType::BitVarying(None),
+        DataType::VarBit(None),
+        DataType::Custom(ObjectName(vec![ObjectNamePart::Identifier(Ident::new("void"))]), vec![]),
+        DataType::Array(ArrayElemTypeDef::SquareBracket(Box::new(DataType::Text), None)),
+        DataType::Map(
+            Box::new(DataType::Text),
+            Box::new(DataType::Text),
+            MapBracketKind::Parentheses,
+        ),
+        DataType::Tuple(vec![]),
+        DataType::Nested(vec![]),
+        DataType::Object(vec![]),
+        DataType::Enum(vec![], None),
+        DataType::Set(vec![]),
+        DataType::Struct(vec![], StructBracketKind::Parentheses),
+        DataType::Union(vec![]),
+        DataType::Nullable(Box::new(DataType::Text)),
+        DataType::LowCardinality(Box::new(DataType::Text)),
+        DataType::Unspecified,
+        DataType::Trigger,
+        DataType::AnyType,
+        DataType::GeometricType(GeometricTypeKind::Point),
+        DataType::TsVector,
+        DataType::TsQuery,
+    ]
+}
+
+fn variant_parity(postgres: &Postgres) {
+    for data_type in data_type_variants() {
+        let spelling = data_type.to_string();
+        let result = postgres
+            .query(&format!("SELECT '{}'::regtype::oid", spelling.replace('\'', "''")))
+            .expect("resolve type variant");
+        let mapped = builtin_type(&data_type).map(|builtin| builtin.oid().to_string());
+        if result.status.success() {
+            assert_eq!(
+                mapped.as_deref(),
+                String::from_utf8_lossy(&result.stdout).lines().last(),
+                "{data_type:?}"
+            );
+        } else {
+            assert_eq!(mapped, None, "{data_type:?}, {}", String::from_utf8_lossy(&result.stderr));
+        }
+    }
+}
