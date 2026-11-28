@@ -894,6 +894,10 @@ mod tests {
     impl crate::Context for EnumContext {
         type Reference = alloc::string::String;
         type Type = alloc::string::String;
+        type Operator = core::convert::Infallible;
+        type Function = core::convert::Infallible;
+        type Cast = core::convert::Infallible;
+        type OperatorFamily = core::convert::Infallible;
         type Error = core::convert::Infallible;
 
         fn reference(

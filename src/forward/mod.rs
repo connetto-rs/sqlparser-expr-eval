@@ -4,6 +4,7 @@ mod arrays;
 pub(crate) mod fold;
 mod functions;
 mod literals;
+mod resolved;
 
 use core::cell::Cell;
 
@@ -43,6 +44,50 @@ pub fn evaluate<D: EvalDialect, C: Context>(
     guarantees: &Guarantees<C::Reference, C::Type>,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     evaluate_within(expression, dialect, options, context, guarantees, &Cell::new(PATH_BUDGET))
+}
+
+/// Evaluates borrowed comparison operands using the selected operator.
+///
+/// Without a plan, a catalog-free context uses equality. A catalog context
+/// leaves the comparison unknown.
+///
+/// # Errors
+///
+/// Returns the context's operand, operator or coercion error.
+pub fn evaluate_comparison<D: EvalDialect, C: Context>(
+    left: &Expr,
+    right: &Expr,
+    plan: Option<&crate::OperatorCoercions<C::Operator, C::Cast, C::Type>>,
+    dialect: &D,
+    options: &D::Options,
+    context: &mut C,
+    guarantees: &Guarantees<C::Reference, C::Type>,
+) -> Result<Evaluation<C::Type>, C::Error> {
+    let budget = Cell::new(PATH_BUDGET);
+    let mut state = State { dialect, options, context, guarantees, budget: &budget, depth: 0 };
+    let left_value = forward(&mut state, left)?;
+    let right_value = forward(&mut state, right)?;
+    match plan {
+        Some(plan) => {
+            resolved::operator(&mut state, plan, left_value, right_value, Some((left, right)))
+        }
+        None if state.context.has_catalog() => {
+            Ok(if left_value.always_raises() || right_value.always_raises() {
+                Evaluation::raising(None)
+            } else {
+                Evaluation::unknown(None)
+            })
+        }
+        None => {
+            fold::comparison_values(
+                &mut state,
+                (left, left_value),
+                &sqlparser::ast::BinaryOperator::Eq,
+                (right, right_value),
+                true,
+            )
+        }
+    }
 }
 
 /// [`evaluate`] drawing on the path budget of an enclosing pass.
@@ -130,15 +175,31 @@ fn evaluate_node<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     expression: &Expr,
 ) -> Result<Evaluation<C::Type>, C::Error> {
+    if let Expr::UnaryOp { op: sqlparser::ast::UnaryOperator::Minus, expr } = expression
+        && let Some(value) = fold::signed_literal(state, expr)
+    {
+        return Ok(value);
+    }
+    if let Expr::UnaryOp { op: sqlparser::ast::UnaryOperator::Plus, expr } = expression
+        && support::signed_number(expr, false).is_some()
+    {
+        return fold::unary(state, sqlparser::ast::UnaryOperator::Plus, expr);
+    }
+    if let Some(evaluation) = resolved::evaluate(state, expression)? {
+        return Ok(evaluation);
+    }
     Ok(match expression {
         Expr::Value(value) => literals::value(value),
+        Expr::Interval(interval) => literals::interval(interval),
         Expr::TypedString(typed) => {
             let converted = literals::typed_string(state.context, typed);
             literals::checked(state.context, &typed.data_type, converted)?
         }
         Expr::UnaryOp { op, expr } => fold::unary(state, *op, expr)?,
         Expr::BinaryOp { left, op, right } => fold::binary(state, left, op, right)?,
-        Expr::Cast { kind, expr, data_type, .. } => literals::cast(state, kind, expr, data_type)?,
+        Expr::Cast { kind, expr, data_type, .. } => {
+            literals::cast(state, expression, kind, expr, data_type)?
+        }
         Expr::Collate { expr, collation } => literals::collate(state, expr, collation)?,
         Expr::Function(call) => functions::call(state, call)?,
         Expr::Case { operand, conditions, else_result, .. } => {
@@ -953,6 +1014,10 @@ mod tests {
     impl crate::Context for CatalogContext {
         type Reference = String;
         type Type = u32;
+        type Operator = core::convert::Infallible;
+        type Function = core::convert::Infallible;
+        type Cast = core::convert::Infallible;
+        type OperatorFamily = core::convert::Infallible;
         type Error = core::convert::Infallible;
 
         fn reference(

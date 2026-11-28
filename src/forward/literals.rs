@@ -45,6 +45,28 @@ pub(super) fn value<H: Clone + Ord + core::fmt::Debug>(value: &ValueWithSpan) ->
     }
 }
 
+pub(super) fn interval<H: Clone + Ord + core::fmt::Debug>(
+    interval: &sqlparser::ast::Interval,
+) -> Evaluation<H> {
+    let Some(BuiltinType::Interval(modifier)) = crate::data_type::interval_literal_type(interval)
+    else {
+        return Evaluation::raising(None);
+    };
+    let ty = Type::Builtin(BuiltinType::Interval(modifier));
+    let Expr::Value(value) = interval.value.as_ref() else {
+        return Evaluation::unknown(ty);
+    };
+    let text = match &value.value {
+        Value::SingleQuotedString(text) | Value::EscapedStringLiteral(text) => text,
+        Value::DollarQuotedString(value) => &value.value,
+        _ => return Evaluation::unknown(ty),
+    };
+    match sql_values::postgres::parse_interval_typmod(text, modifier) {
+        Ok(value) => Evaluation::known(PgValue::Interval(value), ty),
+        Err(_) => Evaluation::raising(ty),
+    }
+}
+
 /// The forward evaluation of a typed string literal, such as `DATE
 /// '2024-01-01'`, which PostgreSQL reads with the type's input function.
 pub(super) fn typed_string<C: Context>(
@@ -71,10 +93,27 @@ pub(super) fn typed_string<C: Context>(
 /// the cast.
 pub(super) fn cast<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
+    occurrence: &Expr,
     kind: &CastKind,
     expr: &Expr,
     data_type: &DataType,
 ) -> Result<Evaluation<C::Type>, C::Error> {
+    if state.context.has_catalog() {
+        let source = forward(state, expr)?;
+        if source.always_raises() {
+            return Ok(Evaluation::raising(state.context.data_type(data_type)));
+        }
+        let unknown = Type::Builtin(BuiltinType::Unknown);
+        let source_type = match source.ty() {
+            Some(source_type) => source_type,
+            None if source.is_always_null() => &unknown,
+            None => return Ok(Evaluation::unknown(state.context.data_type(data_type))),
+        };
+        return match state.context.explicit_cast(occurrence, source_type)? {
+            Some(plan) => crate::coercion::apply(state.context, source, &plan, true),
+            None => Ok(Evaluation::unknown(state.context.data_type(data_type))),
+        };
+    }
     // PostgreSQL casts each element of a cast `ARRAY[...]` to the element
     // type, which also types an empty one.
     if let (Expr::Array(array), DataType::Array(definition)) =
@@ -213,6 +252,73 @@ mod tests {
 
     fn ctx() -> ColumnContext {
         ColumnContext::new()
+    }
+
+    #[test]
+    fn interval_literals_apply_input_fields_and_precision() {
+        use sql_values::postgres::{BuiltinType, IntervalFields, IntervalTypmod};
+        use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+        let dialect = PostgreSqlDialect {};
+        for (text, expected, fields, precision) in [
+            ("INTERVAL '1' HOUR", "01:00:00", Some(IntervalFields::Hour), None),
+            ("INTERVAL '1.23456' SECOND(3)", "00:00:01.235", Some(IntervalFields::Second), Some(3)),
+            ("INTERVAL '1 day'", "1 day", None, None),
+            (
+                "INTERVAL '1:30.5' MINUTE TO SECOND(0)",
+                "00:01:31",
+                Some(IntervalFields::MinuteToSecond),
+                Some(0),
+            ),
+            ("INTERVAL '3 4' HOUR", "3 days 04:00:00", Some(IntervalFields::Hour), None),
+            ("INTERVAL '1.5' YEAR", "1 year", Some(IntervalFields::Year), None),
+            (
+                "INTERVAL '1 year 2 mons 3 days 04:05:06.789' DAY TO MINUTE",
+                "1 year 2 mons 3 days 04:05:00",
+                Some(IntervalFields::DayToMinute),
+                None,
+            ),
+        ] {
+            let expression = Parser::new(&dialect)
+                .try_with_sql(text)
+                .expect("SQL")
+                .parse_expr()
+                .expect("expression");
+            let evaluation = crate::evaluate(
+                &expression,
+                &dialect,
+                &crate::PostgreSqlOptions::default(),
+                &mut ctx(),
+                &crate::Guarantees::new(),
+            )
+            .expect("infallible");
+            let Some(PgValue::Interval(interval)) = evaluation.constant() else {
+                panic!("{text}: {evaluation:?}")
+            };
+            assert_eq!(interval.to_string(), expected, "{text}");
+            assert_eq!(
+                evaluation.ty(),
+                Some(&crate::Type::Builtin(BuiltinType::Interval(
+                    IntervalTypmod::new(fields, precision).expect("modifier")
+                )))
+            );
+            assert!(!evaluation.may_raise(), "{text}");
+        }
+        let expression = Parser::new(&dialect)
+            .try_with_sql("INTERVAL 'invalid' HOUR")
+            .expect("SQL")
+            .parse_expr()
+            .expect("expression");
+        assert!(
+            crate::evaluate(
+                &expression,
+                &dialect,
+                &crate::PostgreSqlOptions::default(),
+                &mut ctx(),
+                &crate::Guarantees::new()
+            )
+            .expect("infallible")
+            .always_raises()
+        );
     }
 
     /// A number PostgreSQL cannot type is unknown, not a value.

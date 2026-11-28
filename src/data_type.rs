@@ -321,6 +321,51 @@ pub(crate) fn array_type(element: BuiltinType) -> Option<BuiltinType> {
     })
 }
 
+pub(crate) fn interval_literal_type(interval: &sqlparser::ast::Interval) -> Option<BuiltinType> {
+    use sqlparser::ast::DateTimeField;
+    let fields = match (&interval.leading_field, &interval.last_field) {
+        (None, None) => None,
+        (Some(DateTimeField::Year), None) => Some(IntervalFields::Year),
+        (Some(DateTimeField::Month), None) => Some(IntervalFields::Month),
+        (Some(DateTimeField::Day), None) => Some(IntervalFields::Day),
+        (Some(DateTimeField::Hour), None) => Some(IntervalFields::Hour),
+        (Some(DateTimeField::Minute), None) => Some(IntervalFields::Minute),
+        (Some(DateTimeField::Second), None) => Some(IntervalFields::Second),
+        (Some(DateTimeField::Year), Some(DateTimeField::Month)) => {
+            Some(IntervalFields::YearToMonth)
+        }
+        (Some(DateTimeField::Day), Some(DateTimeField::Hour)) => Some(IntervalFields::DayToHour),
+        (Some(DateTimeField::Day), Some(DateTimeField::Minute)) => {
+            Some(IntervalFields::DayToMinute)
+        }
+        (Some(DateTimeField::Day), Some(DateTimeField::Second)) => {
+            Some(IntervalFields::DayToSecond)
+        }
+        (Some(DateTimeField::Hour), Some(DateTimeField::Minute)) => {
+            Some(IntervalFields::HourToMinute)
+        }
+        (Some(DateTimeField::Hour), Some(DateTimeField::Second)) => {
+            Some(IntervalFields::HourToSecond)
+        }
+        (Some(DateTimeField::Minute), Some(DateTimeField::Second)) => {
+            Some(IntervalFields::MinuteToSecond)
+        }
+        _ => return None,
+    };
+    let precision = if interval.leading_field == Some(DateTimeField::Second) {
+        if interval.fractional_seconds_precision.is_some() {
+            return None;
+        }
+        interval.leading_precision
+    } else {
+        if interval.leading_precision.is_some() {
+            return None;
+        }
+        interval.fractional_seconds_precision
+    };
+    interval_type(fields, precision)
+}
+
 fn interval_type(fields: Option<IntervalFields>, precision: Option<u64>) -> Option<BuiltinType> {
     if precision.is_some()
         && fields.is_some_and(|fields| {

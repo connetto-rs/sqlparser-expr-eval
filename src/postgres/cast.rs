@@ -268,7 +268,7 @@ fn apply_typmod(value: &PgNumeric, typmod: NumericTypmod) -> Option<PgNumeric> {
 /// values. Rounding to the scale and the precision check are monotone in
 /// the magnitude of a finite value, so finite extremes decide it, and an
 /// unbounded or infinite extreme may hold an infinity, which raises.
-fn numeric_typmod_raises<Handle: Clone + Ord + Debug>(
+pub(crate) fn numeric_typmod_raises<Handle: Clone + Ord + Debug>(
     source: &Evaluation<Handle>,
     typmod: NumericTypmod,
 ) -> bool {
@@ -316,7 +316,7 @@ fn same_base<C: Context>(
 }
 
 /// Whether casting a non-constant of the source's type to `to` can raise.
-fn cast_raises<C: Context>(
+pub(crate) fn cast_raises<C: Context>(
     source: &Evaluation<C::Type>,
     to: Option<&Type<C::Type>>,
     context: &C,
@@ -466,6 +466,10 @@ mod tests {
     impl Context for TestContext {
         type Reference = Infallible;
         type Type = Infallible;
+        type Operator = Infallible;
+        type Function = Infallible;
+        type Cast = Infallible;
+        type OperatorFamily = Infallible;
         type Error = Infallible;
 
         fn reference(

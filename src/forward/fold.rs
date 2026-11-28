@@ -4,7 +4,7 @@ use alloc::{collections::BTreeSet, string::String, vec::Vec};
 use core::{cmp::Ordering, fmt::Debug, ops::Bound};
 
 use sql_values::postgres::{BuiltinType, PgNumeric, PgValue};
-use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator, Value};
+use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator};
 
 use super::{
     super::{
@@ -693,10 +693,24 @@ pub(super) fn comparison<D: EvalDialect, C: Context>(
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let left_evaluation = forward(state, left)?;
     let right_evaluation = forward(state, right)?;
+    comparison_values(state, (left, left_evaluation), op, (right, right_evaluation), true)
+}
+
+pub(super) fn comparison_values<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    (left, left_evaluation): (&Expr, Evaluation<C::Type>),
+    op: &BinaryOperator,
+    (right, right_evaluation): (&Expr, Evaluation<C::Type>),
+    use_relations: bool,
+) -> Result<Evaluation<C::Type>, C::Error> {
     if strict_raises(state, (left, &left_evaluation), (right, &right_evaluation))? {
         return Ok(Evaluation::raising(Type::Builtin(BuiltinType::Boolean)));
     }
-    let comparison = related(state, (left, left_evaluation), op, (right, right_evaluation))?;
+    let comparison = if use_relations {
+        related(state, (left, left_evaluation), op, (right, right_evaluation))?
+    } else {
+        comparison_evals(state, left_evaluation, op, right_evaluation)
+    };
     Ok(Evaluation::condition(comparison.outcomes(), comparison.error))
 }
 
@@ -1434,25 +1448,23 @@ pub(crate) fn interval_contains_zero(interval: &Interval<PgNumeric>) -> bool {
     low_ok && high_ok
 }
 
+pub(super) fn signed_literal<D: EvalDialect, C: Context>(
+    _state: &mut State<'_, D, C>,
+    expr: &Expr,
+) -> Option<Evaluation<C::Type>> {
+    if let Some((number, negated)) = support::signed_number(expr, true)
+        && let Some((value, ty)) = scalar::number_literal(number, negated)
+    {
+        return Some(Evaluation::known(value, Type::Builtin(ty)));
+    }
+    None
+}
+
 /// The forward evaluation of `-expr`.
 fn negate<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     expr: &Expr,
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    // A minus chain over a number literal folds into the literal, typed the
-    // way PostgreSQL's `make_const` types the signed constant.
-    let mut node = support::unnest(expr);
-    let mut negated = true;
-    while let Expr::UnaryOp { op: UnaryOperator::Minus, expr: inner } = node {
-        negated = !negated;
-        node = support::unnest(inner);
-    }
-    if let Expr::Value(value) = node
-        && let Value::Number(number, _) = &value.value
-        && let Some((value, ty)) = scalar::number_literal(number, negated)
-    {
-        return Ok(Evaluation::known(value, Type::Builtin(ty)));
-    }
     let inner = forward(state, expr)?;
     let ty = inner.ty().cloned();
     let category = inner.scalar(state.context);
@@ -1524,6 +1536,10 @@ mod tests {
         impl crate::Context for Catalog {
             type Reference = String;
             type Type = &'static str;
+            type Operator = core::convert::Infallible;
+            type Function = core::convert::Infallible;
+            type Cast = core::convert::Infallible;
+            type OperatorFamily = core::convert::Infallible;
             type Error = core::convert::Infallible;
 
             fn reference(

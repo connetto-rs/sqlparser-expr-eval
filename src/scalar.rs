@@ -588,6 +588,20 @@ pub(crate) fn cast<C: Context>(
             }
         }
     };
+    // The input function of an untyped literal reads the target's modifier,
+    // so the fields of an interval type pick the unit of a bare number.
+    if from_scalar == ScalarType::UnknownLiteral
+        && let PgValue::Text(text) = datum
+    {
+        return match sql_values::postgres::cast_literal(
+            sql_values::postgres::Literal::Quoted(text),
+            target,
+        ) {
+            Ok(value) => folded(value),
+            Err(CastError::Unsupported) => Cast::Unknown,
+            Err(_) => Cast::Raises,
+        };
+    }
     let Some(source) = cast_source(datum, &from_scalar) else { return Cast::Unknown };
     match cast_value(source, target) {
         Ok(Some(value)) => folded(value),
@@ -712,6 +726,10 @@ mod tests {
     impl Context for Catalog {
         type Reference = String;
         type Type = String;
+        type Operator = Infallible;
+        type Function = Infallible;
+        type Cast = Infallible;
+        type OperatorFamily = Infallible;
         type Error = Infallible;
 
         fn reference(
@@ -1148,6 +1166,21 @@ mod tests {
             folded(CastValue::TimestampTz(instant)),
             Cast::Folded(PgValue::TimestampTz(instant))
         );
+    }
+
+    #[test]
+    fn untyped_literals_read_bare_numbers_in_the_interval_fields() {
+        use sql_values::postgres::{IntervalFields, IntervalTypmod, Literal, cast_literal};
+
+        for (fields, input, stored) in
+            [(IntervalFields::Year, "2", "2 years"), (IntervalFields::Minute, "90", "01:30:00")]
+        {
+            let target = BuiltinType::Interval(IntervalTypmod::new(Some(fields), None).unwrap());
+            let expected = folded(cast_literal(Literal::Quoted(stored), target).unwrap());
+            let read =
+                cast(&text(input), &Type::Builtin(BuiltinType::Unknown), &Type::Builtin(target));
+            assert_eq!(read, expected, "{input}");
+        }
     }
 
     #[test]

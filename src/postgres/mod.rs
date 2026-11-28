@@ -7,6 +7,8 @@ mod comparison;
 
 use alloc::{collections::BTreeSet, format};
 
+pub(crate) use calls::extremum;
+pub(crate) use cast::{cast_raises, numeric_typmod_raises};
 use sql_values::postgres::{BuiltinType, PgValue};
 use sqlparser::{
     ast::{

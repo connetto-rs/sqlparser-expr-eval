@@ -85,6 +85,10 @@ impl ColumnContext {
 impl Context for ColumnContext {
     type Reference = String;
     type Type = core::convert::Infallible;
+    type Operator = core::convert::Infallible;
+    type Function = core::convert::Infallible;
+    type Cast = core::convert::Infallible;
+    type OperatorFamily = core::convert::Infallible;
     type Error = ParserError;
 
     fn reference(

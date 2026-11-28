@@ -1,0 +1,707 @@
+//! Evaluation under occurrence-specific catalog resolutions.
+
+use alloc::vec::Vec;
+
+use sql_values::postgres::BuiltinType;
+use sqlparser::ast::{
+    BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, InTarget,
+};
+
+use super::{State, fold, forward, functions};
+use crate::{
+    CallArgument, Coercion, Context, EvalDialect, Evaluation, MembershipElement, OperatorCoercions,
+    Outcomes, Type, Unlisted, Values, coerce,
+};
+
+fn unresolved_operands<'expression, D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    operands: impl IntoIterator<Item = &'expression Expr>,
+) -> Result<Option<Evaluation<C::Type>>, C::Error> {
+    for expression in operands {
+        if forward(state, expression)?.always_raises() {
+            return Ok(Some(Evaluation::raising(None)));
+        }
+    }
+    Ok(Some(Evaluation::unknown(None)))
+}
+
+#[expect(clippy::type_complexity, reason = "the common type accompanies its converted inputs")]
+fn common<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    kind: crate::CommonTypeKind,
+    inputs: &[&Expr],
+) -> Result<Option<(Type<C::Type>, Vec<Evaluation<C::Type>>)>, C::Error> {
+    let Some(resolution) = state.context.common_type(kind, inputs)? else {
+        return Ok(None);
+    };
+    if resolution.inputs.len() != inputs.len() {
+        return Ok(None);
+    }
+    let mut values = Vec::with_capacity(inputs.len());
+    for (expression, conversion) in inputs.iter().zip(&resolution.inputs) {
+        let value = forward(state, expression)?;
+        values.push(coerce(state.context, value, conversion)?);
+    }
+    Ok(Some((resolution.target, values)))
+}
+
+fn common_call<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    function: &sqlparser::ast::Function,
+    kind: crate::CommonTypeKind,
+) -> Result<Option<Evaluation<C::Type>>, C::Error> {
+    let Some(arguments) = crate::support::plain_arguments(function) else {
+        return Ok(Some(Evaluation::unknown(None)));
+    };
+    let inputs: Vec<&Expr> =
+        arguments.iter().filter_map(crate::support::argument_expression).collect();
+    let Some((target, values)) = common(state, kind, &inputs)? else {
+        let count = if kind == crate::CommonTypeKind::Coalesce { 1 } else { inputs.len() };
+        return unresolved_operands(state, inputs.iter().copied().take(count));
+    };
+    if matches!(kind, crate::CommonTypeKind::Greatest | crate::CommonTypeKind::Least) {
+        let raises = values.iter().any(Evaluation::may_raise)
+            || values.windows(2).any(|pair| {
+                pair[0].scalar(state.context).is_text()
+                    && pair[0].collation() != pair[1].collation()
+            });
+        return Ok(Some(crate::postgres::extremum(
+            kind == crate::CommonTypeKind::Least,
+            &values,
+            Some(target),
+            raises,
+            state.context,
+        )));
+    }
+    let mut result = Evaluation::impossible(target.clone());
+    let mut reachable = true;
+    let mut raises = false;
+    for value in values {
+        raises |= value.may_raise();
+        if reachable {
+            reachable = value.may_be_null();
+            result = result.join(&value.with_null(false));
+        }
+    }
+    Ok(Some(result.with_type(target).with_null(reachable).with_error(raises)))
+}
+
+fn nullif<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    expression: &Expr,
+    function: &sqlparser::ast::Function,
+) -> Result<Option<Evaluation<C::Type>>, C::Error> {
+    let Some([left, right]) = crate::support::plain_arguments(function) else {
+        return Ok(Some(Evaluation::unknown(None)));
+    };
+    let (Some(left), Some(right)) =
+        (crate::support::argument_expression(left), crate::support::argument_expression(right))
+    else {
+        return Ok(Some(Evaluation::unknown(None)));
+    };
+    let Some(resolution) = state.context.operator_coercions(expression)? else {
+        return unresolved_operands(state, [left]);
+    };
+    let left_value = forward(state, left)?;
+    let left_value = operand(state.context, left_value, resolution.left.as_ref())?;
+    let right_value = forward(state, right)?;
+    let right_value = operand(state.context, right_value, resolution.right.as_ref())?;
+    let comparison =
+        operator_values(state, &resolution, left_value.clone(), right_value, Some((left, right)))?;
+    let outcomes = comparison.outcomes();
+    let mut value = if outcomes.falsity || outcomes.null {
+        left_value
+    } else {
+        Evaluation::impossible(left_value.ty().cloned())
+    };
+    if outcomes.truth {
+        value = value.with_null(true);
+    }
+    Ok(Some(value.with_error(comparison.may_raise())))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one dispatch covers every catalog-resolved expression form"
+)]
+pub(super) fn evaluate<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    expression: &Expr,
+) -> Result<Option<Evaluation<C::Type>>, C::Error> {
+    if !state.context.has_catalog() {
+        return Ok(None);
+    }
+    match expression {
+        Expr::Array(array) => {
+            let inputs: Vec<&Expr> = array.elem.iter().collect();
+            let Some((element, values)) = common(state, crate::CommonTypeKind::Array, &inputs)?
+            else {
+                return unresolved_operands(state, inputs);
+            };
+            // Sub-arrays of the common array type add a dimension.
+            if element.element(state.context).is_some() {
+                return Ok(Some(super::arrays::multidimensional(&values, state.context)));
+            }
+            Ok(Some(construct_array(&values, element.array(state.context))))
+        }
+        Expr::UnaryOp { op, expr } if *op != sqlparser::ast::UnaryOperator::Not => {
+            let Some(resolution) = state.context.operator_coercions(expression)? else {
+                return unresolved_operands(state, [expr.as_ref()]);
+            };
+            let input = forward(state, expr)?;
+            let input = operand(state.context, input, resolution.right.as_ref())?;
+            let Some(description) = state.context.operator(&resolution.operator)? else {
+                return Ok(Some(Evaluation::unknown(None)));
+            };
+            let result = match description.unary {
+                Some(sqlparser::ast::UnaryOperator::Plus) => input,
+                Some(sqlparser::ast::UnaryOperator::Minus) => {
+                    let zero = Evaluation::known(
+                        sql_values::postgres::PgValue::Integer(0),
+                        input.ty().cloned(),
+                    );
+                    state.dialect.arithmetic(
+                        &zero,
+                        &BinaryOperator::Minus,
+                        &input,
+                        state.options,
+                        state.context,
+                    )
+                }
+                _ => {
+                    match description.function {
+                        Some(function) => function_value(state.context, &function, &[input])?,
+                        None => Evaluation::unknown(description.returns.clone()),
+                    }
+                }
+            };
+            Ok(Some(result.with_type(description.returns)))
+        }
+        Expr::BinaryOp { left, op, right }
+            if !matches!(op, BinaryOperator::And | BinaryOperator::Or) =>
+        {
+            let Some(resolution) = state.context.operator_coercions(expression)? else {
+                return unresolved_operands(state, [left.as_ref(), right.as_ref()]);
+            };
+            let left_value = forward(state, left)?;
+            let right_value = forward(state, right)?;
+            Ok(Some(operator(state, &resolution, left_value, right_value, Some((left, right)))?))
+        }
+        Expr::Function(function) if matches!(function.args, FunctionArguments::None) => Ok(None),
+        Expr::Function(function) => {
+            match crate::support::simple_name(&function.name).as_deref() {
+                Some("coalesce") => {
+                    return common_call(state, function, crate::CommonTypeKind::Coalesce);
+                }
+                Some("greatest") => {
+                    return common_call(state, function, crate::CommonTypeKind::Greatest);
+                }
+                Some("least") => return common_call(state, function, crate::CommonTypeKind::Least),
+                Some("nullif") => return nullif(state, expression, function),
+                _ => {}
+            }
+            let FunctionArguments::List(arguments) = &function.args else {
+                return Ok(Some(Evaluation::unknown(None)));
+            };
+            if !arguments.clauses.is_empty()
+                || function.filter.is_some()
+                || !function.within_group.is_empty()
+                || !matches!(function.parameters, FunctionArguments::None)
+            {
+                return Ok(Some(Evaluation::unknown(None)));
+            }
+            let arguments = &arguments.args;
+            let Some(resolution) = state.context.call_resolution(expression)? else {
+                return unresolved_operands(
+                    state,
+                    arguments.iter().filter_map(crate::support::argument_expression),
+                );
+            };
+            let resolution = match resolution {
+                crate::CallResolution::Function(resolution) => resolution,
+                crate::CallResolution::Coercion(conversion) => {
+                    let [argument] = arguments.as_slice() else {
+                        return Ok(Some(Evaluation::unknown(None)));
+                    };
+                    let Some(expression) = crate::support::argument_expression(argument) else {
+                        return Ok(Some(Evaluation::unknown(None)));
+                    };
+                    let value = forward(state, expression)?;
+                    return crate::coercion::apply(state.context, value, &conversion, true)
+                        .map(Some);
+                }
+            };
+            let Some(callee) = state.context.function(&resolution.function)? else {
+                return unresolved_operands(
+                    state,
+                    arguments.iter().filter_map(crate::support::argument_expression),
+                );
+            };
+            if arguments.len() != resolution.arguments.len() {
+                return Ok(Some(Evaluation::unknown(None)));
+            }
+            let mut values = Vec::with_capacity(arguments.len());
+            for (argument, conversion) in arguments.iter().zip(&resolution.arguments) {
+                let value = if let Some(expression) = crate::support::argument_expression(argument)
+                {
+                    forward(state, expression)?
+                } else if callee.kind == crate::CalleeKind::Aggregate
+                    && matches!(
+                        argument,
+                        FunctionArg::Unnamed(
+                            FunctionArgExpr::Wildcard | FunctionArgExpr::QualifiedWildcard(_)
+                        )
+                    )
+                    && conversion.is_none()
+                {
+                    Evaluation::impossible(None)
+                } else {
+                    return Ok(Some(Evaluation::unknown(None)));
+                };
+                values.push(operand(state.context, value, conversion.as_ref())?);
+            }
+            let Some(values) = bind_arguments(values, resolution.parameters, arguments) else {
+                return Ok(Some(Evaluation::unknown(None)));
+            };
+            Ok(Some(functions::resolved_callees(
+                state.context,
+                core::slice::from_ref(&callee),
+                &values,
+                function.over.is_some(),
+            )?))
+        }
+        Expr::Between { expr, low, high, negated } => {
+            let Some(resolution) = state.context.range_coercions(expression)? else {
+                return unresolved_operands(state, [expr.as_ref(), low.as_ref()]);
+            };
+            let value = forward(state, expr)?;
+            let low_value = forward(state, low)?;
+            let high_value = forward(state, high)?;
+            let low =
+                operator(state, &resolution.low, value.clone(), low_value, Some((expr, low)))?;
+            let high = operator(state, &resolution.high, value, high_value, Some((expr, high)))?;
+            let outcomes = if *negated {
+                crate::support::or_outcomes(low.outcomes(), high.outcomes())
+            } else {
+                crate::support::and_outcomes(low.outcomes(), high.outcomes())
+            };
+            Ok(Some(Evaluation::condition(outcomes, low.may_raise() || high.may_raise())))
+        }
+        Expr::In { expr, target: InTarget::List(list), negated, .. } => {
+            membership(state, expression, expr, list, *negated)
+        }
+        Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } => {
+            quantified(state, expression, left, right, matches!(expression, Expr::AnyOp { .. }))
+        }
+        Expr::Case { operand, conditions, else_result, .. } => {
+            conditional(state, operand.as_deref(), conditions, else_result.as_deref())
+        }
+        Expr::Like { expr, pattern, escape_char, .. }
+        | Expr::ILike { expr, pattern, escape_char, .. }
+        | Expr::SimilarTo { expr, pattern, escape_char, .. } => {
+            pattern_match(state, expression, expr, pattern, escape_char.as_deref())
+        }
+        _ => Ok(None),
+    }
+}
+
+fn operand<C: Context>(
+    context: &mut C,
+    value: Evaluation<C::Type>,
+    conversion: Option<&Coercion<C::Cast, C::Type>>,
+) -> Result<Evaluation<C::Type>, C::Error> {
+    match conversion {
+        Some(conversion) => coerce(context, value, conversion),
+        None => Ok(value),
+    }
+}
+
+pub(super) fn operator<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    resolution: &OperatorCoercions<C::Operator, C::Cast, C::Type>,
+    left: Evaluation<C::Type>,
+    right: Evaluation<C::Type>,
+    expressions: Option<(&Expr, &Expr)>,
+) -> Result<Evaluation<C::Type>, C::Error> {
+    let left = operand(state.context, left, resolution.left.as_ref())?;
+    let right = operand(state.context, right, resolution.right.as_ref())?;
+    operator_values(state, resolution, left, right, expressions)
+}
+
+fn operator_values<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    resolution: &OperatorCoercions<C::Operator, C::Cast, C::Type>,
+    left: Evaluation<C::Type>,
+    right: Evaluation<C::Type>,
+    expressions: Option<(&Expr, &Expr)>,
+) -> Result<Evaluation<C::Type>, C::Error> {
+    let Some(description) = state.context.operator(&resolution.operator)? else {
+        return Ok(Evaluation::unknown(None));
+    };
+    if let Some(builtin) = description.builtin {
+        let evaluation = match builtin {
+            BinaryOperator::Eq
+            | BinaryOperator::NotEq
+            | BinaryOperator::Lt
+            | BinaryOperator::LtEq
+            | BinaryOperator::Gt
+            | BinaryOperator::GtEq => {
+                if let Some((left_expression, right_expression)) = expressions {
+                    let left_preserves = match &resolution.left {
+                        Some(conversion) => {
+                            crate::resolution::preserving(state.context, conversion)?
+                        }
+                        None => true,
+                    };
+                    let right_preserves = match &resolution.right {
+                        Some(conversion) => {
+                            crate::resolution::preserving(state.context, conversion)?
+                        }
+                        None => true,
+                    };
+                    return fold::comparison_values(
+                        state,
+                        (left_expression, left),
+                        &builtin,
+                        (right_expression, right),
+                        left_preserves && right_preserves,
+                    )
+                    .map(|value| value.with_type(description.returns));
+                }
+                let comparison = fold::comparison_evals(state, left, &builtin, right);
+                Evaluation::condition(comparison.outcomes(), comparison.error)
+            }
+            BinaryOperator::Plus
+            | BinaryOperator::Minus
+            | BinaryOperator::Multiply
+            | BinaryOperator::Divide
+            | BinaryOperator::Modulo => {
+                state.dialect.arithmetic(&left, &builtin, &right, state.options, state.context)
+            }
+            BinaryOperator::StringConcat => {
+                state
+                    .dialect
+                    .concat(&left, &right, state.options, state.context)
+                    .unwrap_or_else(|| Evaluation::unknown(description.returns.clone()))
+            }
+            _ => Evaluation::unknown(description.returns.clone()),
+        };
+        return Ok(evaluation.with_type(description.returns));
+    }
+    match description.function {
+        Some(function) => function_value(state.context, &function, &[left, right]),
+        None => Ok(Evaluation::unknown(description.returns)),
+    }
+}
+
+fn bind_arguments<Handle>(
+    values: Vec<Evaluation<Handle>>,
+    parameters: Option<Vec<CallArgument<Handle>>>,
+    arguments: &[FunctionArg],
+) -> Option<Vec<Evaluation<Handle>>> {
+    let Some(parameters) = parameters else {
+        return arguments
+            .iter()
+            .all(|argument| matches!(argument, FunctionArg::Unnamed(_)))
+            .then_some(values);
+    };
+    let mut written: Vec<_> = values.into_iter().map(Some).collect();
+    let bound = parameters
+        .into_iter()
+        .map(|parameter| {
+            match parameter {
+                CallArgument::Written(index) => written.get_mut(index)?.take(),
+                CallArgument::Default(value) => Some(value),
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    written.iter().all(Option::is_none).then_some(bound)
+}
+
+fn function_value<C: Context>(
+    context: &mut C,
+    function: &C::Function,
+    arguments: &[Evaluation<C::Type>],
+) -> Result<Evaluation<C::Type>, C::Error> {
+    let Some(callee) = context.function(function)? else {
+        return Ok(Evaluation::unknown(None));
+    };
+    functions::resolved_callees(context, core::slice::from_ref(&callee), arguments, false)
+}
+
+fn conditional<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    tested: Option<&Expr>,
+    conditions: &[sqlparser::ast::CaseWhen],
+    default: Option<&Expr>,
+) -> Result<Option<Evaluation<C::Type>>, C::Error> {
+    let inputs: Vec<&Expr> =
+        default.into_iter().chain(conditions.iter().map(|branch| &branch.result)).collect();
+    let Some((target, results)) = common(state, crate::CommonTypeKind::Case, &inputs)? else {
+        let input = tested.or_else(|| conditions.first().map(|branch| &branch.condition));
+        return unresolved_operands(state, input);
+    };
+    let tested_expression = tested;
+    let tested = match tested {
+        Some(expression) => Some(forward(state, expression)?),
+        None => None,
+    };
+    let offset = usize::from(default.is_some());
+    let mut result = Evaluation::impossible(target.clone());
+    let mut reachable = true;
+    let mut raises = false;
+    for (branch, value) in conditions.iter().zip(results.iter().skip(offset)) {
+        let condition = forward(state, &branch.condition)?;
+        let condition = match &tested {
+            Some(tested) => {
+                let Some(resolution) = state.context.operator_coercions(&branch.condition)? else {
+                    return Ok(Some(Evaluation::unknown(None)));
+                };
+                operator(
+                    state,
+                    &resolution,
+                    tested.clone(),
+                    condition,
+                    tested_expression.map(|expression| (expression, &branch.condition)),
+                )?
+            }
+            None => crate::support::as_condition(condition, state.context),
+        };
+        raises |= condition.may_raise() || value.may_raise();
+        if reachable && condition.may_be_true() {
+            result = result.join(value);
+        }
+        reachable &= condition.may_be_false() || condition.may_be_null();
+    }
+    if let Some(default) = results.first().filter(|_| default.is_some()) {
+        raises |= default.may_raise();
+        if reachable {
+            result = result.join(default);
+        }
+    } else if reachable {
+        result = result.with_null(true);
+    }
+    Ok(Some(result.with_type(target).with_error(raises)))
+}
+
+fn quantified<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    expression: &Expr,
+    left: &Expr,
+    right: &Expr,
+    any: bool,
+) -> Result<Option<Evaluation<C::Type>>, C::Error> {
+    let Some(resolution) = state.context.quantified_coercions(expression)? else {
+        return unresolved_operands(state, [left, right]);
+    };
+    let left = forward(state, left)?;
+    let right = match &resolution.elements {
+        crate::QuantifiedElements::Whole => forward(state, right)?,
+        crate::QuantifiedElements::Constructor(conversions)
+        | crate::QuantifiedElements::PushedCast(conversions) => {
+            let mut constructor = crate::support::unnest(right);
+            if matches!(resolution.elements, crate::QuantifiedElements::PushedCast(_)) {
+                let Expr::Cast { expr, .. } = constructor else {
+                    return Ok(Some(Evaluation::unknown(None)));
+                };
+                constructor = crate::support::unnest(expr);
+            }
+            let Expr::Array(array) = constructor else {
+                return Ok(Some(Evaluation::unknown(None)));
+            };
+            if array.elem.len() != conversions.len() {
+                return Ok(Some(Evaluation::unknown(None)));
+            }
+            let mut elements = Vec::with_capacity(array.elem.len());
+            let mut raises = false;
+            let mut element_type = None;
+            for (expression, conversion) in array.elem.iter().zip(conversions) {
+                let value = forward(state, expression)?;
+                let value = operand(state.context, value, conversion.as_ref())?;
+                raises |= value.may_raise();
+                element_type = value.ty().cloned();
+                if value.is_always_null() {
+                    elements.push(None);
+                } else if let Some(value) = value.constant() {
+                    elements.push(Some(value.clone()));
+                } else {
+                    return Ok(Some(Evaluation::unknown(Type::Builtin(BuiltinType::Boolean))));
+                }
+            }
+            let array_type = element_type.and_then(|element| element.array(state.context));
+            Evaluation::known(
+                sql_values::postgres::PgValue::Array(sql_values::postgres::PgArray::new(elements)),
+                array_type,
+            )
+            .with_error(raises)
+        }
+    };
+    let right = operand(state.context, right, resolution.array.as_ref())?;
+    Ok(Some(compare_array(state, &resolution.comparison, &left, &right, any)?))
+}
+
+fn pattern_match<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    expression: &Expr,
+    subject: &Expr,
+    pattern: &Expr,
+    escape: Option<&Expr>,
+) -> Result<Option<Evaluation<C::Type>>, C::Error> {
+    let Some(resolution) = state.context.pattern_coercions(expression)? else {
+        return unresolved_operands(state, [subject, pattern].into_iter().chain(escape));
+    };
+    let subject = forward(state, subject)?;
+    let subject = operand(state.context, subject, resolution.subject.as_ref())?;
+    let pattern = forward(state, pattern)?;
+    let pattern = operand(state.context, pattern, resolution.pattern.as_ref())?;
+    let pattern = if let Some(function) = &resolution.escape_function {
+        if let Some(escape) = escape {
+            let value = forward(state, escape)?;
+            let escape = operand(state.context, value, resolution.escape.as_ref())?;
+            function_value(state.context, function, &[pattern, escape])?
+        } else {
+            function_value(state.context, function, &[pattern])?
+        }
+    } else if escape.is_some() || matches!(expression, Expr::SimilarTo { .. }) {
+        return Ok(Some(Evaluation::unknown(Type::Builtin(BuiltinType::Boolean))));
+    } else {
+        pattern
+    };
+    let values = [subject, pattern];
+    let Some(description) = state.context.operator(&resolution.operator)? else {
+        return Ok(Some(Evaluation::unknown(None)));
+    };
+    if let Some(function) = description.function {
+        return Ok(Some(function_value(state.context, &function, &values)?));
+    }
+    let raises = values.iter().any(Evaluation::may_raise);
+    if values.iter().any(Evaluation::is_always_null) {
+        return Ok(Some(Evaluation::null(description.returns).with_error(raises)));
+    }
+    let null = values.iter().any(Evaluation::may_be_null);
+    Ok(Some(Evaluation::new(description.returns, null, true, Values::Unlisted(Unlisted::any()))))
+}
+
+fn compare_array<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    comparison: &OperatorCoercions<C::Operator, C::Cast, C::Type>,
+    left: &Evaluation<C::Type>,
+    right: &Evaluation<C::Type>,
+    any: bool,
+) -> Result<Evaluation<C::Type>, C::Error> {
+    let element_type = right.ty().and_then(|identity| identity.element(state.context));
+    let mut outcomes = if right.may_be_null() { Outcomes::NULL } else { Outcomes::NONE };
+    let mut raises = left.may_raise() || right.may_raise();
+    let Values::Listed(arrays) = right.values() else {
+        let element =
+            Evaluation::unknown(element_type).with_error(false).with_collation(right.collation());
+        let compared = operator(state, comparison, left.clone(), element, None)?;
+        return Ok(Evaluation::condition(Outcomes::ANY, raises || compared.may_raise()));
+    };
+    for value in arrays {
+        let sql_values::postgres::PgValue::Array(array) = value else {
+            return Ok(Evaluation::unknown(Type::Builtin(BuiltinType::Boolean)));
+        };
+        let mut reading = if any { Outcomes::FALSE } else { Outcomes::TRUE };
+        for element in array.elements() {
+            let value = match element {
+                Some(value) => Evaluation::known(value.clone(), element_type.clone()),
+                None => Evaluation::null(element_type.clone()),
+            };
+            let compared = operator(state, comparison, left.clone(), value, None)?;
+            raises |= compared.may_raise();
+            reading = if any {
+                crate::support::or_outcomes(reading, compared.outcomes())
+            } else {
+                crate::support::and_outcomes(reading, compared.outcomes())
+            };
+        }
+        outcomes = outcomes.union(reading);
+    }
+    Ok(Evaluation::condition(outcomes, raises))
+}
+
+fn membership<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    expression: &Expr,
+    tested: &Expr,
+    list: &[Expr],
+    negated: bool,
+) -> Result<Option<Evaluation<C::Type>>, C::Error> {
+    let Some(resolution) = state.context.membership_coercions(expression)? else {
+        return unresolved_operands(state, core::iter::once(tested).chain(list.first()));
+    };
+    if resolution.elements.len() != list.len() {
+        return Ok(Some(Evaluation::unknown(Type::Builtin(BuiltinType::Boolean))));
+    }
+    let value = forward(state, tested)?;
+    let mut outcomes = if negated { Outcomes::TRUE } else { Outcomes::FALSE };
+    let mut raises = value.may_raise();
+    let mut array_values = Vec::new();
+    for (expression, member) in list.iter().zip(&resolution.elements) {
+        let member_value = forward(state, expression)?;
+        match member {
+            MembershipElement::Comparison(comparison) => {
+                let compared = operator(
+                    state,
+                    comparison,
+                    value.clone(),
+                    member_value,
+                    Some((tested, expression)),
+                )?;
+                raises |= compared.may_raise();
+                outcomes = if negated {
+                    crate::support::and_outcomes(outcomes, compared.outcomes())
+                } else {
+                    crate::support::or_outcomes(outcomes, compared.outcomes())
+                };
+            }
+            MembershipElement::Array(conversion) => {
+                array_values.push(operand(state.context, member_value, conversion.as_ref())?);
+            }
+        }
+    }
+    if let Some(array) = &resolution.array {
+        let array_type = array_values
+            .first()
+            .and_then(|value| value.ty())
+            .and_then(|element| element.array(state.context));
+        let constructed = construct_array(&array_values, array_type);
+        let converted = operand(state.context, constructed, array.array.as_ref())?;
+        let compared = compare_array(state, &array.comparison, &value, &converted, !negated)?;
+        raises |= compared.may_raise();
+        outcomes = if negated {
+            crate::support::and_outcomes(outcomes, compared.outcomes())
+        } else {
+            crate::support::or_outcomes(outcomes, compared.outcomes())
+        };
+    } else if !array_values.is_empty() {
+        return Ok(Some(Evaluation::unknown(Type::Builtin(BuiltinType::Boolean))));
+    }
+    Ok(Some(Evaluation::condition(outcomes, raises)))
+}
+
+fn construct_array<Handle: Clone + Ord + core::fmt::Debug>(
+    values: &[Evaluation<Handle>],
+    target: Option<Type<Handle>>,
+) -> Evaluation<Handle> {
+    let raises = values.iter().any(Evaluation::may_raise);
+    let mut elements = Vec::with_capacity(values.len());
+    for value in values {
+        if value.always_raises() {
+            return Evaluation::raising(target);
+        }
+        if value.is_always_null() {
+            elements.push(None);
+        } else if let Some(value) = value.constant() {
+            elements.push(Some(value.clone()));
+        } else {
+            return Evaluation::unknown(target).with_null(false).with_error(raises);
+        }
+    }
+    Evaluation::known(
+        sql_values::postgres::PgValue::Array(sql_values::postgres::PgArray::new(elements)),
+        target,
+    )
+    .with_error(raises)
+}

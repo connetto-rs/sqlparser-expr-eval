@@ -236,8 +236,212 @@ pub trait Context {
     type Reference: Clone + Ord + Debug;
     /// The identity of a catalog type.
     type Type: Clone + Ord + Debug;
+    /// The identity of a catalog operator.
+    type Operator: Clone + Ord + Debug;
+    /// The identity of a catalog function.
+    type Function: Clone + Ord + Debug;
+    /// The identity of a catalog cast.
+    type Cast: Clone + Ord + Debug;
+    /// The identity of a btree operator family.
+    type OperatorFamily: Clone + Ord + Debug;
     /// The error resolution may raise.
     type Error;
+
+    /// Whether catalog resolution replaces built-in inference.
+    fn has_catalog(&self) -> bool {
+        false
+    }
+
+    /// Describes a catalog operator.
+    ///
+    /// # Errors
+    /// Returns the catalog's lookup error.
+    #[expect(clippy::type_complexity, reason = "catalog identities have distinct handle kinds")]
+    fn operator(
+        &mut self,
+        handle: &Self::Operator,
+    ) -> Result<
+        Option<
+            crate::OperatorDescription<
+                Self::Operator,
+                Self::Function,
+                Self::OperatorFamily,
+                Self::Type,
+            >,
+        >,
+        Self::Error,
+    > {
+        let _ = handle;
+        Ok(None)
+    }
+
+    /// Describes a catalog function.
+    ///
+    /// # Errors
+    /// Returns the catalog's lookup error.
+    fn function(
+        &mut self,
+        handle: &Self::Function,
+    ) -> Result<Option<Callee<Self::Type>>, Self::Error> {
+        let _ = handle;
+        Ok(None)
+    }
+
+    /// Describes a catalog cast.
+    ///
+    /// # Errors
+    /// Returns the catalog's lookup or type modifier error.
+    fn cast(
+        &mut self,
+        handle: &Self::Cast,
+        typmod: Option<i32>,
+    ) -> Result<Option<crate::CastDescription<Self::Function>>, Self::Error> {
+        let _ = (handle, typmod);
+        Ok(None)
+    }
+
+    /// Resolves a written cast at its original occurrence.
+    ///
+    /// # Errors
+    /// Returns the catalog's resolution error.
+    #[expect(clippy::type_complexity, reason = "conversions preserve catalog handle kinds")]
+    fn explicit_cast(
+        &mut self,
+        cast: &Expr,
+        source: &Type<Self::Type>,
+    ) -> Result<Option<crate::Coercion<Self::Cast, Self::Type>>, Self::Error> {
+        let _ = (cast, source);
+        Ok(None)
+    }
+
+    /// Resolves an operator at its original occurrence, including the equality
+    /// selected by `NULLIF`.
+    ///
+    /// Backward inference requires a modeled built-in and value-preserving
+    /// conversions.
+    ///
+    /// # Errors
+    /// Returns the catalog's resolution error.
+    #[expect(
+        clippy::type_complexity,
+        reason = "resolution preserves distinct catalog handle kinds"
+    )]
+    fn operator_coercions(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<crate::OperatorCoercions<Self::Operator, Self::Cast, Self::Type>>, Self::Error>
+    {
+        let _ = expression;
+        Ok(None)
+    }
+
+    /// Resolves a function call at its original occurrence.
+    ///
+    /// # Errors
+    /// Returns the catalog's resolution error.
+    #[expect(
+        clippy::type_complexity,
+        reason = "resolution preserves distinct catalog handle kinds"
+    )]
+    fn call_resolution(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<crate::CallResolution<Self::Function, Self::Cast, Self::Type>>, Self::Error>
+    {
+        let _ = expression;
+        Ok(None)
+    }
+
+    /// Resolves a membership list at its original occurrence.
+    ///
+    /// # Errors
+    /// Returns the catalog's resolution error.
+    #[expect(
+        clippy::type_complexity,
+        reason = "resolution preserves distinct catalog handle kinds"
+    )]
+    fn membership_coercions(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<
+        Option<crate::MembershipCoercions<Self::Operator, Self::Cast, Self::Type>>,
+        Self::Error,
+    > {
+        let _ = expression;
+        Ok(None)
+    }
+
+    /// Resolves a quantified comparison at its original occurrence.
+    ///
+    /// # Errors
+    /// Returns the catalog's resolution error.
+    #[expect(
+        clippy::type_complexity,
+        reason = "resolution preserves distinct catalog handle kinds"
+    )]
+    fn quantified_coercions(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<
+        Option<crate::QuantifiedCoercions<Self::Operator, Self::Cast, Self::Type>>,
+        Self::Error,
+    > {
+        let _ = expression;
+        Ok(None)
+    }
+
+    /// Resolves a range comparison at its original occurrence.
+    ///
+    /// # Errors
+    /// Returns the catalog's resolution error.
+    #[expect(
+        clippy::type_complexity,
+        reason = "resolution preserves distinct catalog handle kinds"
+    )]
+    fn range_coercions(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<crate::RangeCoercions<Self::Operator, Self::Cast, Self::Type>>, Self::Error>
+    {
+        let _ = expression;
+        Ok(None)
+    }
+
+    /// Resolves a pattern match at its original occurrence.
+    ///
+    /// # Errors
+    /// Returns the catalog's resolution error.
+    #[expect(
+        clippy::type_complexity,
+        reason = "resolution preserves distinct catalog handle kinds"
+    )]
+    fn pattern_coercions(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<
+        Option<crate::PatternCoercions<Self::Operator, Self::Function, Self::Cast, Self::Type>>,
+        Self::Error,
+    > {
+        let _ = expression;
+        Ok(None)
+    }
+
+    /// Resolves a construct's common type in supplied input order.
+    ///
+    /// # Errors
+    /// Returns the catalog's resolution error.
+    #[expect(
+        clippy::type_complexity,
+        reason = "resolution preserves distinct catalog handle kinds"
+    )]
+    fn common_type(
+        &mut self,
+        kind: crate::CommonTypeKind,
+        inputs: &[&Expr],
+    ) -> Result<Option<crate::CommonType<Self::Cast, Self::Type>>, Self::Error> {
+        let _ = (kind, inputs);
+        Ok(None)
+    }
 
     /// Resolves an identifier, a compound identifier or a positional
     /// parameter, `None` when the scope holds no such name.
@@ -420,6 +624,10 @@ mod tests {
     impl Context for Minimal {
         type Reference = &'static str;
         type Type = Infallible;
+        type Operator = Infallible;
+        type Function = Infallible;
+        type Cast = Infallible;
+        type OperatorFamily = Infallible;
         type Error = Infallible;
 
         fn reference(
@@ -551,6 +759,10 @@ mod tests {
     impl Context for Checking {
         type Reference = &'static str;
         type Type = ();
+        type Operator = Infallible;
+        type Function = Infallible;
+        type Cast = Infallible;
+        type OperatorFamily = Infallible;
         type Error = Infallible;
 
         fn reference(

@@ -28,6 +28,10 @@ struct Teams;
 impl Context for Teams {
     type Type = core::convert::Infallible;
     type Reference = &'static str;
+    type Operator = core::convert::Infallible;
+    type Function = core::convert::Infallible;
+    type Cast = core::convert::Infallible;
+    type OperatorFamily = core::convert::Infallible;
     type Error = core::convert::Infallible;
 
     fn reference(&mut self, expression: &Expr) -> Result<Option<Resolved<&'static str>>, Self::Error> {
@@ -212,6 +216,10 @@ struct Empty;
 impl Context for Empty {
     type Type = core::convert::Infallible;
     type Reference = ();
+    type Operator = core::convert::Infallible;
+    type Function = core::convert::Infallible;
+    type Cast = core::convert::Infallible;
+    type OperatorFamily = core::convert::Infallible;
     type Error = sqlparser::parser::ParserError;
     fn reference(&mut self, _expression: &Expr) -> Result<Option<Resolved<()>>, Self::Error> {
         Ok(None)

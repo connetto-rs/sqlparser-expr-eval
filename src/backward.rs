@@ -2,7 +2,6 @@
 //! take an outcome.
 
 use alloc::{
-    boxed::Box,
     collections::{BTreeMap, BTreeSet},
     vec::Vec,
 };
@@ -61,6 +60,61 @@ pub fn implied<D: EvalDialect, C: Context>(
         guarantees,
         &Cell::new(forward::PATH_BUDGET),
     )
+}
+
+/// Narrows borrowed comparison operands under the selected operator.
+///
+/// Without a plan, a catalog-free context uses equality. A catalog context
+/// contributes no guarantees.
+///
+/// # Errors
+///
+/// Returns the context's operand, operator or coercion error.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "borrowed operands and their selected plan accompany the inference environment"
+)]
+pub fn implied_comparison<D: EvalDialect, C: Context>(
+    left: &Expr,
+    right: &Expr,
+    plan: Option<&crate::OperatorCoercions<C::Operator, C::Cast, C::Type>>,
+    outcomes: Outcomes,
+    dialect: &D,
+    options: &D::Options,
+    context: &mut C,
+    guarantees: &Guarantees<C::Reference, C::Type>,
+) -> Result<Guarantees<C::Reference, C::Type>, C::Error> {
+    if outcomes.is_empty() {
+        return Ok(Guarantees::impossible());
+    }
+    let evaluation =
+        forward::evaluate_comparison(left, right, plan, dialect, options, context, guarantees)?;
+    let operator = match plan {
+        Some(plan) => {
+            crate::resolution::preserving_operator(context, plan)?.as_ref().and_then(CmpOp::of)
+        }
+        None if !context.has_catalog() => Some(CmpOp::Eq),
+        None => None,
+    };
+    let Some(operator) = operator else { return Ok(guarantees.clone()) };
+    if evaluation.is_uninformative() {
+        return Ok(guarantees.clone());
+    }
+    let budget = Cell::new(forward::PATH_BUDGET);
+    let mut base = guarantees.clone();
+    let mut state =
+        State { dialect, options, context, guarantees: &mut base, budget: &budget, depth: 0 };
+    let mut branches = [None, None, None];
+    for (slot, outcome) in branches.iter_mut().zip(singles(outcomes)) {
+        if let Some(outcome) = outcome
+            && !support::prune(&evaluation, outcome, state.context).outcomes().is_empty()
+        {
+            *slot = Some(branch(&mut state, |state| {
+                comparison(state, left, right, operator, outcome)
+            })?);
+        }
+    }
+    Ok(merged(branches.into_iter().flatten()))
 }
 
 /// [`implied`] drawing on the path budget of an enclosing pass.
@@ -361,6 +415,9 @@ fn single_node<D: EvalDialect, C: Context>(
     evaluation: &Evaluation<C::Type>,
     outcomes: Outcomes,
 ) -> Result<(), C::Error> {
+    if !crate::resolution::narrowing_safe(state.context, expression)? {
+        return Ok(());
+    }
     // A nothing-known reading narrows nothing, save the structural `coalesce`
     // rule.
     let coalesce = matches!(
@@ -656,18 +713,34 @@ fn between<D: EvalDialect, C: Context>(
     negated: bool,
     outcomes: Outcomes,
 ) -> Result<(), C::Error> {
-    let low_holds = Expr::BinaryOp {
-        left: Box::new(low.clone()),
-        op: BinaryOperator::LtEq,
-        right: Box::new(value.clone()),
-    };
-    let high_holds = Expr::BinaryOp {
-        left: Box::new(value.clone()),
-        op: BinaryOperator::LtEq,
-        right: Box::new(high.clone()),
-    };
     let outcomes = if negated { outcomes.negated() } else { outcomes };
-    and_or(state, &[&low_holds, &high_holds], true, outcomes)
+    if outcomes.truth {
+        comparison(state, low, value, CmpOp::Less { strict: false }, Outcomes::TRUE)?;
+        return comparison(state, value, high, CmpOp::Less { strict: false }, Outcomes::TRUE);
+    }
+    let alternatives: &[(Outcomes, Outcomes)] = if outcomes.falsity {
+        &[(Outcomes::FALSE, Outcomes::ANY), (Outcomes::ANY, Outcomes::FALSE)]
+    } else {
+        &[
+            (Outcomes::NULL, Outcomes::TRUE),
+            (Outcomes::TRUE, Outcomes::NULL),
+            (Outcomes::NULL, Outcomes::NULL),
+        ]
+    };
+    let mut branches = Vec::with_capacity(alternatives.len());
+    for &(low_outcome, high_outcome) in alternatives {
+        branches.push(branch(state, |state| {
+            if low_outcome != Outcomes::ANY {
+                comparison(state, low, value, CmpOp::Less { strict: false }, low_outcome)?;
+            }
+            if high_outcome != Outcomes::ANY {
+                comparison(state, value, high, CmpOp::Less { strict: false }, high_outcome)?;
+            }
+            Ok(())
+        })?);
+    }
+    merge(state, branches);
+    Ok(())
 }
 
 /// The inputs of `value IN target` taking one outcome.
@@ -5971,6 +6044,10 @@ mod tests {
     impl Context for RemappedText {
         type Type = core::convert::Infallible;
         type Reference = String;
+        type Operator = core::convert::Infallible;
+        type Function = core::convert::Infallible;
+        type Cast = core::convert::Infallible;
+        type OperatorFamily = core::convert::Infallible;
         type Error = core::convert::Infallible;
 
         fn reference(
@@ -6224,6 +6301,10 @@ mod tests {
     impl Context for CatalogColumn {
         type Reference = &'static str;
         type Type = u32;
+        type Operator = core::convert::Infallible;
+        type Function = core::convert::Infallible;
+        type Cast = core::convert::Infallible;
+        type OperatorFamily = core::convert::Infallible;
         type Error = core::convert::Infallible;
 
         fn reference(

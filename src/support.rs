@@ -19,6 +19,21 @@ use super::{
     scalar::{ScalarType, Type},
 };
 
+/// The numeric literal and sign under a chain of minuses.
+pub(crate) fn signed_number(expression: &Expr, mut negated: bool) -> Option<(&str, bool)> {
+    let mut node = unnest(expression);
+    while let Expr::UnaryOp { op: sqlparser::ast::UnaryOperator::Minus, expr } = node {
+        negated = !negated;
+        node = unnest(expr);
+    }
+    match node {
+        Expr::Value(ValueWithSpan { value: Value::Number(number, _), .. }) => {
+            Some((number, negated))
+        }
+        _ => None,
+    }
+}
+
 /// Whether the expression is one the context could resolve: an identifier, a
 /// compound identifier or a positional parameter.
 #[must_use]
@@ -99,6 +114,9 @@ fn stable_node<'a, D: EvalDialect, C: Context>(
     depth: Option<u32>,
     operands: &mut impl Extend<&'a Expr>,
 ) -> Result<bool, C::Error> {
+    if crate::resolution_effects::volatility(walk.context, node)? > Volatility::Stable {
+        return Ok(false);
+    }
     if is_reference(node) {
         // A positional parameter is no column, so a subquery never hides
         // one, and one the context leaves unbound holds one value per
@@ -119,6 +137,11 @@ fn stable_node<'a, D: EvalDialect, C: Context>(
         depth.map_or(Ok(true), |depth| stable_query(walk, subquery, depth))
     };
     Ok(match node {
+        Expr::Function(call) if walk.context.has_catalog() => {
+            let arguments = plain_arguments(call);
+            operands.extend(arguments.into_iter().flatten().filter_map(argument_expression));
+            arguments.is_some()
+        }
         Expr::Function(call)
             if simple_name(&call.name)
                 .is_some_and(|name| walk.dialect.named_call_is_immutable(&name, walk.options)) =>
@@ -312,10 +335,18 @@ pub(crate) fn fixed<C: Context>(
     // recursion.
     let mut stack = vec![expression];
     while let Some(node) = stack.pop() {
+        if crate::resolution_effects::volatility(context, node)? > most_volatile {
+            return Ok(false);
+        }
         if excluded(context, node)? {
             return Ok(false);
         }
         let fixed = match node {
+            Expr::Function(call) if context.has_catalog() => {
+                let arguments = plain_arguments(call);
+                stack.extend(arguments.into_iter().flatten().filter_map(argument_expression));
+                arguments.is_some()
+            }
             Expr::Function(call) => {
                 push_call_arguments(context, &mut stack, call, |callee| {
                     callee.volatility <= most_volatile
@@ -406,7 +437,7 @@ fn push_call_arguments<'a, C: Context>(
 /// The arguments of `call` when it is a plain call, one with no window,
 /// filter, ordered set, parameters, `DISTINCT` or argument clause, whose
 /// every argument is an expression.
-fn plain_arguments(call: &Function) -> Option<&[FunctionArg]> {
+pub(crate) fn plain_arguments(call: &Function) -> Option<&[FunctionArg]> {
     let arguments = match &call.args {
         FunctionArguments::None => &[][..],
         FunctionArguments::List(list)
@@ -900,6 +931,10 @@ mod tests {
     impl Context for FailingCallees {
         type Reference = String;
         type Type = core::convert::Infallible;
+        type Operator = core::convert::Infallible;
+        type Function = core::convert::Infallible;
+        type Cast = core::convert::Infallible;
+        type OperatorFamily = core::convert::Infallible;
         type Error = String;
 
         fn reference(

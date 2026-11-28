@@ -31,14 +31,12 @@ pub(super) fn call<D: EvalDialect, C: Context>(
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let arguments = support::call_arguments(function);
     let mut argument_evaluations: Vec<Evaluation<C::Type>> = Vec::new();
-    let mut error = false;
     for argument in &arguments {
         let Some(argument) = argument else {
             argument_evaluations.push(Evaluation::impossible(None));
             continue;
         };
         let evaluation = forward(state, argument)?;
-        error |= evaluation.may_raise();
         argument_evaluations.push(evaluation);
     }
     // A keyword the parser reads as a call without an argument list, such as
@@ -52,12 +50,22 @@ pub(super) fn call<D: EvalDialect, C: Context>(
         return Ok(evaluation);
     }
     let callees = state.context.callees(function)?;
+    resolved_callees(state.context, &callees, &argument_evaluations, function.over.is_some())
+}
+
+pub(super) fn resolved_callees<C: Context>(
+    context: &mut C,
+    callees: &[Callee<C::Type>],
+    argument_evaluations: &[Evaluation<C::Type>],
+    window: bool,
+) -> Result<Evaluation<C::Type>, C::Error> {
+    let error = argument_evaluations.iter().any(Evaluation::may_raise);
     // A call no known function answers may name none at all.
     if callees.is_empty() {
         return Ok(Evaluation::unknown(None).with_error(true));
     }
     let returns = callees.first().and_then(|callee| callee.returns.clone());
-    if function.over.is_some()
+    if window
         || callees
             .iter()
             .any(|callee| matches!(callee.kind, CalleeKind::Aggregate | CalleeKind::Window))
@@ -72,8 +80,8 @@ pub(super) fn call<D: EvalDialect, C: Context>(
     // The result is forced `NULL` only when every callee the call may reach
     // answers `NULL` for the `NULL` input.
     let mut forced_null = true;
-    for callee in &callees {
-        let nulling = |test| nulling_argument(&callee.null_input, &argument_evaluations, test);
+    for callee in callees {
+        let nulling = |test| nulling_argument(&callee.null_input, argument_evaluations, test);
         forced_null &= nulling(Evaluation::is_always_null);
         null |= nulling(Evaluation::may_be_null)
             || callee.nulls_on_non_null_arguments(argument_evaluations.len());
@@ -92,40 +100,60 @@ pub(super) fn call<D: EvalDialect, C: Context>(
     let mut folded_error = false;
     // The values fold only when every callee is the same builtin.
     let first_builtin = callees.first().and_then(|callee| callee.builtin);
-    if function.over.is_none()
+    if !window
         && first_builtin
             .is_some_and(|first| callees.iter().all(|callee| callee.builtin == Some(first)))
         && let Some(builtin) = first_builtin
         && let Some(folded) =
-            fold_builtin(builtin, &argument_evaluations, evaluation.ty().cloned(), state.context)
+            fold_builtin(builtin, argument_evaluations, evaluation.ty().cloned(), context)
     {
         folded_error = folded.may_raise();
         evaluation = folded.with_error(error || folded_error);
     }
-    // The call may reach any callee, so the answer joins each callee's
-    // refined reading, unrefined for a callee the context reads no body of.
-    let mut refinements: Vec<Evaluation<C::Type>> = Vec::with_capacity(callees.len());
-    for callee in &callees {
-        let mut refined = evaluation.clone();
-        let mut raises = callee_raises(callee, folded_error);
-        if let Some(body) = state.context.evaluate_body(callee, &argument_evaluations)? {
-            // The arguments raise before the body runs, and a `NULL` argument
-            // the callee is strict in answers `NULL` without running it.
-            let null = body.may_be_null()
-                || nulling_argument(
-                    &callee.null_input,
-                    &argument_evaluations,
-                    Evaluation::may_be_null,
-                );
-            raises &= body.may_raise();
-            refined = refined.meet(&body).with_null(null);
-        }
-        refinements.push(refined.with_error(error || raises));
+    if let [callee] = callees {
+        return refine_callee(
+            context,
+            callee,
+            argument_evaluations,
+            evaluation,
+            error,
+            folded_error,
+        );
     }
-    Ok(refinements
-        .into_iter()
-        .reduce(|joined, refined| joined.join(&refined))
-        .unwrap_or(evaluation))
+    let mut refinements: Option<Evaluation<C::Type>> = None;
+    for callee in callees {
+        let refined = refine_callee(
+            context,
+            callee,
+            argument_evaluations,
+            evaluation.clone(),
+            error,
+            folded_error,
+        )?;
+        refinements = Some(match refinements {
+            Some(joined) => joined.join(&refined),
+            None => refined,
+        });
+    }
+    Ok(refinements.unwrap_or(evaluation))
+}
+
+fn refine_callee<C: Context>(
+    context: &mut C,
+    callee: &Callee<C::Type>,
+    arguments: &[Evaluation<C::Type>],
+    mut evaluation: Evaluation<C::Type>,
+    argument_error: bool,
+    folded_error: bool,
+) -> Result<Evaluation<C::Type>, C::Error> {
+    let mut raises = callee_raises(callee, folded_error);
+    if let Some(body) = context.evaluate_body(callee, arguments)? {
+        let null = body.may_be_null()
+            || nulling_argument(&callee.null_input, arguments, Evaluation::may_be_null);
+        raises &= body.may_raise();
+        evaluation = evaluation.meet(&body).with_null(null);
+    }
+    Ok(evaluation.with_error(argument_error || raises))
 }
 
 /// Whether running `callee` may raise, a builtin only where its fold does.
@@ -147,7 +175,7 @@ fn nulling_argument<Handle: Clone + Ord + Debug>(
 
 /// The folds of the builtins the core recognises, `None` where the values
 /// stay unknown.
-fn fold_builtin<C: Context>(
+pub(super) fn fold_builtin<C: Context>(
     builtin: Builtin,
     arguments: &[Evaluation<C::Type>],
     returns: Option<Type<C::Type>>,

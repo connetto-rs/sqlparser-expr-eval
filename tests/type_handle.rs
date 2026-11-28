@@ -26,6 +26,10 @@ struct Catalog {
 impl Context for Catalog {
     type Reference = String;
     type Type = Handle;
+    type Operator = Infallible;
+    type Function = Infallible;
+    type Cast = Infallible;
+    type OperatorFamily = Infallible;
     type Error = Infallible;
 
     fn reference(&mut self, _: &Expr) -> Result<Option<Resolved<String, Handle>>, Infallible> {

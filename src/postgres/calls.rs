@@ -201,6 +201,9 @@ fn resolved_type<C: Context>(
     argument_evaluations: &[Evaluation<C::Type>],
     context: &C,
 ) -> Option<(Option<Type<C::Type>>, bool)> {
+    if context.has_catalog() {
+        return None;
+    }
     let mut resolved = None;
     let mut unsure = false;
     let mut collation = None;
@@ -330,7 +333,7 @@ fn nullif<C: Context>(
 
 /// `GREATEST` and `LEAST`: the extremum of the constant arguments when all
 /// are known, the union of the non-`NULL` arguments' values otherwise.
-fn extremum<C: Context>(
+pub(crate) fn extremum<C: Context>(
     least: bool,
     argument_evaluations: &[Evaluation<C::Type>],
     ty: Option<Type<C::Type>>,
