@@ -524,11 +524,11 @@ pub(super) fn in_target<D: EvalDialect, C: Context>(
     negated: bool,
 ) -> Result<Evaluation, C::Error> {
     if let InTarget::Subquery(subquery) = target
-        && let Expr::Tuple(fields) = support::unnest(expr)
+        && let Some(fields) = support::row_fields(state.dialect, state.options, expr)
     {
         // `NOT IN` is `<> ALL`.
         let op = if negated { BinaryOperator::NotEq } else { BinaryOperator::Eq };
-        return row_subquery(state, fields, &op, subquery, !negated);
+        return row_subquery(state, &fields, &op, subquery, !negated);
     }
     let value = forward(state, expr)?;
     if value.is_impossible() {
@@ -569,7 +569,7 @@ pub(super) fn in_target<D: EvalDialect, C: Context>(
         }
         InTarget::Subquery(subquery) => {
             let SubqueryOperand { compared: cmp, rows, .. } =
-                match subquery_comparison(state, value, &BinaryOperator::Eq, subquery)? {
+                match subquery_comparison(state, value, &BinaryOperator::Eq, subquery, expr)? {
                     Ok(operand) => operand,
                     Err(unknown) => return Ok(unknown),
                 };
@@ -684,10 +684,10 @@ pub(super) fn any_all<D: EvalDialect, C: Context>(
     right: &Expr,
     is_any: bool,
 ) -> Result<Evaluation, C::Error> {
-    if let (Expr::Tuple(fields), Expr::Subquery(subquery)) =
-        (support::unnest(left), support::unnest(right))
+    if let Expr::Subquery(subquery) = support::unnest(right)
+        && let Some(fields) = support::row_fields(state.dialect, state.options, left)
     {
-        return row_subquery(state, fields, op, subquery, is_any);
+        return row_subquery(state, &fields, op, subquery, is_any);
     }
     value_any_all(state, left, op, right, is_any)
 }
@@ -709,7 +709,7 @@ fn value_any_all<D: EvalDialect, C: Context>(
     let (cmp, members, error) = match support::unnest(right) {
         Expr::Subquery(subquery) => {
             let SubqueryOperand { compared: cmp, column, rows } =
-                match subquery_comparison(state, value, op, subquery)? {
+                match subquery_comparison(state, value, op, subquery, left)? {
                     Ok(operand) => operand,
                     Err(unknown) => return Ok(unknown),
                 };
@@ -980,17 +980,20 @@ struct SubqueryOperand {
     rows: Rows,
 }
 
-/// `value` compared by `op` with a subquery's only column. `Err` holds the
-/// whole condition when the subquery projects no known column or more than
-/// one.
+/// `value`, the reading of `operand`, compared by `op` with a subquery's
+/// only column. `Err` holds the whole condition when the subquery projects
+/// no known column or a number of them other than one.
 fn subquery_comparison<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     value: Evaluation,
     op: &BinaryOperator,
     subquery: &Query,
+    operand: &Expr,
 ) -> Result<Result<SubqueryOperand, Evaluation>, C::Error> {
     let qe = state.context.query(subquery, state.guarantees)?;
-    let Some(columns) = qe.columns else {
+    // A `ROW(...)` call the dialect does not read may be a row of any width.
+    let columns = qe.columns.filter(|columns| columns.len() == 1 || !support::is_row_call(operand));
+    let Some(columns) = columns else {
         let error = value.may_raise() || qe.error;
         let unknown = Values::Unlisted(Unlisted::any());
         return Ok(Err(Evaluation::new(ScalarType::Boolean, true, error, unknown)));
@@ -1008,7 +1011,7 @@ fn subquery_comparison<D: EvalDialect, C: Context>(
 /// each field compared with the query's column in its position.
 fn row_subquery<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
-    fields: &[Expr],
+    fields: &[&Expr],
     op: &BinaryOperator,
     subquery: &Query,
     is_any: bool,
@@ -1895,6 +1898,40 @@ mod tests {
         let boolean = Evaluation::known(PgValue::Boolean(true), ScalarType::Boolean);
         let context = row_context(Rows::ONE, vec![int_not_null(), boolean]);
         assert!(read(context, "(o, k) IN (SELECT * FROM t)").may_raise());
+    }
+
+    /// PostgreSQL's `ROW(...)` is a row constructor, one field included,
+    /// while a quoted `"row"` names a function.
+    #[test]
+    fn a_row_keyword_call_against_a_subquery_reads_as_a_row() {
+        let rows = Rows { none: true, one: true, many: true };
+        let two = || row_context(rows, vec![int_not_null(), int_not_null()]);
+        for condition in ["ROW(o, k) IN (SELECT * FROM t)", "ROW(o, k) <> ALL (SELECT * FROM t)"] {
+            let evaluation = read(two(), condition);
+            assert!(evaluation.may_be_true() && evaluation.may_be_false(), "{condition}");
+            assert!(!evaluation.may_be_null() && !evaluation.may_raise(), "{condition}");
+        }
+        let one = read(row_context(rows, vec![int_not_null()]), "ROW(o) IN (SELECT * FROM t)");
+        assert!(!one.may_be_null() && !one.may_raise());
+        let constants = row_context(Rows::ONE, vec![int(1), int(2)]);
+        assert!(read(constants, "ROW(1, NULL) IN (SELECT * FROM t)").is_always_null());
+        assert!(read(two(), "\"row\"(o, k) IN (SELECT * FROM t)").may_raise());
+    }
+
+    /// A dialect that does not read `ROW(...)` as a row keeps the call
+    /// unknown.
+    #[test]
+    fn a_row_keyword_call_stays_unknown_outside_postgres() {
+        let mut context = row_context(Rows::ONE, vec![int_not_null(), int_not_null()]);
+        let evaluation = crate::evaluate(
+            &parse("ROW(o, k) IN (SELECT * FROM t)"),
+            &sqlparser::dialect::GenericDialect {},
+            &(),
+            &mut context,
+            &crate::Guarantees::new(),
+        )
+        .expect("the context resolves");
+        assert!(evaluation.may_raise() && evaluation.may_be_null());
     }
 
     /// `= ANY` over a row constructor reads the members and the raise.

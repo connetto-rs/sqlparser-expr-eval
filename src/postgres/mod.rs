@@ -213,6 +213,12 @@ impl EvalDialect for PostgreSqlDialect {
         let _ = options;
         true
     }
+
+    /// `ROW` is a keyword that no function may be named after.
+    fn row_keyword_constructs_rows(&self, options: &PostgreSqlOptions) -> bool {
+        let _ = options;
+        true
+    }
 }
 
 /// The text `||` reads a value as, which for a `boolean` is its text cast.

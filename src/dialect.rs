@@ -194,6 +194,13 @@ pub trait EvalDialect {
         let _ = options;
         false
     }
+
+    /// Whether an unquoted, unqualified call `ROW(...)` is a row constructor
+    /// of its arguments, as `(a, b)` is.
+    fn row_keyword_constructs_rows(&self, options: &Self::Options) -> bool {
+        let _ = options;
+        false
+    }
 }
 
 /// Implements [`EvalDialect`] with the default bodies and no settings on a
