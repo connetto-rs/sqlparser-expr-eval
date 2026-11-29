@@ -597,6 +597,7 @@ fn compare_array<D: EvalDialect, C: Context>(
         let compared = operator(state, comparison, left.clone(), element, None)?;
         return Ok(Evaluation::condition(Outcomes::ANY, raises || compared.may_raise()));
     };
+    let left = operand(state.context, left.clone(), comparison.left.as_ref())?;
     for value in arrays {
         let sql_values::postgres::PgValue::Array(array) = value else {
             return Ok(Evaluation::unknown(Type::Builtin(BuiltinType::Boolean)));
@@ -607,7 +608,8 @@ fn compare_array<D: EvalDialect, C: Context>(
                 Some(value) => Evaluation::known(value.clone(), element_type.clone()),
                 None => Evaluation::null(element_type.clone()),
             };
-            let compared = operator(state, comparison, left.clone(), value, None)?;
+            let value = operand(state.context, value, comparison.right.as_ref())?;
+            let compared = operator_values(state, comparison, left.clone(), value, None)?;
             raises |= compared.may_raise();
             reading = if any {
                 crate::support::or_outcomes(reading, compared.outcomes())
