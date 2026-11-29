@@ -89,8 +89,18 @@ pub(super) fn typed_string<C: Context>(
     }
 }
 
+#[inline(never)]
+pub(super) fn typed_literal<C: Context>(
+    context: &mut C,
+    typed: &TypedString,
+) -> Result<Evaluation<C::Type>, C::Error> {
+    let converted = typed_string(context, typed);
+    checked(context, &typed.data_type, converted)
+}
+
 /// The forward evaluation of a cast, asking the dialect for its reading of
 /// the cast.
+#[inline(never)]
 pub(super) fn cast<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     occurrence: &Expr,

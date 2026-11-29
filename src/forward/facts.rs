@@ -10,11 +10,13 @@ use crate::{Evaluation, Volatility};
 pub struct EvaluationSettings {
     /// The maximum number of correlated chain expansions.
     pub correlation_budget: u32,
+    /// Collects both peer-conditioned readings for every chain term.
+    pub chain_readings: bool,
 }
 
 impl Default for EvaluationSettings {
     fn default() -> Self {
-        Self { correlation_budget: super::PATH_BUDGET }
+        Self { correlation_budget: super::PATH_BUDGET, chain_readings: true }
     }
 }
 
@@ -50,10 +52,8 @@ pub struct NodeFacts<Handle> {
 }
 
 impl<Handle> NodeFacts<Handle> {
-    /// Maximum volatility of the original subtree, including coercions.
-    #[must_use]
-    pub const fn volatility(&self) -> Volatility {
-        self.volatility
+    pub(super) fn new(base: Evaluation<Handle>, volatility: Volatility) -> Self {
+        Self { base, term: None, volatility }
     }
 
     /// Reads the occurrence under the caller's guarantees.
@@ -67,22 +67,27 @@ impl<Handle> NodeFacts<Handle> {
     pub const fn term(&self) -> Option<&TermFacts<Handle>> {
         self.term.as_ref()
     }
+
+    /// Maximum volatility of the original subtree, including coercions.
+    #[must_use]
+    pub const fn volatility(&self) -> Volatility {
+        self.volatility
+    }
 }
 
 /// Address-keyed facts borrowing the expression whose occurrences they
 /// describe.
 #[derive(Debug)]
 pub struct ExpressionFacts<'expression, Handle> {
-    root: &'expression Expr,
+    occurrences: OccurrenceFacts<'expression, Handle>,
     evaluation: Evaluation<Handle>,
-    nodes: Vec<(usize, NodeFacts<Handle>)>,
 }
 
-impl<Handle> ExpressionFacts<'_, Handle> {
+impl<'expression, Handle> ExpressionFacts<'expression, Handle> {
     /// Returns the borrowed root.
     #[must_use]
     pub const fn expression(&self) -> &Expr {
-        self.root
+        self.occurrences.root
     }
 
     /// Returns the root's evaluation, including context-provided answers.
@@ -91,8 +96,35 @@ impl<Handle> ExpressionFacts<'_, Handle> {
         &self.evaluation
     }
 
+    /// Returns the occurrence table independently of the root evaluation.
+    #[must_use]
+    pub const fn occurrences(&self) -> &OccurrenceFacts<'expression, Handle> {
+        &self.occurrences
+    }
+
     /// Returns the occurrence's facts, or `None` for an unknown or foreign
     /// occurrence.
+    #[must_use]
+    pub fn get(&self, occurrence: &Expr) -> Option<&NodeFacts<Handle>> {
+        self.occurrences.get(occurrence)
+    }
+}
+
+/// Collected facts borrowing their original expression occurrences.
+#[derive(Debug)]
+pub struct OccurrenceFacts<'expression, Handle> {
+    root: &'expression Expr,
+    nodes: Vec<(usize, NodeFacts<Handle>)>,
+}
+
+impl<Handle> OccurrenceFacts<'_, Handle> {
+    /// Returns the original root whose occurrences the table describes.
+    #[must_use]
+    pub const fn expression(&self) -> &Expr {
+        self.root
+    }
+
+    /// Returns the occurrence's facts, or `None` when it has no collected fact.
     #[must_use]
     pub fn get(&self, occurrence: &Expr) -> Option<&NodeFacts<Handle>> {
         self.nodes
@@ -108,6 +140,7 @@ pub(super) struct Collector<Handle> {
     pub(super) terms: Vec<(usize, TermFacts<Handle>)>,
     pub(super) aliases: Vec<(usize, usize)>,
     pub(super) budget: u32,
+    pub(super) chain_readings: bool,
 }
 
 impl<Handle: Clone + Ord + Debug> Collector<Handle> {
@@ -157,6 +190,10 @@ impl<Handle: Clone + Ord + Debug> Collector<Handle> {
         root: &Expr,
         evaluation: Evaluation<Handle>,
     ) -> ExpressionFacts<'_, Handle> {
+        ExpressionFacts { evaluation, occurrences: self.finish_occurrences(root) }
+    }
+
+    pub(super) fn finish_occurrences(self, root: &Expr) -> OccurrenceFacts<'_, Handle> {
         let Self { mut nodes, terms, aliases, .. } = self;
         nodes.sort_unstable_by_key(|(address, _)| *address);
         nodes.dedup_by_key(|(address, _)| *address);
@@ -184,7 +221,7 @@ impl<Handle: Clone + Ord + Debug> Collector<Handle> {
             }
             true
         });
-        ExpressionFacts { root, evaluation, nodes }
+        OccurrenceFacts { root, nodes }
     }
 }
 

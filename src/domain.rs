@@ -5,7 +5,7 @@ use core::{cmp::Ordering, convert::Infallible, fmt::Debug, ops::Bound};
 
 use sql_values::postgres::{BuiltinType, PgNumeric, PgValue};
 
-use super::{Context, ScalarType, TextRules, Type, scalar::rounded_i64};
+use super::{Context, ScalarType, TextRules, Type};
 
 /// The most values a [`Values::Listed`] set holds before it widens into the
 /// [`Unlisted`] hull of its members.
@@ -273,12 +273,12 @@ fn integer_low(bound: &Bound<PgNumeric>) -> Option<i64> {
     match bound {
         Bound::Unbounded => None,
         Bound::Included(value) => {
-            let rounded = rounded_i64(value)?;
-            Some(if PgNumeric::from(rounded) < *value { rounded.checked_add(1)? } else { rounded })
+            let rounded = value.to_i64_rounded()?;
+            Some(if value.cmp_integer(rounded).is_gt() { rounded.checked_add(1)? } else { rounded })
         }
         Bound::Excluded(value) => {
-            let rounded = rounded_i64(value)?;
-            Some(if PgNumeric::from(rounded) <= *value { rounded.checked_add(1)? } else { rounded })
+            let rounded = value.to_i64_rounded()?;
+            Some(if value.cmp_integer(rounded).is_ge() { rounded.checked_add(1)? } else { rounded })
         }
     }
 }
@@ -289,14 +289,44 @@ fn integer_high(bound: &Bound<PgNumeric>) -> Option<i64> {
     match bound {
         Bound::Unbounded => None,
         Bound::Included(value) => {
-            let rounded = rounded_i64(value)?;
-            Some(if PgNumeric::from(rounded) > *value { rounded.checked_sub(1)? } else { rounded })
+            let rounded = value.to_i64_rounded()?;
+            Some(if value.cmp_integer(rounded).is_lt() { rounded.checked_sub(1)? } else { rounded })
         }
         Bound::Excluded(value) => {
-            let rounded = rounded_i64(value)?;
-            Some(if PgNumeric::from(rounded) >= *value { rounded.checked_sub(1)? } else { rounded })
+            let rounded = value.to_i64_rounded()?;
+            Some(if value.cmp_integer(rounded).is_le() { rounded.checked_sub(1)? } else { rounded })
         }
     }
+}
+
+fn integer_limits(
+    numbers: &mut Interval<PgNumeric>,
+    minimum: i64,
+    maximum: i64,
+) -> (Option<i64>, Option<i64>) {
+    let lower_clamped = match &numbers.low {
+        Bound::Unbounded => true,
+        Bound::Included(value) => value.cmp_integer(minimum).is_le(),
+        Bound::Excluded(value) => value.cmp_integer(minimum).is_lt(),
+    };
+    let low = if lower_clamped {
+        numbers.low = Bound::Included(PgNumeric::from(minimum));
+        Some(minimum)
+    } else {
+        integer_low(&numbers.low)
+    };
+    let upper_clamped = match &numbers.high {
+        Bound::Unbounded => true,
+        Bound::Included(value) => value.cmp_integer(maximum).is_ge(),
+        Bound::Excluded(value) => value.cmp_integer(maximum).is_gt(),
+    };
+    let high = if upper_clamped {
+        numbers.high = Bound::Included(PgNumeric::from(maximum));
+        Some(maximum)
+    } else {
+        integer_high(&numbers.high)
+    };
+    (low, high)
 }
 
 /// Which of true, false and `NULL` a condition may evaluate to.
@@ -591,8 +621,11 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
     /// The same outcomes read as type `ty`.
     #[must_use]
     pub fn with_type(mut self, ty: impl Into<Option<Type<Handle>>>) -> Self {
-        self.ty = ty.into();
-        self.normalise_builtin();
+        let ty = ty.into();
+        if self.ty != ty {
+            self.ty = ty;
+            self.normalise_builtin();
+        }
         self
     }
 
@@ -701,11 +734,7 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
             }
             ScalarType::Integer(integer) => {
                 let (min, max) = integer.range().into_inner();
-                unlisted.numbers = unlisted.numbers.meet(&Interval {
-                    low: Bound::Included(PgNumeric::from(min)),
-                    high: Bound::Included(PgNumeric::from(max)),
-                });
-                match (integer_low(&unlisted.numbers.low), integer_high(&unlisted.numbers.high)) {
+                match integer_limits(&mut unlisted.numbers, min, max) {
                     (Some(low), Some(high)) if low <= high => {
                         let count = i128::from(high) - i128::from(low) + 1;
                         if usize::try_from(count).is_ok_and(|count| count <= LISTED_LIMIT) {
@@ -964,6 +993,46 @@ mod tests {
         ]));
         assert!(mixed.numbers.is_unbounded());
         assert!(mixed.length.is_unbounded());
+    }
+
+    #[test]
+    fn integer_clamping_matches_interval_intersection() {
+        let mut bounds = vec![Bound::Unbounded];
+        for spelling in [
+            "-Infinity",
+            "-9223372036854775809",
+            "-3.5",
+            "0",
+            "3.5",
+            "32767",
+            "32768",
+            "2147483647",
+            "9223372036854775807",
+            "9223372036854775808",
+            "Infinity",
+            "NaN",
+        ] {
+            let value = num(spelling);
+            bounds.extend([Bound::Included(value.clone()), Bound::Excluded(value)]);
+        }
+        for (minimum, maximum) in [
+            (i64::from(i16::MIN), i64::from(i16::MAX)),
+            (i64::from(i32::MIN), i64::from(i32::MAX)),
+            (i64::MIN, i64::MAX),
+        ] {
+            for low in &bounds {
+                for high in &bounds {
+                    let mut actual = Interval { low: low.clone(), high: high.clone() };
+                    let expected = actual.meet(&Interval {
+                        low: Bound::Included(PgNumeric::from(minimum)),
+                        high: Bound::Included(PgNumeric::from(maximum)),
+                    });
+                    let endpoints = (integer_low(&expected.low), integer_high(&expected.high));
+                    assert_eq!(integer_limits(&mut actual, minimum, maximum), endpoints);
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
     }
 
     #[test]

@@ -125,6 +125,21 @@ fn node_facts(criterion: &mut Criterion) {
         let expression = parse(&sql);
         let mut context = context(0, false);
         let guarantees = Guarantees::new();
+        let mut counted =
+            CountedContext { context: self::context(0, false), references: 0, callees: 0 };
+        evaluate_with_facts(
+            &expression,
+            &PostgreSqlDialect {},
+            &PostgreSqlOptions::default(),
+            &mut counted,
+            &guarantees,
+            EvaluationSettings::default(),
+        )
+        .expect("the context resolves");
+        eprintln!(
+            "{name} metadata lookups, references {}, callees {}",
+            counted.references, counted.callees,
+        );
         criterion.bench_function(name, |bencher| {
             bencher.iter(|| {
                 evaluate_with_facts(
@@ -227,6 +242,38 @@ fn sign_pairs(criterion: &mut Criterion) {
     disjoint_conjunctions(criterion, "backward/sign_pairs", |index, first| {
         format!("c{index} {} 0", if first { ">" } else { "<" })
     });
+}
+
+struct CountedContext {
+    context: Ctx,
+    references: usize,
+    callees: usize,
+}
+
+impl sqlparser_expr_eval::Context for CountedContext {
+    type Reference = String;
+    type Type = String;
+    type Operator = core::convert::Infallible;
+    type Function = core::convert::Infallible;
+    type Cast = core::convert::Infallible;
+    type OperatorFamily = core::convert::Infallible;
+    type Error = sqlparser::parser::ParserError;
+
+    fn reference(
+        &mut self,
+        expression: &sqlparser::ast::Expr,
+    ) -> Result<Option<sqlparser_expr_eval::Resolved<String, String>>, Self::Error> {
+        self.references += 1;
+        self.context.reference(expression)
+    }
+
+    fn callees(
+        &mut self,
+        call: &sqlparser::ast::Function,
+    ) -> Result<Vec<sqlparser_expr_eval::Callee<String>>, Self::Error> {
+        self.callees += 1;
+        self.context.callees(call)
+    }
 }
 
 criterion_group!(

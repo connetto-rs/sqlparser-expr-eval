@@ -219,6 +219,7 @@ pub fn coercion_volatility<C: Context>(
     coercion_at_depth(context, conversion, 0)
 }
 
+#[cfg_attr(feature = "recursive-protection", recursive::recursive)]
 fn coercion_at_depth<C: Context>(
     context: &mut C,
     conversion: &Coercion<C::Cast, C::Type>,

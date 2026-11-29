@@ -1,6 +1,8 @@
 //! The forward pass: what an expression evaluates to over every row.
 
 mod arrays;
+mod cache;
+mod chain;
 mod effects;
 mod facts;
 pub(crate) mod fold;
@@ -11,7 +13,9 @@ mod resolved;
 use alloc::vec::Vec;
 use core::cell::Cell;
 
-pub use facts::{EvaluationSettings, ExpressionFacts, NodeFacts, TermFacts};
+pub(super) use cache::ReadCache;
+pub use chain::ChainReadings;
+pub use facts::{EvaluationSettings, ExpressionFacts, NodeFacts, OccurrenceFacts, TermFacts};
 use sqlparser::ast::Expr;
 
 use super::{
@@ -54,6 +58,7 @@ pub fn evaluate<D: EvalDialect, C: Context>(
         context,
         guarantees,
         &Cell::new(PATH_BUDGET),
+        &mut ReadCache::default(),
     )?;
     match context.root_conversion(expression)? {
         Some(conversion) => crate::coercion::apply(context, evaluation, &conversion, false),
@@ -85,6 +90,8 @@ pub fn evaluate_comparison<D: EvalDialect, C: Context>(
         context,
         guarantees,
         budget: &budget,
+        cache: &mut ReadCache::default(),
+        scope: cache::Scope::default(),
         depth: 0,
         facts: None,
         volatility: crate::Volatility::Immutable,
@@ -142,6 +149,7 @@ pub fn evaluate_with_facts<'expression, D: EvalDialect, C: Context>(
         terms: Vec::new(),
         aliases: Vec::new(),
         budget: settings.correlation_budget,
+        chain_readings: settings.chain_readings,
     };
     let mut state = State {
         dialect,
@@ -149,6 +157,8 @@ pub fn evaluate_with_facts<'expression, D: EvalDialect, C: Context>(
         context,
         guarantees,
         budget: &budget,
+        cache: &mut ReadCache::default(),
+        scope: cache::Scope::default(),
         depth: 0,
         facts: Some(&mut facts),
         volatility: crate::Volatility::Immutable,
@@ -172,6 +182,7 @@ pub(super) fn evaluate_within<D: EvalDialect, C: Context>(
     context: &mut C,
     guarantees: &Guarantees<C::Reference, C::Type>,
     budget: &Cell<u32>,
+    cache: &mut ReadCache<C::Reference, C::Type>,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let mut state = State {
         dialect,
@@ -179,6 +190,8 @@ pub(super) fn evaluate_within<D: EvalDialect, C: Context>(
         context,
         guarantees,
         budget,
+        cache,
+        scope: self::cache::Scope::default(),
         depth: 0,
         facts: None,
         volatility: crate::Volatility::Immutable,
@@ -196,6 +209,8 @@ pub(super) struct State<'a, D: EvalDialect, C: Context> {
     pub(super) context: &'a mut C,
     pub(super) guarantees: &'a Guarantees<C::Reference, C::Type>,
     pub(super) budget: &'a Cell<u32>,
+    pub(super) cache: &'a mut ReadCache<C::Reference, C::Type>,
+    scope: cache::Scope,
     /// How deep the pass has walked, for the depth limit.
     pub(super) depth: u32,
     facts: Option<&'a mut facts::Collector<C::Type>>,
@@ -204,15 +219,23 @@ pub(super) struct State<'a, D: EvalDialect, C: Context> {
 }
 
 /// The forward evaluation of one node, meeting its subject's guarantee.
+#[cfg_attr(feature = "recursive-protection", recursive::recursive)]
 fn forward<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     expression: &Expr,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let original = expression;
     let expression = support::unnest(expression);
+    if !state.cache.enabled() && state.facts.is_none() {
+        return forward_read(state, expression).map(|(evaluation, _)| evaluation);
+    }
     let inherited_volatility =
         core::mem::replace(&mut state.volatility, crate::Volatility::Immutable);
-    let (evaluation, recorded) = forward_read(state, expression)?;
+    let (evaluation, recorded) = if state.cache.enabled() {
+        cached_read(state, expression)?
+    } else {
+        forward_read(state, expression)?
+    };
     state.last_volatility = state.volatility;
     state.volatility = inherited_volatility.max(state.volatility);
     if recorded && let Some(facts) = state.facts.as_mut() {
@@ -229,6 +252,47 @@ fn forward<D: EvalDialect, C: Context>(
     Ok(evaluation)
 }
 
+#[inline(never)]
+fn cached_read<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    expression: &Expr,
+) -> Result<(Evaluation<C::Type>, bool), C::Error> {
+    let inherited_scope =
+        core::mem::replace(&mut state.scope, cache::Scope { deepest: state.depth, chain: false });
+    let budget = state.budget.get();
+    let address = facts::address(expression);
+    let collecting = state.facts.is_some();
+    let cached = state.cache.get(address, state.guarantees, budget, state.depth, collecting);
+    let result = if let Some(reading) = cached {
+        state.scope.deepest = state.depth + reading.depth;
+        state.scope.chain = reading.chain;
+        state.volatility = reading.volatility;
+        state.budget.set(budget - reading.spent);
+        (reading.evaluation.clone(), true)
+    } else {
+        let (evaluation, recorded) = forward_read(state, expression)?;
+        if recorded && state.scope.deepest < DEPTH_LIMIT {
+            state.cache.insert(
+                address,
+                cache::Reading {
+                    guarantees: state.guarantees.clone(),
+                    evaluation: evaluation.clone(),
+                    budget,
+                    spent: budget.saturating_sub(state.budget.get()),
+                    depth: state.scope.deepest - state.depth,
+                    chain: state.scope.chain,
+                    collected: collecting,
+                    volatility: state.volatility,
+                },
+            );
+        }
+        (evaluation, recorded)
+    };
+    state.scope.deepest = inherited_scope.deepest.max(state.scope.deepest);
+    state.scope.chain |= inherited_scope.chain;
+    Ok(result)
+}
+
 fn forward_read<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     expression: &Expr,
@@ -239,15 +303,33 @@ fn forward_read<D: EvalDialect, C: Context>(
         state.volatility = crate::Volatility::Volatile;
         return Ok((Evaluation::unknown(None), false));
     }
-    if let Some(resolved) = support::resolve_reference(state.context, expression)? {
-        let mut evaluation = resolved.evaluation;
-        evaluation.normalise(state.context);
-        if let Some(guarantee) = state.guarantees.reference(&resolved.reference) {
-            evaluation = evaluation.meet(guarantee);
-            evaluation.normalise(state.context);
-        }
-        return Ok((evaluation, true));
+    if support::is_reference(expression) {
+        return read_reference(state, expression);
     }
+    read_expression(state, expression)
+}
+
+#[inline(never)]
+fn read_reference<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    expression: &Expr,
+) -> Result<(Evaluation<C::Type>, bool), C::Error> {
+    let Some(resolved) = state.context.reference(expression)? else {
+        return read_expression(state, expression);
+    };
+    let mut evaluation = resolved.evaluation;
+    evaluation.normalise(state.context);
+    if let Some(guarantee) = state.guarantees.reference(&resolved.reference) {
+        evaluation = evaluation.meet(guarantee);
+        evaluation.normalise(state.context);
+    }
+    Ok((evaluation, true))
+}
+
+fn read_expression<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    expression: &Expr,
+) -> Result<(Evaluation<C::Type>, bool), C::Error> {
     let answer = state.context.expression(expression)?;
     let mut evaluation = if let Some(answer) = answer {
         if state.facts.is_some() {
@@ -271,8 +353,17 @@ fn forward_read<D: EvalDialect, C: Context>(
     if !state.guarantees.names_expression(expression) {
         return Ok((evaluation, true));
     }
+    meet_subject(state, expression, evaluation)
+}
+
+#[inline(never)]
+fn meet_subject<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    expression: &Expr,
+    evaluation: Evaluation<C::Type>,
+) -> Result<(Evaluation<C::Type>, bool), C::Error> {
     let mut evaluation =
-        match support::subject(state.dialect, state.options, state.context, expression)? {
+        match crate::support::subject(state.dialect, state.options, state.context, expression)? {
             Some(subject) => {
                 match state.guarantees.get(&subject) {
                     Some(guarantee) => evaluation.meet(guarantee),
@@ -304,60 +395,55 @@ fn evaluate_node<D: EvalDialect, C: Context>(
     if let Some(evaluation) = resolved::evaluate(state, expression)? {
         return Ok(evaluation);
     }
-    Ok(match expression {
-        Expr::Value(value) => literals::value(value),
-        Expr::Interval(interval) => literals::interval(interval),
-        Expr::TypedString(typed) => {
-            let converted = literals::typed_string(state.context, typed);
-            literals::checked(state.context, &typed.data_type, converted)?
-        }
-        Expr::UnaryOp { op, expr } => fold::unary(state, *op, expr)?,
-        Expr::BinaryOp { left, op, right } => fold::binary(state, left, op, right)?,
+    match expression {
+        Expr::Value(value) => Ok(literals::value(value)),
+        Expr::Interval(interval) => Ok(literals::interval(interval)),
+        Expr::TypedString(typed) => literals::typed_literal(state.context, typed),
+        Expr::UnaryOp { op, expr } => fold::unary(state, *op, expr),
+        Expr::BinaryOp { left, op, right } => fold::binary(state, left, op, right),
         Expr::Cast { kind, expr, data_type, .. } => {
-            literals::cast(state, expression, kind, expr, data_type)?
+            literals::cast(state, expression, kind, expr, data_type)
         }
-        Expr::Collate { expr, collation } => literals::collate(state, expr, collation)?,
-        Expr::Function(call) => functions::call(state, call)?,
+        Expr::Collate { expr, collation } => literals::collate(state, expr, collation),
+        Expr::Function(call) => functions::call(state, call),
         Expr::Case { operand, conditions, else_result, .. } => {
-            functions::case(state, operand.as_deref(), conditions, else_result.as_deref())?
+            functions::case(state, operand.as_deref(), conditions, else_result.as_deref())
         }
-        Expr::IsNull { expr, .. } => functions::is_null(state, expr, false)?,
-        Expr::IsNotNull { expr, .. } => functions::is_null(state, expr, true)?,
-        Expr::IsUnknown(expr) => functions::is_unknown(state, expr, false)?,
-        Expr::IsNotUnknown(expr) => functions::is_unknown(state, expr, true)?,
-        Expr::IsTrue(expr) => functions::is_true_false(state, expr, true, false)?,
-        Expr::IsNotTrue(expr) => functions::is_true_false(state, expr, true, true)?,
-        Expr::IsFalse(expr) => functions::is_true_false(state, expr, false, false)?,
-        Expr::IsNotFalse(expr) => functions::is_true_false(state, expr, false, true)?,
-        Expr::IsDistinctFrom(left, right) => functions::is_distinct(state, left, right, false)?,
-        Expr::IsNotDistinctFrom(left, right) => functions::is_distinct(state, left, right, true)?,
+        Expr::IsNull { expr, .. } => functions::is_null(state, expr, false),
+        Expr::IsNotNull { expr, .. } => functions::is_null(state, expr, true),
+        Expr::IsUnknown(expr) => functions::is_unknown(state, expr, false),
+        Expr::IsNotUnknown(expr) => functions::is_unknown(state, expr, true),
+        Expr::IsTrue(expr) => functions::is_true_false(state, expr, true, false),
+        Expr::IsNotTrue(expr) => functions::is_true_false(state, expr, true, true),
+        Expr::IsFalse(expr) => functions::is_true_false(state, expr, false, false),
+        Expr::IsNotFalse(expr) => functions::is_true_false(state, expr, false, true),
+        Expr::IsDistinctFrom(left, right) => functions::is_distinct(state, left, right, false),
+        Expr::IsNotDistinctFrom(left, right) => functions::is_distinct(state, left, right, true),
         Expr::In { expr, target, negated, .. } => {
-            functions::in_target(state, expr, target, *negated)?
+            functions::in_target(state, expr, target, *negated)
         }
         Expr::Between { expr, negated, low, high } => {
-            fold::between(state, expr, low, high, *negated)?
+            fold::between(state, expr, low, high, *negated)
         }
         Expr::Like { expr, pattern, escape_char, .. }
         | Expr::ILike { expr, pattern, escape_char, .. } => {
-            functions::like(state, expr, pattern, escape_char.as_deref(), false)?
+            functions::like(state, expr, pattern, escape_char.as_deref(), false)
         }
         Expr::SimilarTo { expr, pattern, escape_char, .. } => {
-            functions::like(state, expr, pattern, escape_char.as_deref(), true)?
+            functions::like(state, expr, pattern, escape_char.as_deref(), true)
         }
         Expr::AnyOp { left, compare_op, right, .. } => {
-            functions::any_all(state, left, compare_op, right, true)?
+            functions::any_all(state, left, compare_op, right, true)
         }
         Expr::AllOp { left, compare_op, right, .. } => {
-            functions::any_all(state, left, compare_op, right, false)?
+            functions::any_all(state, left, compare_op, right, false)
         }
-        Expr::Exists { subquery, negated } => functions::exists(state, subquery, *negated)?,
-        Expr::Subquery(query) => functions::scalar_subquery(state, query)?,
-        Expr::Array(array) => arrays::constructor(state, array)?,
-        Expr::CompoundFieldAccess { root, access_chain } => {
-            field_access(state, root, access_chain)?
-        }
-        _ => Evaluation::unknown(None),
-    })
+        Expr::Exists { subquery, negated } => functions::exists(state, subquery, *negated),
+        Expr::Subquery(query) => functions::scalar_subquery(state, query),
+        Expr::Array(array) => arrays::constructor(state, array),
+        Expr::CompoundFieldAccess { root, access_chain } => field_access(state, root, access_chain),
+        _ => Ok(Evaluation::unknown(None)),
+    }
 }
 
 fn field_access<D: EvalDialect, C: Context>(
@@ -409,6 +495,26 @@ mod tests {
         },
         evaluate,
     };
+
+    #[test]
+    fn ordinary_chains_leave_lazy_reading_cache_disabled() {
+        for sql in ["x > 3 AND x > 5", "x > 3 OR x > 5"] {
+            let mut context = ColumnContext::new()
+                .with_column("x", Evaluation::unknown(Type::Builtin(BuiltinType::Integer)));
+            let mut cache = super::ReadCache::default();
+            super::evaluate_within(
+                &test_context::parse(sql),
+                &PostgreSqlDialect {},
+                &PostgreSqlOptions::default(),
+                &mut context,
+                &Guarantees::new(),
+                &core::cell::Cell::new(64),
+                &mut cache,
+            )
+            .expect("context resolves");
+            assert!(!cache.enabled(), "{sql}");
+        }
+    }
 
     #[test]
     fn integer_overflow_always_raises() {

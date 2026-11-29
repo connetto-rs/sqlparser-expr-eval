@@ -691,18 +691,9 @@ fn folded(value: CastValue) -> Cast {
     Cast::Folded(value.into())
 }
 
-/// The value rounded half away from zero, as `numeric::bigint` rounds it,
-/// `None` for `NaN`, an infinity or a value past `bigint`.
-pub(crate) fn rounded_i64(value: &PgNumeric) -> Option<i64> {
-    match cast_value(CastValue::Numeric(value.clone()), BuiltinType::Bigint) {
-        Ok(Some(CastValue::Bigint(rounded))) => Some(rounded),
-        _ => None,
-    }
-}
-
 /// The value as an `i64` when it is a whole number within `bigint`.
 pub(crate) fn exact_i64(value: &PgNumeric) -> Option<i64> {
-    if value.is_integral() { rounded_i64(value) } else { None }
+    if value.is_integral() { value.to_i64_rounded() } else { None }
 }
 
 #[cfg(test)]
@@ -1014,10 +1005,10 @@ mod tests {
 
     #[test]
     fn numerics_convert_to_i64_as_bigint_does() {
-        assert_eq!(rounded_i64(&numeric("2.5")), Some(3));
-        assert_eq!(rounded_i64(&numeric("-2.5")), Some(-3));
-        assert_eq!(rounded_i64(&PgNumeric::NAN), None);
-        assert_eq!(rounded_i64(&numeric("9223372036854775808")), None);
+        assert_eq!(numeric("2.5").to_i64_rounded(), Some(3));
+        assert_eq!(numeric("-2.5").to_i64_rounded(), Some(-3));
+        assert_eq!(PgNumeric::NAN.to_i64_rounded(), None);
+        assert_eq!(numeric("9223372036854775808").to_i64_rounded(), None);
         assert_eq!(exact_i64(&numeric("4.00")), Some(4));
         assert_eq!(exact_i64(&numeric("2.5")), None);
     }

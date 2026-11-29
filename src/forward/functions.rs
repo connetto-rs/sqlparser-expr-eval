@@ -25,6 +25,7 @@ use super::{
 };
 
 /// The forward evaluation of a function call.
+#[inline(never)]
 pub(super) fn call<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     function: &Function,
@@ -508,6 +509,7 @@ fn length_interval<Handle: Clone + Ord + Debug>(
 }
 
 /// The forward evaluation of a `CASE`.
+#[inline(never)]
 pub(super) fn case<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     operand: Option<&Expr>,

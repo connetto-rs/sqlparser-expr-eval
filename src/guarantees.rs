@@ -585,6 +585,12 @@ impl<R: Ord + Clone, H: Clone + Ord + fmt::Debug> Guarantees<R, H> {
         if self.impossible || other.impossible {
             return Self::impossible();
         }
+        if self.is_empty() {
+            return other.clone();
+        }
+        if other.is_empty() {
+            return self.clone();
+        }
         let mut met = self.clone();
         for (reference, evaluation) in &other.references {
             met.restrict(Subject::Reference(reference.clone()), evaluation.clone());
@@ -1552,6 +1558,8 @@ mod tests {
         // An impossible side meets to impossible
         assert!(left.meet(&Guarantees::impossible()).is_impossible());
         assert!(Guarantees::<String>::impossible().meet(&left).is_impossible());
+        assert_eq!(Guarantees::new().meet(&right), right);
+        assert_eq!(right.meet(&Guarantees::new()), right);
     }
 
     #[test]

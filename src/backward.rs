@@ -32,6 +32,7 @@ struct State<'a, D: EvalDialect, C: Context> {
     context: &'a mut C,
     guarantees: &'a mut Guarantees<C::Reference, C::Type>,
     budget: &'a Cell<u32>,
+    cache: &'a mut forward::ReadCache<C::Reference, C::Type>,
     /// How deep the pass has walked, for the depth limit.
     depth: u32,
 }
@@ -52,9 +53,10 @@ pub fn implied<D: EvalDialect, C: Context>(
     guarantees: &Guarantees<C::Reference, C::Type>,
 ) -> Result<Guarantees<C::Reference, C::Type>, C::Error> {
     let budget = Cell::new(forward::PATH_BUDGET);
+    let mut cache = forward::ReadCache::default();
     if let Some(conversion) = context.root_conversion(expression)? {
         let evaluation = forward::evaluate_within(
-            expression, dialect, options, context, guarantees, &budget,
+            expression, dialect, options, context, guarantees, &budget, &mut cache,
         )?;
         let preserving = crate::resolution::preserving(context, &conversion)?;
         let source_type = if preserving { evaluation.ty().cloned() } else { None };
@@ -81,13 +83,14 @@ pub fn implied<D: EvalDialect, C: Context>(
             context,
             guarantees: &mut base,
             budget: &budget,
+            cache: &mut cache,
             depth: 1,
         };
         return Ok(merged(
             reading_outcomes(&mut state, expression, &evaluation, outcomes)?.into_iter().flatten(),
         ));
     }
-    implied_within(expression, outcomes, dialect, options, context, guarantees, &budget)
+    implied_within(expression, outcomes, dialect, options, context, guarantees, &budget, &mut cache)
 }
 
 /// Narrows borrowed comparison operands under the selected operator.
@@ -136,6 +139,7 @@ pub fn implied_comparison<D: EvalDialect, C: Context>(
         context,
         guarantees: &mut base,
         budget: &budget,
+        cache: &mut forward::ReadCache::default(),
         depth: 0,
     };
     let mut branches = [None, None, None];
@@ -152,6 +156,10 @@ pub fn implied_comparison<D: EvalDialect, C: Context>(
 }
 
 /// [`implied`] drawing on the path budget of an enclosing pass.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the inference environment shares its budget and occurrence cache with the enclosing pass"
+)]
 pub(super) fn implied_within<D: EvalDialect, C: Context>(
     expression: &Expr,
     outcomes: Outcomes,
@@ -160,10 +168,11 @@ pub(super) fn implied_within<D: EvalDialect, C: Context>(
     context: &mut C,
     guarantees: &Guarantees<C::Reference, C::Type>,
     budget: &Cell<u32>,
+    cache: &mut forward::ReadCache<C::Reference, C::Type>,
 ) -> Result<Guarantees<C::Reference, C::Type>, C::Error> {
     let mut narrowed = guarantees.clone();
     let mut state =
-        State { dialect, options, context, guarantees: &mut narrowed, budget, depth: 0 };
+        State { dialect, options, context, guarantees: &mut narrowed, budget, cache, depth: 0 };
     node(&mut state, expression, outcomes)?;
     Ok(narrowed)
 }
@@ -175,6 +184,10 @@ pub(super) fn implied_within<D: EvalDialect, C: Context>(
     clippy::type_complexity,
     reason = "each requested outcome retains the context's reference and type identities"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the inference environment shares its budget and occurrence cache with the enclosing pass"
+)]
 pub(super) fn implied_each_within<D: EvalDialect, C: Context>(
     expression: &Expr,
     requests: &[Outcomes],
@@ -183,10 +196,11 @@ pub(super) fn implied_each_within<D: EvalDialect, C: Context>(
     context: &mut C,
     guarantees: &Guarantees<C::Reference, C::Type>,
     budget: &Cell<u32>,
+    cache: &mut forward::ReadCache<C::Reference, C::Type>,
 ) -> Result<Vec<Guarantees<C::Reference, C::Type>>, C::Error> {
     let mut base = guarantees.clone();
     let mut state =
-        State { dialect, options, context, guarantees: &mut base, budget, depth: 0 };
+        State { dialect, options, context, guarantees: &mut base, budget, cache, depth: 0 };
     node_each(&mut state, expression, requests)
 }
 
@@ -210,6 +224,7 @@ fn unwrapped(expression: &Expr) -> (&Expr, bool) {
 }
 
 /// Narrows the guarantees so that `expression` takes one of `outcomes`.
+#[cfg_attr(feature = "recursive-protection", recursive::recursive)]
 fn node<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     expression: &Expr,
@@ -243,6 +258,7 @@ fn node<D: EvalDialect, C: Context>(
     clippy::type_complexity,
     reason = "each requested outcome retains the context's reference and type identities"
 )]
+#[cfg_attr(feature = "recursive-protection", recursive::recursive)]
 fn node_each<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     expression: &Expr,
@@ -326,6 +342,7 @@ fn branch<D: EvalDialect, C: Context>(
         context: state.context,
         guarantees: &mut guarantees,
         budget: state.budget,
+        cache: state.cache,
         depth: state.depth,
     };
     apply(&mut branch_state)?;
@@ -374,7 +391,7 @@ fn forward_of<D: EvalDialect, C: Context>(
         state.context,
         state.guarantees,
         state.budget,
-
+        state.cache,
     )
 }
 

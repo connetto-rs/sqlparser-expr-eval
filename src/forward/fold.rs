@@ -882,12 +882,15 @@ pub(super) fn binary<D: EvalDialect, C: Context>(
 /// iteratively. While the path budget holds, a term is read under what each
 /// outcome of the prefix seen so far implies, so the terms stay correlated;
 /// past the budget, the terms read independently under the base guarantees.
-fn and_or<D: EvalDialect, C: Context>(
+pub(super) fn and_or<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     terms: &[&Expr],
     operands: [&Expr; 2],
     and: bool,
 ) -> Result<Evaluation<C::Type>, C::Error> {
+    if state.cache.enabled() {
+        state.scope.chain = true;
+    }
     let combine = if and { support::and_outcomes_set } else { support::or_outcomes_set };
     if state.dialect.folds_deciding_constants(state.options)
         && let Some(error) = folded_chain(state, terms, and)?
@@ -934,6 +937,7 @@ fn and_or<D: EvalDialect, C: Context>(
                         state.context,
                         guarantee,
                         state.budget,
+                        state.cache,
                     )?,
                     state.context,
                 );
@@ -958,6 +962,7 @@ fn and_or<D: EvalDialect, C: Context>(
                     state.context,
                     state.guarantees,
                     state.budget,
+                    state.cache,
                 )?,
                 state.context,
             );
@@ -1003,11 +1008,11 @@ fn record_chain_aliases<Handle>(
     }
 }
 
-fn record_chain<D: EvalDialect, C: Context>(
+pub(super) fn record_chain<'expression, D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
-    operands: [&Expr; 2],
+    operands: [&'expression Expr; 2],
     and: bool,
-) -> Result<(), C::Error> {
+) -> Result<Vec<&'expression Expr>, C::Error> {
     let budget = state.budget.get();
     let initial_budget = state.facts.as_ref().map_or(0, |facts| facts.budget);
     let operator = if and { BinaryOperator::And } else { BinaryOperator::Or };
@@ -1051,6 +1056,18 @@ fn record_chain<D: EvalDialect, C: Context>(
             }
         }
     }
+    if state.facts.as_ref().is_some_and(|facts| facts.chain_readings) {
+        record_chain_readings(state, &terms, and)?;
+    }
+    state.budget.set(budget);
+    Ok(terms)
+}
+
+fn record_chain_readings<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    terms: &[&Expr],
+    and: bool,
+) -> Result<(), C::Error> {
     state.budget.set(0);
     let restrictions = if and {
         [Outcomes::TRUE, Outcomes::NOT_FALSE]
@@ -1058,7 +1075,7 @@ fn record_chain<D: EvalDialect, C: Context>(
         [Outcomes::FALSE, Outcomes::NOT_TRUE]
     };
     let mut narrowed = Vec::with_capacity(terms.len());
-    for term in &terms {
+    for term in terms {
         narrowed.push(super::super::backward::implied_each_within(
             term,
             &restrictions,
@@ -1067,6 +1084,7 @@ fn record_chain<D: EvalDialect, C: Context>(
             state.context,
             state.guarantees,
             state.budget,
+            state.cache,
         )?);
     }
     let mut prefixes = Vec::with_capacity(terms.len() + 1);
@@ -1086,6 +1104,7 @@ fn record_chain<D: EvalDialect, C: Context>(
             state.context,
             &decisive,
             state.budget,
+            state.cache,
         )?;
         let non_deciding = super::evaluate_within(
             terms[position],
@@ -1094,6 +1113,7 @@ fn record_chain<D: EvalDialect, C: Context>(
             state.context,
             &non_deciding,
             state.budget,
+            state.cache,
         )?;
         if let Some(facts) = state.facts.as_mut() {
             facts.terms.push((
@@ -1103,7 +1123,6 @@ fn record_chain<D: EvalDialect, C: Context>(
         }
         suffix = [narrowed[position][0].meet(&suffix[0]), narrowed[position][1].meet(&suffix[1])];
     }
-    state.budget.set(budget);
     Ok(())
 }
 
@@ -1183,7 +1202,7 @@ impl<R: Ord + Clone, Handle: Clone + Ord + Debug> Prefix<R, Handle> {
 /// `true` under `OR`, `None` when no term folds to that constant. Nested
 /// chains of the same operator flatten into the chain, and the planner
 /// folds the constants of every term before the deciding one.
-fn folded_chain<D: EvalDialect, C: Context>(
+pub(super) fn folded_chain<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     terms: &[&Expr],
     and: bool,
@@ -1333,6 +1352,7 @@ where
             state.context,
             base,
             state.budget,
+            state.cache,
         )?;
         for (other, answer) in sharing.into_iter().zip(answers) {
             narrowed[other] = answer;
@@ -2201,6 +2221,7 @@ mod tests {
             &mut ColumnContext::new().with_column("x", int4_unlisted()),
             &Guarantees::new(),
             &budget,
+            &mut crate::forward::ReadCache::default(),
         )
         .expect("resolves");
         assert!(!result.may_be_true());

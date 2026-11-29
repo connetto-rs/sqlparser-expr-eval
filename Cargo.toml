@@ -16,6 +16,7 @@ sqlparser = { git = "https://github.com/apache/datafusion-sqlparser-rs", branch 
 sql-values = { git = "https://github.com/connetto-rs/sql-values", branch = "main" }
 rpds = { version = "1.2", default-features = false }
 quine-mc_cluskey = { version = "0.2.4", optional = true }
+recursive = { version = "0.1.1", optional = true }
 
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }
@@ -30,8 +31,9 @@ harness = false
 required-features = ["std"]
 
 [features]
-default = ["std"]
-std = ["sqlparser/std", "sqlparser/recursive-protection", "dep:quine-mc_cluskey"]
+default = ["std", "recursive-protection"]
+std = ["sqlparser/std", "dep:quine-mc_cluskey"]
+recursive-protection = ["std", "dep:recursive", "sqlparser/recursive-protection"]
 
 [lints.rust]
 missing_docs = "forbid"
