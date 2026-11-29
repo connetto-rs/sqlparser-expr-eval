@@ -3,7 +3,7 @@ use core::fmt::Debug;
 
 use sqlparser::ast::Expr;
 
-use crate::Evaluation;
+use crate::{Evaluation, Volatility};
 
 /// Settings for evaluation with per-occurrence facts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,9 +46,16 @@ impl<Handle> TermFacts<Handle> {
 pub struct NodeFacts<Handle> {
     base: Evaluation<Handle>,
     term: Option<TermFacts<Handle>>,
+    volatility: Volatility,
 }
 
 impl<Handle> NodeFacts<Handle> {
+    /// Maximum volatility of the original subtree, including coercions.
+    #[must_use]
+    pub const fn volatility(&self) -> Volatility {
+        self.volatility
+    }
+
     /// Reads the occurrence under the caller's guarantees.
     #[must_use]
     pub const fn base(&self) -> &Evaluation<Handle> {
@@ -104,13 +111,26 @@ pub(super) struct Collector<Handle> {
 }
 
 impl<Handle: Clone + Ord + Debug> Collector<Handle> {
-    pub(super) fn record(&mut self, expression: &Expr, evaluation: &Evaluation<Handle>) {
-        self.nodes.push((address(expression), NodeFacts { base: evaluation.clone(), term: None }));
+    pub(super) fn record(
+        &mut self,
+        expression: &Expr,
+        evaluation: &Evaluation<Handle>,
+        volatility: Volatility,
+    ) {
+        self.nodes.push((
+            address(expression),
+            NodeFacts { base: evaluation.clone(), term: None, volatility },
+        ));
     }
 
-    pub(super) fn record_nested(&mut self, mut expression: &Expr, evaluation: &Evaluation<Handle>) {
+    pub(super) fn record_nested(
+        &mut self,
+        mut expression: &Expr,
+        evaluation: &Evaluation<Handle>,
+        volatility: Volatility,
+    ) {
         loop {
-            self.record(expression, evaluation);
+            self.record(expression, evaluation, volatility);
             let Expr::Nested(inner) = expression else {
                 break;
             };

@@ -20,6 +20,7 @@ enum Mode {
     NoCatalog,
     Unresolved,
     Opaque,
+    Volatile,
     Length,
     Boolean,
 }
@@ -91,7 +92,7 @@ impl Context for Catalog {
         match self.0 {
             Mode::NoCatalog => panic!("catalog-free evaluation does not resolve casts"),
             Mode::Unresolved => Ok(None),
-            Mode::Opaque => {
+            Mode::Opaque | Mode::Volatile => {
                 Ok(Some(Coercion {
                     target: Type::Builtin(BuiltinType::Uuid),
                     steps: vec![CoercionStep::Function(1)],
@@ -144,7 +145,11 @@ impl Context for Catalog {
             None,
             NullInput::Strict,
             NullResult::OnlyOnNullInput,
-            Volatility::Immutable,
+            if matches!(self.0, Mode::Volatile) {
+                Volatility::Volatile
+            } else {
+                Volatility::Immutable
+            },
             CalleeKind::Normal,
             if matches!(self.0, Mode::Length) {
                 Type::Builtin(BuiltinType::Varchar(CharLength::new(3)))
@@ -214,6 +219,9 @@ fn read(text: &str, mode: Mode) -> Evaluation<u32> {
     .expect("infallible catalog");
     assert_eq!(facts.evaluation(), &evaluation);
     assert_eq!(facts.get(&expression).expect("cast facts").base(), &evaluation);
+    if matches!(mode, Mode::Unresolved | Mode::Volatile) {
+        assert_eq!(facts.get(&expression).expect("cast facts").volatility(), Volatility::Volatile);
+    }
     evaluation
 }
 
@@ -395,4 +403,9 @@ fn representation_preserving_input_reuses_owned_text_and_set() {
         let PgValue::Text(text) = datum else { panic!("text") };
         assert_eq!(text.as_ptr().addr(), text_address);
     }
+}
+
+#[test]
+fn cast_facts_include_volatile_catalog_implementation() {
+    read("'value'::uuid", Mode::Volatile);
 }

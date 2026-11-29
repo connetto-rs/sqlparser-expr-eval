@@ -50,5 +50,6 @@ pub use resolution::{
     MembershipElement, OperatorCoercions, OperatorDescription, PatternCoercions,
     QuantifiedCoercions, QuantifiedElements, RangeCoercions,
 };
+pub use resolution_effects::coercion_volatility;
 pub use scalar::{Collation, ScalarType, TextRules, Type};
 pub use sql_values;

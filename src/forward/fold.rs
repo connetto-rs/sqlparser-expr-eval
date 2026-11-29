@@ -806,8 +806,8 @@ fn related<D: EvalDialect, C: Context>(
         return Ok(compared);
     }
     let (Some(left), Some(right)) = (
-        support::subject(state.dialect, state.options, state.context, left)?,
-        support::subject(state.dialect, state.options, state.context, right)?,
+        crate::support::subject(state.dialect, state.options, state.context, left)?,
+        crate::support::subject(state.dialect, state.options, state.context, right)?,
     ) else {
         return Ok(compared);
     };
@@ -1013,7 +1013,7 @@ fn record_chain<D: EvalDialect, C: Context>(
     let operator = if and { BinaryOperator::And } else { BinaryOperator::Or };
     let combine = if and { support::and_outcomes_set } else { support::or_outcomes_set };
     let mut pending = vec![(operands[1], false), (operands[0], false)];
-    let mut evaluations: Vec<Evaluation<C::Type>> = Vec::new();
+    let mut evaluations: Vec<(Evaluation<C::Type>, crate::Volatility)> = Vec::new();
     let mut terms = Vec::new();
     while let Some((node, expanded)) = pending.pop() {
         match node {
@@ -1028,16 +1028,17 @@ fn record_chain<D: EvalDialect, C: Context>(
             }
             Expr::BinaryOp { left, op, right } if *op == operator => {
                 if expanded {
-                    let right = evaluations.remove(evaluations.len() - 1);
-                    let left = evaluations.remove(evaluations.len() - 1);
+                    let (right, right_volatility) = evaluations.remove(evaluations.len() - 1);
+                    let (left, left_volatility) = evaluations.remove(evaluations.len() - 1);
+                    let volatility = left_volatility.max(right_volatility);
                     let evaluation = Evaluation::condition(
                         combine(left.outcomes(), right.outcomes()),
                         left.may_raise() || right.may_raise(),
                     );
                     if let Some(facts) = state.facts.as_mut() {
-                        facts.record(node, &evaluation);
+                        facts.record(node, &evaluation, volatility);
                     }
-                    evaluations.push(evaluation);
+                    evaluations.push((evaluation, volatility));
                 } else {
                     pending.extend([(node, true), (right, false), (left, false)]);
                 }
@@ -1045,7 +1046,7 @@ fn record_chain<D: EvalDialect, C: Context>(
             _ => {
                 state.budget.set(initial_budget);
                 let evaluation = support::as_condition(forward(state, node)?, state.context);
-                evaluations.push(evaluation);
+                evaluations.push((evaluation, state.last_volatility));
                 terms.push(node);
             }
         }
@@ -1196,13 +1197,14 @@ fn folded_chain<D: EvalDialect, C: Context>(
             Expr::BinaryOp { left, op: inner, right } if *inner == op => {
                 pending.extend(support::and_or_terms(left, right, and).into_iter().rev());
             }
-            term => flat.push(term),
+            term => flat.push((term, false)),
         }
     }
     let mut deciding = None;
-    for (position, term) in flat.iter().enumerate() {
+    for (position, (term, visited)) in flat.iter_mut().enumerate() {
         if planner_constant(state.context, term)? {
             let evaluation = support::as_condition(forward(state, term)?, state.context);
+            *visited = true;
             if evaluation.outcomes() == decided && !evaluation.may_raise() {
                 if let Some(facts) = state.facts.as_mut() {
                     facts.terms.push((
@@ -1221,7 +1223,18 @@ fn folded_chain<D: EvalDialect, C: Context>(
     let Some(deciding) = deciding else {
         return Ok(None);
     };
-    for term in &flat[..deciding] {
+    if state.facts.is_some() {
+        for (term, visited) in &flat {
+            if !visited {
+                state.volatility = state.volatility.max(super::effects::skipped(
+                    state.context,
+                    term,
+                    state.depth,
+                )?);
+            }
+        }
+    }
+    for (term, _) in &flat[..deciding] {
         if folding_may_raise(state, term)? {
             return Ok(Some(true));
         }
@@ -1429,7 +1442,7 @@ fn left_deep<D: EvalDialect, C: Context>(
             && let Expr::BinaryOp { op: operator, .. } = support::unnest(l)
             && chain_class(operator) == Some(class)
         {
-            facts.record_nested(l, &acc);
+            facts.record_nested(l, &acc, state.volatility);
         }
         let right = forward(state, r)?;
         let mut raises = strict && (acc.always_raises() || right.always_raises());
@@ -1615,7 +1628,7 @@ pub(super) fn signed_literal<D: EvalDialect, C: Context>(
                 .map(|(value, identity)| Evaluation::known(value, Type::Builtin(identity)));
             loop {
                 if let Some(evaluation) = if negative { &negative_value } else { &positive } {
-                    facts.record_nested(occurrence, evaluation);
+                    facts.record_nested(occurrence, evaluation, crate::Volatility::Immutable);
                 }
                 let Expr::UnaryOp { op: UnaryOperator::Minus, expr: inner } =
                     support::unnest(occurrence)

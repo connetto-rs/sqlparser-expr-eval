@@ -19,7 +19,10 @@ pub(crate) fn volatility<C: Context>(
             op: sqlparser::ast::UnaryOperator::Minus | sqlparser::ast::UnaryOperator::Plus,
             expr,
         } if crate::support::signed_number(expr, true).is_some() => Volatility::Immutable,
-        Expr::BinaryOp { .. } | Expr::UnaryOp { .. } => {
+        Expr::BinaryOp { .. }
+        | Expr::UnaryOp { .. }
+        | Expr::IsDistinctFrom(_, _)
+        | Expr::IsNotDistinctFrom(_, _) => {
             context
                 .operator_coercions(expression)?
                 .map_or(Ok(Volatility::Volatile), |resolution| operator(context, &resolution))?
@@ -54,12 +57,12 @@ pub(crate) fn volatility<C: Context>(
                         Some(crate::CallResolution::Function(resolution)) => {
                             let mut result = function(context, &resolution.function)?;
                             for conversion in resolution.arguments.iter().flatten() {
-                                result = result.max(coercion(context, conversion)?);
+                                result = result.max(coercion_volatility(context, conversion)?);
                             }
                             result
                         }
                         Some(crate::CallResolution::Coercion(conversion)) => {
-                            coercion(context, &conversion)?
+                            coercion_volatility(context, &conversion)?
                         }
                         None => Volatility::Volatile,
                     }
@@ -165,13 +168,12 @@ fn operator_handle<C: Context>(
     let Some(description) = context.operator(handle)? else {
         return Ok(Volatility::Volatile);
     };
-    if description.builtin.is_some() || description.unary.is_some() {
+    if let Some(handle) = &description.function {
+        function(context, handle)
+    } else if description.builtin.is_some() || description.unary.is_some() {
         Ok(Volatility::Immutable)
     } else {
-        match &description.function {
-            Some(handle) => function(context, handle),
-            None => Ok(Volatility::Volatile),
-        }
+        Ok(Volatility::Volatile)
     }
 }
 
@@ -188,13 +190,31 @@ fn optional<C: Context>(
     context: &mut C,
     conversion: Option<&Coercion<C::Cast, C::Type>>,
 ) -> Result<Volatility, C::Error> {
-    conversion.map_or(Ok(Volatility::Immutable), |conversion| coercion(context, conversion))
+    conversion
+        .map_or(Ok(Volatility::Immutable), |conversion| coercion_volatility(context, conversion))
 }
 
-fn coercion<C: Context>(
+/// Maximum volatility of the conversion's built-in and catalog steps.
+///
+/// Unknown effects and conversions past the depth limit are `Volatile`.
+///
+/// # Errors
+/// Returns the catalog's metadata lookup error.
+pub fn coercion_volatility<C: Context>(
     context: &mut C,
     conversion: &Coercion<C::Cast, C::Type>,
 ) -> Result<Volatility, C::Error> {
+    coercion_at_depth(context, conversion, 0)
+}
+
+fn coercion_at_depth<C: Context>(
+    context: &mut C,
+    conversion: &Coercion<C::Cast, C::Type>,
+    depth: u32,
+) -> Result<Volatility, C::Error> {
+    if depth >= crate::forward::DEPTH_LIMIT {
+        return Ok(Volatility::Volatile);
+    }
     conversion.steps.iter().try_fold(Volatility::Immutable, |current, step| {
         Ok(current.max(match step {
             CoercionStep::Function(handle)
@@ -212,7 +232,7 @@ fn coercion<C: Context>(
                     None => Volatility::Volatile,
                 }
             }
-            CoercionStep::Array { element } => coercion(context, element)?,
+            CoercionStep::Array { element } => coercion_at_depth(context, element, depth + 1)?,
             CoercionStep::DomainCheck { .. } => Volatility::Volatile,
             _ => Volatility::Immutable,
         }))
@@ -226,7 +246,7 @@ fn common<C: Context>(
 ) -> Result<Volatility, C::Error> {
     context.common_type(kind, inputs)?.map_or(Ok(Volatility::Volatile), |resolution| {
         resolution.inputs.iter().try_fold(Volatility::Immutable, |current, conversion| {
-            Ok(current.max(coercion(context, conversion)?))
+            Ok(current.max(coercion_volatility(context, conversion)?))
         })
     })
 }

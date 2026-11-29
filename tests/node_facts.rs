@@ -148,6 +148,10 @@ fn depth_limit_has_no_entry() {
         EvaluationSettings::default(),
     )
     .expect("context resolves");
+    assert_eq!(
+        facts.get(&expression).expect("root is visited").volatility(),
+        sqlparser_expr_eval::Volatility::Volatile,
+    );
     let mut node = &expression;
     for _ in 0..32 {
         assert!(facts.get(node).is_some());
@@ -374,7 +378,7 @@ impl sqlparser_expr_eval::Context for Answered {
 }
 
 #[test]
-fn context_answered_nodes_and_children_are_absent() {
+fn context_answered_nodes_have_facts_without_reading_children() {
     let expression = parse("NOT FALSE");
     let facts = evaluate_with_facts(
         &expression,
@@ -385,7 +389,7 @@ fn context_answered_nodes_and_children_are_absent() {
         EvaluationSettings::default(),
     )
     .expect("context resolves");
-    assert!(facts.get(&expression).is_none());
+    assert_eq!(facts.get(&expression).expect("provider fact").base(), facts.evaluation());
     let Expr::UnaryOp { expr, .. } = &expression else { panic!("expected NOT") };
     assert!(facts.get(expr).is_none());
     assert_eq!(facts.evaluation().outcomes(), Outcomes::TRUE);
@@ -461,4 +465,52 @@ fn deciding_constant_retains_peer_readings_through_parentheses() {
         let Expr::Nested(inner) = term else { break };
         term = inner;
     }
+}
+
+#[test]
+fn subtree_volatility_includes_calls_and_skipped_terms() {
+    use sqlparser_expr_eval::{Builtin, Volatility};
+
+    for (sql, expected) in [
+        ("(1 + 2) + 3", Volatility::Immutable),
+        ("lower('X') = 'x' AND TRUE", Volatility::Stable),
+        ("TRUE OR lower('X') = 'x'", Volatility::Stable),
+        ("missing(1)", Volatility::Volatile),
+        ("$1", Volatility::Volatile),
+    ] {
+        let expression = parse(sql);
+        let mut callee = common::builtin_callee(Builtin::Lower, Type::Builtin(BuiltinType::Text));
+        callee.volatility = Volatility::Stable;
+        let mut context = Ctx::with_columns(Vec::new()).with_callee("lower", callee);
+        let facts = evaluate_with_facts(
+            &expression,
+            &PostgreSqlDialect {},
+            &PostgreSqlOptions::default(),
+            &mut context,
+            &Guarantees::new(),
+            EvaluationSettings::default(),
+        )
+        .expect("context resolves");
+        assert_eq!(facts.get(&expression).expect("root is visited").volatility(), expected);
+    }
+}
+
+#[test]
+fn unsupported_interval_value_has_unknown_volatility() {
+    let mut expression = parse("INTERVAL '1 second'");
+    let Expr::Interval(interval) = &mut expression else { panic!("expected interval") };
+    *interval.value = parse("missing()");
+    let facts = evaluate_with_facts(
+        &expression,
+        &PostgreSqlDialect {},
+        &PostgreSqlOptions::default(),
+        &mut Ctx::with_columns(Vec::new()),
+        &Guarantees::new(),
+        EvaluationSettings::default(),
+    )
+    .expect("context resolves");
+    assert_eq!(
+        facts.get(&expression).expect("root is visited").volatility(),
+        sqlparser_expr_eval::Volatility::Volatile,
+    );
 }

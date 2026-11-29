@@ -1,6 +1,7 @@
 //! The forward pass: what an expression evaluates to over every row.
 
 mod arrays;
+mod effects;
 mod facts;
 pub(crate) mod fold;
 mod functions;
@@ -67,8 +68,17 @@ pub fn evaluate_comparison<D: EvalDialect, C: Context>(
     guarantees: &Guarantees<C::Reference, C::Type>,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let budget = Cell::new(PATH_BUDGET);
-    let mut state =
-        State { dialect, options, context, guarantees, budget: &budget, depth: 0, facts: None };
+    let mut state = State {
+        dialect,
+        options,
+        context,
+        guarantees,
+        budget: &budget,
+        depth: 0,
+        facts: None,
+        volatility: crate::Volatility::Immutable,
+        last_volatility: crate::Volatility::Immutable,
+    };
     let left_value = forward(&mut state, left)?;
     let right_value = forward(&mut state, right)?;
     match plan {
@@ -129,6 +139,8 @@ pub fn evaluate_with_facts<'expression, D: EvalDialect, C: Context>(
         budget: &budget,
         depth: 0,
         facts: Some(&mut facts),
+        volatility: crate::Volatility::Immutable,
+        last_volatility: crate::Volatility::Immutable,
     };
     let evaluation = forward(&mut state, expression)?;
     Ok(facts.finish(expression, evaluation))
@@ -143,7 +155,17 @@ pub(super) fn evaluate_within<D: EvalDialect, C: Context>(
     guarantees: &Guarantees<C::Reference, C::Type>,
     budget: &Cell<u32>,
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    let mut state = State { dialect, options, context, guarantees, budget, depth: 0, facts: None };
+    let mut state = State {
+        dialect,
+        options,
+        context,
+        guarantees,
+        budget,
+        depth: 0,
+        facts: None,
+        volatility: crate::Volatility::Immutable,
+        last_volatility: crate::Volatility::Immutable,
+    };
     forward(&mut state, expression)
 }
 
@@ -159,6 +181,8 @@ pub(super) struct State<'a, D: EvalDialect, C: Context> {
     /// How deep the pass has walked, for the depth limit.
     pub(super) depth: u32,
     facts: Option<&'a mut facts::Collector<C::Type>>,
+    volatility: crate::Volatility,
+    last_volatility: crate::Volatility,
 }
 
 /// The forward evaluation of one node, meeting its subject's guarantee.
@@ -168,11 +192,15 @@ fn forward<D: EvalDialect, C: Context>(
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let original = expression;
     let expression = support::unnest(expression);
+    let inherited_volatility =
+        core::mem::replace(&mut state.volatility, crate::Volatility::Immutable);
     let (evaluation, recorded) = forward_read(state, expression)?;
+    state.last_volatility = state.volatility;
+    state.volatility = inherited_volatility.max(state.volatility);
     if recorded && let Some(facts) = state.facts.as_mut() {
         let mut occurrence = original;
         loop {
-            facts.record(occurrence, &evaluation);
+            facts.record(occurrence, &evaluation, state.last_volatility);
             if let Expr::Nested(inner) = occurrence {
                 occurrence = inner;
             } else {
@@ -190,6 +218,7 @@ fn forward_read<D: EvalDialect, C: Context>(
     if state.depth >= DEPTH_LIMIT {
         // Past the depth limit the node answers unknown, which is a safe
         // over-approximation.
+        state.volatility = crate::Volatility::Volatile;
         return Ok((Evaluation::unknown(None), false));
     }
     if let Some(resolved) = support::resolve_reference(state.context, expression)? {
@@ -202,8 +231,10 @@ fn forward_read<D: EvalDialect, C: Context>(
         return Ok((evaluation, true));
     }
     let answer = state.context.expression(expression)?;
-    let recorded = answer.is_none();
     let mut evaluation = if let Some(answer) = answer {
+        if state.facts.is_some() {
+            state.volatility = effects::skipped(state.context, expression, state.depth)?;
+        }
         answer
     } else {
         // An error abandons the pass, so only the success path restores the
@@ -211,13 +242,16 @@ fn forward_read<D: EvalDialect, C: Context>(
         state.depth += 1;
         let evaluation = evaluate_node(state, expression)?;
         state.depth -= 1;
+        if state.facts.is_some() {
+            state.volatility = state.volatility.max(effects::node(state.context, expression)?);
+        }
         evaluation
     };
     evaluation.normalise(state.context);
     // Only an expression some guarantee is about pays for resolving the
     // names that key it.
     if !state.guarantees.names_expression(expression) {
-        return Ok((evaluation, recorded));
+        return Ok((evaluation, true));
     }
     let mut evaluation =
         match support::subject(state.dialect, state.options, state.context, expression)? {
@@ -230,7 +264,7 @@ fn forward_read<D: EvalDialect, C: Context>(
             None => evaluation,
         };
     evaluation.normalise(state.context);
-    Ok((evaluation, recorded))
+    Ok((evaluation, true))
 }
 
 /// The forward evaluation of a non-reference, non-nested node, nested

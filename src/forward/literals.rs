@@ -101,17 +101,27 @@ pub(super) fn cast<D: EvalDialect, C: Context>(
     if state.context.has_catalog() {
         let source = forward(state, expr)?;
         if source.always_raises() {
+            state.volatility = crate::Volatility::Volatile;
             return Ok(Evaluation::raising(state.context.data_type(data_type)));
         }
         let unknown = Type::Builtin(BuiltinType::Unknown);
         let source_type = match source.ty() {
             Some(source_type) => source_type,
             None if source.is_always_null() => &unknown,
-            None => return Ok(Evaluation::unknown(state.context.data_type(data_type))),
+            None => {
+                state.volatility = crate::Volatility::Volatile;
+                return Ok(Evaluation::unknown(state.context.data_type(data_type)));
+            }
         };
-        return match state.context.explicit_cast(occurrence, source_type)? {
-            Some(plan) => crate::coercion::apply(state.context, source, &plan, true),
-            None => Ok(Evaluation::unknown(state.context.data_type(data_type))),
+        return if let Some(plan) = state.context.explicit_cast(occurrence, source_type)? {
+            if state.facts.is_some() {
+                state.volatility =
+                    state.volatility.max(crate::coercion_volatility(state.context, &plan)?);
+            }
+            crate::coercion::apply(state.context, source, &plan, true)
+        } else {
+            state.volatility = crate::Volatility::Volatile;
+            Ok(Evaluation::unknown(state.context.data_type(data_type)))
         };
     }
     // PostgreSQL casts each element of a cast `ARRAY[...]` to the element
