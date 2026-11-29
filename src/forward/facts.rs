@@ -138,6 +138,20 @@ impl<Handle: Clone + Ord + Debug> Collector<Handle> {
         }
     }
 
+    pub(super) fn update_root(
+        &mut self,
+        root: &Expr,
+        evaluation: &Evaluation<Handle>,
+        volatility: Volatility,
+    ) {
+        if let Some((_, facts)) =
+            self.nodes.iter_mut().rev().find(|(occurrence, _)| *occurrence == address(root))
+        {
+            facts.base = evaluation.clone();
+            facts.volatility = volatility;
+        }
+    }
+
     pub(super) fn finish(
         self,
         root: &Expr,

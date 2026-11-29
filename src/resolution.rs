@@ -279,21 +279,82 @@ pub struct CommonType<Cast, Handle> {
     pub inputs: Vec<Coercion<Cast, Handle>>,
 }
 
-pub(crate) fn narrowing_safe<C: crate::Context>(
+pub(crate) enum Narrowing {
+    Unsupported,
+    Structural,
+    Operator(BinaryOperator),
+}
+
+pub(crate) fn narrowing<C: crate::Context>(
+    context: &mut C,
+    expression: &sqlparser::ast::Expr,
+) -> Result<Narrowing, C::Error> {
+    use sqlparser::ast::Expr;
+    if !context.has_catalog() {
+        return Ok(Narrowing::Structural);
+    }
+    let operator = match expression {
+        Expr::BinaryOp { op, .. } if !matches!(op, BinaryOperator::And | BinaryOperator::Or) => {
+            let Some(resolution) = context.operator_coercions(expression)? else {
+                return Ok(Narrowing::Unsupported);
+            };
+            preserving_operator(context, &resolution)?
+        }
+        Expr::AnyOp { right, .. } | Expr::AllOp { right, .. } => {
+            quantified_operator(context, expression, right)?
+        }
+        _ => {
+            return Ok(if structural_narrowing_safe(context, expression)? {
+                Narrowing::Structural
+            } else {
+                Narrowing::Unsupported
+            });
+        }
+    };
+    Ok(operator.map_or(Narrowing::Unsupported, Narrowing::Operator))
+}
+
+fn quantified_operator<C: crate::Context>(
+    context: &mut C,
+    expression: &sqlparser::ast::Expr,
+    right: &sqlparser::ast::Expr,
+) -> Result<Option<BinaryOperator>, C::Error> {
+    use sqlparser::ast::Expr;
+    let Some(resolution) = context.quantified_coercions(expression)? else {
+        return Ok(None);
+    };
+    if !optional_preserves(context, resolution.array.as_ref())? {
+        return Ok(None);
+    }
+    match &resolution.elements {
+        QuantifiedElements::Whole => {}
+        QuantifiedElements::Constructor(conversions)
+        | QuantifiedElements::PushedCast(conversions) => {
+            let mut constructor = crate::support::unnest(right);
+            if matches!(resolution.elements, QuantifiedElements::PushedCast(_)) {
+                let Expr::Cast { expr, .. } = constructor else { return Ok(None) };
+                constructor = crate::support::unnest(expr);
+            }
+            let Expr::Array(array) = constructor else { return Ok(None) };
+            if array.elem.len() != conversions.len() {
+                return Ok(None);
+            }
+            for conversion in conversions {
+                if !optional_preserves(context, conversion.as_ref())? {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    preserving_operator(context, &resolution.comparison)
+}
+
+fn structural_narrowing_safe<C: crate::Context>(
     context: &mut C,
     expression: &sqlparser::ast::Expr,
 ) -> Result<bool, C::Error> {
     use sqlparser::ast::Expr;
-    if !context.has_catalog() {
-        return Ok(true);
-    }
     match expression {
-        Expr::BinaryOp { op, .. } if !matches!(op, BinaryOperator::And | BinaryOperator::Or) => {
-            let Some(resolution) = context.operator_coercions(expression)? else {
-                return Ok(false);
-            };
-            comparison_preserves(context, &resolution, op)
-        }
         Expr::Between { negated, .. } => {
             let Some(resolution) = context.range_coercions(expression)? else {
                 return Ok(false);
@@ -341,8 +402,6 @@ pub(crate) fn narrowing_safe<C: crate::Context>(
         | Expr::Function(_)
         | Expr::Cast { .. }
         | Expr::In { .. }
-        | Expr::AnyOp { .. }
-        | Expr::AllOp { .. }
         | Expr::Like { .. }
         | Expr::ILike { .. }
         | Expr::SimilarTo { .. }

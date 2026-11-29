@@ -294,7 +294,7 @@ pub(super) fn evaluate<D: EvalDialect, C: Context>(
             quantified(state, expression, left, right, matches!(expression, Expr::AnyOp { .. }))
         }
         Expr::Case { operand, conditions, else_result, .. } => {
-            conditional(state, operand.as_deref(), conditions, else_result.as_deref())
+            conditional(state, expression, operand.as_deref(), conditions, else_result.as_deref())
         }
         Expr::Like { expr, pattern, escape_char, .. }
         | Expr::ILike { expr, pattern, escape_char, .. }
@@ -431,6 +431,7 @@ fn function_value<C: Context>(
 
 fn conditional<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
+    occurrence: &Expr,
     tested: Option<&Expr>,
     conditions: &[sqlparser::ast::CaseWhen],
     default: Option<&Expr>,
@@ -441,28 +442,26 @@ fn conditional<D: EvalDialect, C: Context>(
         let input = tested.or_else(|| conditions.first().map(|branch| &branch.condition));
         return unresolved_operands(state, input);
     };
-    let tested_expression = tested;
     let tested = match tested {
-        Some(expression) => Some(forward(state, expression)?),
+        Some(expression) => Some((expression, forward(state, expression)?)),
         None => None,
     };
     let offset = usize::from(default.is_some());
     let mut result = Evaluation::impossible(target.clone());
     let mut reachable = true;
     let mut raises = false;
-    for (branch, value) in conditions.iter().zip(results.iter().skip(offset)) {
+    for (position, (branch, value)) in
+        conditions.iter().zip(results.iter().skip(offset)).enumerate()
+    {
         let condition = forward(state, &branch.condition)?;
         let condition = match &tested {
-            Some(tested) => {
-                let Some(resolution) = state.context.operator_coercions(&branch.condition)? else {
-                    return Ok(Some(Evaluation::unknown(None)));
-                };
-                operator(
+            Some((tested_expression, tested_value)) => {
+                let resolution = state.context.case_comparison(occurrence, position)?;
+                super::comparison_reading(
                     state,
-                    &resolution,
-                    tested.clone(),
-                    condition,
-                    tested_expression.map(|expression| (expression, &branch.condition)),
+                    (tested_expression, tested_value.clone()),
+                    (&branch.condition, condition),
+                    resolution.as_ref(),
                 )?
             }
             None => crate::support::as_condition(condition, state.context),

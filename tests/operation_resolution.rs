@@ -78,17 +78,18 @@ impl Context for Catalog {
         expression: &Expr,
     ) -> Result<Option<OperatorCoercions<Self::Operator, Self::Cast, Self::Type>>, Self::Error>
     {
+        let operator = selected_operator(expression);
         if matches!(expression, Expr::BinaryOp { left, .. } if matches!(&**left, Expr::Identifier(_)))
         {
             return Ok(Some(OperatorCoercions {
-                operator: 1,
+                operator,
                 left: Some(bigint_conversion()),
                 right: Some(Coercion { target: Type::Builtin(BuiltinType::Bigint), steps: vec![] }),
             }));
         }
         if matches!(expression, Expr::BinaryOp { .. }) {
             Ok(Some(OperatorCoercions {
-                operator: 1,
+                operator,
                 left: Some(Coercion {
                     target: Type::Builtin(BuiltinType::Integer),
                     steps: vec![CoercionStep::LiteralInput {
@@ -107,17 +108,22 @@ impl Context for Catalog {
 
     fn operator(
         &mut self,
-        _: &Self::Operator,
+        handle: &Self::Operator,
     ) -> Result<
         Option<
             OperatorDescription<Self::Operator, Self::Function, Self::OperatorFamily, Self::Type>,
         >,
         Self::Error,
     > {
-        Ok(Some(OperatorDescription::builtin(
+        let mut description = OperatorDescription::builtin(
             sqlparser::ast::BinaryOperator::Eq,
             Type::Builtin(BuiltinType::Boolean),
-        )))
+        );
+        if *handle == 2 {
+            description.builtin = None;
+            description.function = Some(20);
+        }
+        Ok(Some(description))
     }
 
     fn cast(
@@ -154,6 +160,20 @@ impl Context for Catalog {
         handle: &Self::Function,
     ) -> Result<Option<Callee<Self::Type>>, Self::Error> {
         use sqlparser_expr_eval::{Builtin, CalleeKind, NullInput, NullResult, Volatility};
+        if *handle == 20 {
+            return Ok(Some(Callee::new(
+                None,
+                NullInput::Strict,
+                NullResult::OnlyOnNullInput,
+                Volatility::Immutable,
+                CalleeKind::Normal,
+                Type::Builtin(BuiltinType::Boolean),
+                false,
+                false,
+                false,
+                20,
+            )));
+        }
         if (10..=12).contains(handle) {
             return Ok(Some(Callee::new(
                 None,
@@ -259,13 +279,25 @@ impl Context for Catalog {
 
     fn quantified_coercions(
         &mut self,
-        _: &Expr,
+        expression: &Expr,
     ) -> Result<
         Option<sqlparser_expr_eval::QuantifiedCoercions<Self::Operator, Self::Cast, Self::Type>>,
         Self::Error,
     > {
+        let comparison = match expression {
+            Expr::AnyOp { left, .. } | Expr::AllOp { left, .. }
+                if matches!(left.as_ref(), Expr::Identifier(_)) =>
+            {
+                OperatorCoercions {
+                    operator: selected_operator(expression),
+                    left: Some(bigint_conversion()),
+                    right: None,
+                }
+            }
+            _ => comparison(),
+        };
         Ok(Some(sqlparser_expr_eval::QuantifiedCoercions {
-            comparison: comparison(),
+            comparison,
             elements: sqlparser_expr_eval::QuantifiedElements::Whole,
             array: None,
         }))
@@ -667,5 +699,137 @@ fn missing_plans_do_not_promote_skipped_operand_failures() {
         )
         .expect("infallible");
         assert!(!evaluation.always_raises(), "{text}: {evaluation:?}");
+    }
+}
+
+fn selected_operator(expression: &Expr) -> u32 {
+    let (Expr::BinaryOp { op: operator, .. }
+    | Expr::AnyOp { compare_op: operator, .. }
+    | Expr::AllOp { compare_op: operator, .. }) = expression
+    else {
+        return 1;
+    };
+    if matches!(operator, sqlparser::ast::BinaryOperator::PGCustomBinaryOperator(parts)
+        if parts.first().is_some_and(|schema| schema == "app"))
+    {
+        2
+    } else {
+        1
+    }
+}
+
+#[test]
+fn qualified_builtin_equality_premise_narrows() {
+    let dialect = PostgreSqlDialect {};
+    for sql in ["x OPERATOR(pg_catalog.=) 5::bigint", "x > 5::bigint"] {
+        let expression = Parser::new(&dialect)
+            .try_with_sql(sql)
+            .expect("SQL parses")
+            .parse_expr()
+            .expect("expression parses");
+        let guarantees = sqlparser_expr_eval::implied(
+            &expression,
+            sqlparser_expr_eval::Outcomes::TRUE,
+            &dialect,
+            &sqlparser_expr_eval::PostgreSqlOptions::default(),
+            &mut Catalog,
+            &Guarantees::new(),
+        )
+        .expect("resolution is infallible");
+        assert_eq!(
+            guarantees.reference(&"x").and_then(sqlparser_expr_eval::Evaluation::constant),
+            Some(&PgValue::Integer(5)),
+            "{sql}",
+        );
+    }
+}
+
+#[test]
+fn qualified_user_operator_does_not_narrow() {
+    let dialect = PostgreSqlDialect {};
+    for sql in
+        ["x OPERATOR(app.=) 5::bigint", "x = ANY (ARRAY[5::bigint])", "x = ALL (ARRAY[5::bigint])"]
+    {
+        let mut expression = Parser::new(&dialect)
+            .try_with_sql(sql)
+            .expect("SQL parses")
+            .parse_expr()
+            .expect("expression parses");
+        if let Expr::AnyOp { compare_op, .. } | Expr::AllOp { compare_op, .. } = &mut expression {
+            *compare_op = sqlparser::ast::BinaryOperator::PGCustomBinaryOperator(vec![
+                "app".into(),
+                "=".into(),
+            ]);
+        }
+        let guarantees = sqlparser_expr_eval::implied(
+            &expression,
+            sqlparser_expr_eval::Outcomes::TRUE,
+            &dialect,
+            &sqlparser_expr_eval::PostgreSqlOptions::default(),
+            &mut Catalog,
+            &Guarantees::new(),
+        )
+        .expect("resolution is infallible");
+        assert!(guarantees.reference(&"x").is_none(), "{sql}");
+        assert!(!guarantees.is_impossible(), "{sql}");
+    }
+}
+
+#[test]
+fn qualified_quantified_builtin_equality_narrows() {
+    let dialect = PostgreSqlDialect {};
+    for sql in ["x = ANY (ARRAY[5::bigint])", "x = ALL (ARRAY[5::bigint])"] {
+        let mut expression = Parser::new(&dialect)
+            .try_with_sql(sql)
+            .expect("SQL parses")
+            .parse_expr()
+            .expect("expression parses");
+        let (Expr::AnyOp { compare_op, .. } | Expr::AllOp { compare_op, .. }) = &mut expression
+        else {
+            panic!("expected quantified comparison");
+        };
+        *compare_op = sqlparser::ast::BinaryOperator::PGCustomBinaryOperator(vec![
+            "pg_catalog".into(),
+            "=".into(),
+        ]);
+        let guarantees = sqlparser_expr_eval::implied(
+            &expression,
+            sqlparser_expr_eval::Outcomes::TRUE,
+            &dialect,
+            &sqlparser_expr_eval::PostgreSqlOptions::default(),
+            &mut Catalog,
+            &Guarantees::new(),
+        )
+        .expect("resolution is infallible");
+        assert_eq!(
+            guarantees.reference(&"x").and_then(sqlparser_expr_eval::Evaluation::constant),
+            Some(&PgValue::Integer(5)),
+            "{sql}",
+        );
+    }
+}
+
+#[test]
+fn qualified_operator_forward_uses_selected_builtin() {
+    let dialect = PostgreSqlDialect {};
+    for (sql, expected) in [
+        ("'5' OPERATOR(pg_catalog.=) 5::int", Some(PgValue::Boolean(true))),
+        ("'5' OPERATOR(pg_catalog.>) 5::int", Some(PgValue::Boolean(true))),
+        ("'5' OPERATOR(app.=) 5::int", None),
+    ] {
+        let expression = Parser::new(&dialect)
+            .try_with_sql(sql)
+            .expect("SQL parses")
+            .parse_expr()
+            .expect("expression parses");
+        let evaluation = evaluate(
+            &expression,
+            &dialect,
+            &sqlparser_expr_eval::PostgreSqlOptions::default(),
+            &mut Catalog,
+            &Guarantees::new(),
+        )
+        .expect("resolution is infallible");
+        assert_eq!(evaluation.constant(), expected.as_ref(), "{sql}");
     }
 }

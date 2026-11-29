@@ -51,15 +51,43 @@ pub fn implied<D: EvalDialect, C: Context>(
     context: &mut C,
     guarantees: &Guarantees<C::Reference, C::Type>,
 ) -> Result<Guarantees<C::Reference, C::Type>, C::Error> {
-    implied_within(
-        expression,
-        outcomes,
-        dialect,
-        options,
-        context,
-        guarantees,
-        &Cell::new(forward::PATH_BUDGET),
-    )
+    let budget = Cell::new(forward::PATH_BUDGET);
+    if let Some(conversion) = context.root_conversion(expression)? {
+        let evaluation = forward::evaluate_within(
+            expression, dialect, options, context, guarantees, &budget,
+        )?;
+        let preserving = crate::resolution::preserving(context, &conversion)?;
+        let source_type = if preserving { evaluation.ty().cloned() } else { None };
+        let evaluation = crate::coercion::apply(context, evaluation, &conversion, false)?;
+        if evaluation.outcomes().intersection(outcomes).is_empty() {
+            return Ok(Guarantees::impossible());
+        }
+        if !preserving {
+            return Ok(guarantees.clone());
+        }
+        let (expression, negated) = unwrapped(expression);
+        let (evaluation, outcomes) = if negated {
+            (
+                Evaluation::condition(evaluation.outcomes().negated(), evaluation.may_raise()),
+                outcomes.negated(),
+            )
+        } else {
+            (evaluation.with_type(source_type), outcomes)
+        };
+        let mut base = guarantees.clone();
+        let mut state = State {
+            dialect,
+            options,
+            context,
+            guarantees: &mut base,
+            budget: &budget,
+            depth: 1,
+        };
+        return Ok(merged(
+            reading_outcomes(&mut state, expression, &evaluation, outcomes)?.into_iter().flatten(),
+        ));
+    }
+    implied_within(expression, outcomes, dialect, options, context, guarantees, &budget)
 }
 
 /// Narrows borrowed comparison operands under the selected operator.
@@ -102,8 +130,14 @@ pub fn implied_comparison<D: EvalDialect, C: Context>(
     }
     let budget = Cell::new(forward::PATH_BUDGET);
     let mut base = guarantees.clone();
-    let mut state =
-        State { dialect, options, context, guarantees: &mut base, budget: &budget, depth: 0 };
+    let mut state = State {
+        dialect,
+        options,
+        context,
+        guarantees: &mut base,
+        budget: &budget,
+        depth: 0,
+    };
     let mut branches = [None, None, None];
     for (slot, outcome) in branches.iter_mut().zip(singles(outcomes)) {
         if let Some(outcome) = outcome
@@ -151,7 +185,8 @@ pub(super) fn implied_each_within<D: EvalDialect, C: Context>(
     budget: &Cell<u32>,
 ) -> Result<Vec<Guarantees<C::Reference, C::Type>>, C::Error> {
     let mut base = guarantees.clone();
-    let mut state = State { dialect, options, context, guarantees: &mut base, budget, depth: 0 };
+    let mut state =
+        State { dialect, options, context, guarantees: &mut base, budget, depth: 0 };
     node_each(&mut state, expression, requests)
 }
 
@@ -231,11 +266,7 @@ fn node_each<D: EvalDialect, C: Context>(
         // depth.
         state.depth += 1;
         let evaluation = forward_of(state, expression)?;
-        for (slot, single) in narrowed.iter_mut().zip(singles(wanted)) {
-            if let Some(single) = single {
-                *slot = Some(branch(state, |s| single_node(s, expression, &evaluation, single))?);
-            }
-        }
+        narrowed = reading_outcomes(state, expression, &evaluation, wanted)?;
         state.depth -= 1;
     }
     Ok(requests
@@ -250,6 +281,23 @@ fn node_each<D: EvalDialect, C: Context>(
             )
         })
         .collect())
+}
+
+#[expect(clippy::type_complexity, reason = "each truth outcome retains its guarantees")]
+fn reading_outcomes<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    expression: &Expr,
+    evaluation: &Evaluation<C::Type>,
+    wanted: Outcomes,
+) -> Result<[Option<Guarantees<C::Reference, C::Type>>; 3], C::Error> {
+    let mut narrowed = [None, None, None];
+    for (slot, single) in narrowed.iter_mut().zip(singles(wanted)) {
+        if let Some(single) = single {
+            *slot =
+                Some(branch(state, |state| single_node(state, expression, evaluation, single))?);
+        }
+    }
+    Ok(narrowed)
 }
 
 /// Whether `outcomes` holds a single outcome.
@@ -326,6 +374,7 @@ fn forward_of<D: EvalDialect, C: Context>(
         state.context,
         state.guarantees,
         state.budget,
+
     )
 }
 
@@ -415,9 +464,11 @@ fn single_node<D: EvalDialect, C: Context>(
     evaluation: &Evaluation<C::Type>,
     outcomes: Outcomes,
 ) -> Result<(), C::Error> {
-    if !crate::resolution::narrowing_safe(state.context, expression)? {
-        return Ok(());
-    }
+    let operator = match crate::resolution::narrowing(state.context, expression)? {
+        crate::resolution::Narrowing::Unsupported => return Ok(()),
+        crate::resolution::Narrowing::Structural => None,
+        crate::resolution::Narrowing::Operator(operator) => Some(operator),
+    };
     // A nothing-known reading narrows nothing, save the structural `coalesce`
     // rule.
     let coalesce = matches!(
@@ -446,7 +497,7 @@ fn single_node<D: EvalDialect, C: Context>(
             return Ok(());
         }
         restrict_subject(state, expression, pruned)?;
-        return shape(state, expression, outcomes);
+        return shape(state, expression, outcomes, operator.as_ref());
     }
     // A non-`boolean` subject reads every value as a condition.
     if outcomes.truth || outcomes.falsity {
@@ -462,6 +513,7 @@ fn shape<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     expression: &Expr,
     outcomes: Outcomes,
+    selected_operator: Option<&BinaryOperator>,
 ) -> Result<(), C::Error> {
     match expression {
         Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
@@ -471,21 +523,37 @@ fn shape<D: EvalDialect, C: Context>(
             and_or(state, &support::and_or_terms(left, right, false), false, outcomes)
         }
         Expr::BinaryOp { left, op, right } => {
-            if *op == BinaryOperator::Eq
+            let operator = selected_operator.unwrap_or(op);
+            if !state.context.has_catalog()
+                && *operator == BinaryOperator::Eq
                 && let Some(operand) = state.dialect.null_equals_operand(left, right, state.options)
             {
                 return is_null_input(state, operand, outcomes);
             }
-            let Some(op) = CmpOp::of(op) else {
+            let Some(op) = CmpOp::of(operator) else {
                 return Ok(());
             };
             comparison(state, left, right, op, outcomes)
         }
         Expr::AnyOp { left, compare_op, right, .. } => {
-            any_all(state, left, right, compare_op, Family::Any, outcomes)
+            any_all(
+                state,
+                left,
+                right,
+                selected_operator.unwrap_or(compare_op),
+                Family::Any,
+                outcomes,
+            )
         }
         Expr::AllOp { left, compare_op, right, .. } => {
-            any_all(state, left, right, compare_op, Family::All, outcomes)
+            any_all(
+                state,
+                left,
+                right,
+                selected_operator.unwrap_or(compare_op),
+                Family::All,
+                outcomes,
+            )
         }
         Expr::Between { expr: value, negated, low, high } => {
             between(state, value, low, high, *negated, outcomes)

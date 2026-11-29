@@ -5,16 +5,37 @@ use core::convert::Infallible;
 
 use sqlparser::{
     ast::{BinaryOperator, Expr, Function},
+    dialect::PostgreSqlDialect,
 };
 use sqlparser_expr_eval::{
     Callee, CalleeKind, CastDescription, CastFunctionArity, Coercion, CoercionStep, CommonType,
-    CommonTypeKind, Context, Evaluation, NullInput, NullResult,
-    OperatorCoercions, OperatorDescription, Resolved, Type,
-    Volatility,
+    CommonTypeKind, Context, Evaluation, EvaluationSettings, Guarantees, NullInput, NullResult,
+    OperatorCoercions, OperatorDescription, Outcomes, PostgreSqlOptions, Resolved, Type,
+    Volatility, evaluate, evaluate_with_facts, implied,
     sql_values::postgres::{BuiltinType, PgValue},
 };
 
-struct Catalog;
+mod common;
+
+struct Catalog {
+    root: usize,
+    conversion: Option<Coercion<u32, u32>>,
+    comparison: Option<BinaryOperator>,
+    root_lookups: usize,
+    arms: Vec<usize>,
+}
+
+impl Catalog {
+    fn new(root: &Expr) -> Self {
+        Self {
+            root: core::ptr::from_ref(root).addr(),
+            conversion: None,
+            comparison: Some(BinaryOperator::Eq),
+            root_lookups: 0,
+            arms: Vec::new(),
+        }
+    }
+}
 
 impl Context for Catalog {
     type Reference = String;
@@ -47,6 +68,32 @@ impl Context for Catalog {
 
     fn has_catalog(&self) -> bool {
         true
+    }
+
+    fn root_conversion(&mut self, root: &Expr) -> Result<Option<Coercion<u32, u32>>, Infallible> {
+        assert_eq!(core::ptr::from_ref(root).addr(), self.root);
+        self.root_lookups += 1;
+        Ok(self.conversion.clone())
+    }
+
+    fn case_comparison(
+        &mut self,
+        expression: &Expr,
+        position: usize,
+    ) -> Result<Option<OperatorCoercions<BinaryOperator, u32, u32>>, Infallible> {
+        assert_eq!(core::ptr::from_ref(expression).addr(), self.root);
+        let Expr::Case { conditions, .. } = expression else { panic!("CASE occurrence") };
+        assert!(position < conditions.len());
+        self.arms.push(position);
+        let conversion = Coercion {
+            target: Type::Builtin(BuiltinType::Integer),
+            steps: vec![CoercionStep::LiteralInput {
+                type_name: Type::Builtin(BuiltinType::Integer),
+            }],
+        };
+        Ok(self.comparison.clone().map(|operator| {
+            OperatorCoercions { operator, left: Some(conversion.clone()), right: Some(conversion) }
+        }))
     }
 
     fn operator_coercions(
@@ -137,8 +184,165 @@ impl Context for Catalog {
 }
 
 #[test]
+fn simple_case_uses_arm_plans_and_preserves_operand_plans() {
+    for (sql, operator, expected) in [
+        ("CASE 2 WHEN 1 + 1 THEN 7 ELSE 9 END", BinaryOperator::Eq, 7),
+        ("CASE 2 WHEN 1 + 1 THEN 7 ELSE 9 END", BinaryOperator::NotEq, 9),
+        ("CASE '02' WHEN '2' THEN 7 ELSE 9 END", BinaryOperator::Eq, 7),
+        ("CASE 2 WHEN 0 THEN 3 WHEN 1 + 1 THEN 7 ELSE 9 END", BinaryOperator::Eq, 7),
+    ] {
+        let expression = common::parse(sql);
+        let mut context = Catalog::new(&expression);
+        context.comparison = Some(operator);
+        let value = evaluate(
+            &expression,
+            &PostgreSqlDialect {},
+            &PostgreSqlOptions::default(),
+            &mut context,
+            &Guarantees::new(),
+        )
+        .expect("catalog resolves");
+        assert_eq!(value.constant(), Some(&PgValue::Integer(expected)), "{sql}");
+        assert_eq!(context.arms[0], 0);
+        if sql.contains("WHEN 0") {
+            assert!(context.arms.contains(&1));
+        }
+    }
+}
+
+#[test]
+fn missing_case_comparison_is_unknown() {
+    let expression = common::parse("CASE 2 WHEN 1 + 1 THEN 7 ELSE 9 END");
+    let mut context = Catalog::new(&expression);
+    context.comparison = None;
+    let value = evaluate(
+        &expression,
+        &PostgreSqlDialect {},
+        &PostgreSqlOptions::default(),
+        &mut context,
+        &Guarantees::new(),
+    )
+    .expect("catalog resolves");
+    assert!(value.constant().is_none());
+}
+
+#[test]
+fn root_cast_function_is_applied_once_and_blocks_narrowing() {
+    let expression = common::parse("x = 1");
+    let mut context = Catalog::new(&expression);
+    context.conversion = Some(Coercion {
+        target: Type::Builtin(BuiltinType::Boolean),
+        steps: vec![CoercionStep::Function(1)],
+    });
+    let guarantees = Guarantees::new();
+    let expected = evaluate(
+        &expression,
+        &PostgreSqlDialect {},
+        &PostgreSqlOptions::default(),
+        &mut context,
+        &guarantees,
+    )
+    .expect("catalog resolves");
+    assert!(!expected.may_be_false());
+    assert_eq!(context.root_lookups, 1);
+    let facts = evaluate_with_facts(
+        &expression,
+        &PostgreSqlDialect {},
+        &PostgreSqlOptions::default(),
+        &mut context,
+        &guarantees,
+        EvaluationSettings::default(),
+    )
+    .expect("catalog resolves");
+    assert_eq!(facts.evaluation(), &expected);
+    assert_eq!(facts.get(&expression).expect("root facts").base(), &expected);
+    assert_eq!(context.root_lookups, 2);
+    let narrowed = implied(
+        &expression,
+        Outcomes::NOT_FALSE,
+        &PostgreSqlDialect {},
+        &PostgreSqlOptions::default(),
+        &mut context,
+        &guarantees,
+    )
+    .expect("catalog resolves");
+    assert!(narrowed.reference(&"x".to_owned()).is_none());
+    assert_eq!(context.root_lookups, 3);
+}
+
+#[test]
+fn root_relabel_preserves_null_inference() {
+    let expression = common::parse("s");
+    let mut context = Catalog::new(&expression);
+    context.conversion = Some(Coercion {
+        target: Type::Builtin(BuiltinType::Text),
+        steps: vec![CoercionStep::Relabel(2)],
+    });
+    let narrowed = implied(
+        &expression,
+        Outcomes::NULL,
+        &PostgreSqlDialect {},
+        &PostgreSqlOptions::default(),
+        &mut context,
+        &Guarantees::new(),
+    )
+    .expect("catalog resolves");
+    assert!(narrowed.reference(&"s".to_owned()).expect("reference narrowed").is_always_null());
+    assert_eq!(context.root_lookups, 1);
+}
+
+#[test]
+fn no_root_conversion_preserves_builtin_inference() {
+    let expression = common::parse("s = 'x' AND lower('X') = 'x'");
+    let mut context = common::Ctx::with_columns(vec![(
+        "s".to_owned(),
+        common::column(Type::Builtin(BuiltinType::Text), false),
+    )])
+    .with_callee(
+        "lower",
+        common::builtin_callee(
+            sqlparser_expr_eval::Builtin::Lower,
+            Type::Builtin(BuiltinType::Text),
+        ),
+    );
+    let guarantees = Guarantees::new();
+    let expected = evaluate(
+        &expression,
+        &PostgreSqlDialect {},
+        &PostgreSqlOptions::default(),
+        &mut context,
+        &guarantees,
+    )
+    .expect("context resolves");
+    let facts = evaluate_with_facts(
+        &expression,
+        &PostgreSqlDialect {},
+        &PostgreSqlOptions::default(),
+        &mut context,
+        &guarantees,
+        EvaluationSettings::default(),
+    )
+    .expect("context resolves");
+    assert_eq!(facts.evaluation(), &expected);
+    let narrowed = implied(
+        &expression,
+        Outcomes::NOT_FALSE,
+        &PostgreSqlDialect {},
+        &PostgreSqlOptions::default(),
+        &mut context,
+        &guarantees,
+    )
+    .expect("context resolves");
+    assert_eq!(
+        narrowed.reference(&"s".to_owned()).expect("reference narrowed").constant(),
+        Some(&PgValue::Text("x".to_owned())),
+    );
+}
+
+#[test]
 fn coercion_volatility_classifies_catalog_functions_and_builtins() {
-    let mut context = Catalog;
+    let expression = common::parse("TRUE");
+    let mut context = Catalog::new(&expression);
     for (handle, expected) in [
         (0, Volatility::Immutable),
         (1, Volatility::Immutable),
@@ -159,7 +363,8 @@ fn coercion_volatility_classifies_catalog_functions_and_builtins() {
 
 #[test]
 fn coercion_volatility_bounds_nested_array_plans() {
-    let mut context = Catalog;
+    let expression = common::parse("TRUE");
+    let mut context = Catalog::new(&expression);
     let mut conversion =
         Coercion { target: Type::Builtin(BuiltinType::Integer), steps: Vec::new() };
     for _ in 0..200 {

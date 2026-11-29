@@ -335,6 +335,37 @@ pub trait Context {
         Ok(None)
     }
 
+    /// Resolves the equality of a simple `CASE` arm at its zero-based position.
+    ///
+    /// # Errors
+    /// Returns the catalog's resolution error.
+    #[expect(
+        clippy::type_complexity,
+        reason = "resolution preserves distinct catalog handle kinds"
+    )]
+    fn case_comparison(
+        &mut self,
+        expression: &Expr,
+        position: usize,
+    ) -> Result<Option<crate::OperatorCoercions<Self::Operator, Self::Cast, Self::Type>>, Self::Error>
+    {
+        let _ = (expression, position);
+        Ok(None)
+    }
+
+    /// Resolves the conversion surrounding a stored expression's root.
+    ///
+    /// # Errors
+    /// Returns the catalog's resolution error.
+    #[expect(clippy::type_complexity, reason = "conversions preserve catalog handle kinds")]
+    fn root_conversion(
+        &mut self,
+        root: &Expr,
+    ) -> Result<Option<crate::Coercion<Self::Cast, Self::Type>>, Self::Error> {
+        let _ = root;
+        Ok(None)
+    }
+
     /// Resolves a function call at its original occurrence.
     ///
     /// # Errors

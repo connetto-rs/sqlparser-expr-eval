@@ -137,13 +137,25 @@ pub(crate) fn volatility<C: Context>(
             let inputs: alloc::vec::Vec<&Expr> = array.elem.iter().collect();
             common(context, crate::CommonTypeKind::Array, &inputs)?
         }
-        Expr::Case { conditions, else_result, .. } => {
+        Expr::Case { operand, conditions, else_result, .. } => {
             let inputs: alloc::vec::Vec<&Expr> = else_result
                 .as_deref()
                 .into_iter()
                 .chain(conditions.iter().map(|branch| &branch.result))
                 .collect();
-            common(context, crate::CommonTypeKind::Case, &inputs)?
+            let mut result = common(context, crate::CommonTypeKind::Case, &inputs)?;
+            if operand.is_some() {
+                for (position, _) in conditions.iter().enumerate() {
+                    result = result.max(
+                        context
+                            .case_comparison(expression, position)?
+                            .map_or(Ok(Volatility::Volatile), |resolution| {
+                                operator(context, &resolution)
+                            })?,
+                    );
+                }
+            }
+            result
         }
         Expr::Cast { .. } => Volatility::Volatile,
         _ => Volatility::Immutable,

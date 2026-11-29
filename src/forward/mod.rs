@@ -47,7 +47,18 @@ pub fn evaluate<D: EvalDialect, C: Context>(
     context: &mut C,
     guarantees: &Guarantees<C::Reference, C::Type>,
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    evaluate_within(expression, dialect, options, context, guarantees, &Cell::new(PATH_BUDGET))
+    let evaluation = evaluate_within(
+        expression,
+        dialect,
+        options,
+        context,
+        guarantees,
+        &Cell::new(PATH_BUDGET),
+    )?;
+    match context.root_conversion(expression)? {
+        Some(conversion) => crate::coercion::apply(context, evaluation, &conversion, false),
+        None => Ok(evaluation),
+    }
 }
 
 /// Evaluates borrowed comparison operands using the selected operator.
@@ -81,25 +92,26 @@ pub fn evaluate_comparison<D: EvalDialect, C: Context>(
     };
     let left_value = forward(&mut state, left)?;
     let right_value = forward(&mut state, right)?;
+    comparison_reading(&mut state, (left, left_value), (right, right_value), plan)
+}
+
+pub(super) fn comparison_reading<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    left: (&Expr, Evaluation<C::Type>),
+    right: (&Expr, Evaluation<C::Type>),
+    plan: Option<&crate::OperatorCoercions<C::Operator, C::Cast, C::Type>>,
+) -> Result<Evaluation<C::Type>, C::Error> {
     match plan {
-        Some(plan) => {
-            resolved::operator(&mut state, plan, left_value, right_value, Some((left, right)))
-        }
+        Some(plan) => resolved::operator(state, plan, left.1, right.1, Some((left.0, right.0))),
         None if state.context.has_catalog() => {
-            Ok(if left_value.always_raises() || right_value.always_raises() {
+            Ok(if left.1.always_raises() || right.1.always_raises() {
                 Evaluation::raising(None)
             } else {
                 Evaluation::unknown(None)
             })
         }
         None => {
-            fold::comparison_values(
-                &mut state,
-                (left, left_value),
-                &sqlparser::ast::BinaryOperator::Eq,
-                (right, right_value),
-                true,
-            )
+            fold::comparison_values(state, left, &sqlparser::ast::BinaryOperator::Eq, right, true)
         }
     }
 }
@@ -142,7 +154,13 @@ pub fn evaluate_with_facts<'expression, D: EvalDialect, C: Context>(
         volatility: crate::Volatility::Immutable,
         last_volatility: crate::Volatility::Immutable,
     };
-    let evaluation = forward(&mut state, expression)?;
+    let mut evaluation = forward(&mut state, expression)?;
+    if let Some(conversion) = state.context.root_conversion(expression)? {
+        let volatility =
+            state.last_volatility.max(crate::coercion_volatility(state.context, &conversion)?);
+        evaluation = crate::coercion::apply(state.context, evaluation, &conversion, false)?;
+        facts.update_root(expression, &evaluation, volatility);
+    }
     Ok(facts.finish(expression, evaluation))
 }
 
