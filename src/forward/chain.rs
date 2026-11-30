@@ -47,11 +47,11 @@ impl<'expression, Reference: Clone + Ord, Handle: Clone + Ord + Debug>
 {
     /// Borrows the flattened original terms of an `AND` or `OR` chain.
     #[must_use]
-    pub fn new(
+    pub fn new<Cast>(
         terms: &[&'expression Expr],
         and: bool,
         guarantees: &Guarantees<Reference, Handle>,
-        facts: &OccurrenceFacts<'expression, Handle>,
+        facts: &OccurrenceFacts<'expression, Handle, Cast>,
         settings: EvaluationSettings,
     ) -> Self {
         let mut cache = ReadCache::default();
@@ -84,6 +84,7 @@ impl<'expression, Reference: Clone + Ord, Handle: Clone + Ord + Debug>
     /// # Errors
     ///
     /// Returns the context's resolution error.
+    #[expect(clippy::type_complexity, reason = "the table and readings share the context's types")]
     pub fn collect<D: EvalDialect, C: Context<Reference = Reference, Type = Handle>>(
         expression: &'expression Expr,
         dialect: &D,
@@ -91,7 +92,7 @@ impl<'expression, Reference: Clone + Ord, Handle: Clone + Ord + Debug>
         context: &mut C,
         guarantees: &Guarantees<Reference, Handle>,
         settings: EvaluationSettings,
-    ) -> Result<Option<(OccurrenceFacts<'expression, Handle>, Self)>, C::Error> {
+    ) -> Result<Option<(OccurrenceFacts<'expression, Handle, C::Cast>, Self)>, C::Error> {
         let root = crate::support::unnest(expression);
         let Expr::BinaryOp { left, op, right } = root else { return Ok(None) };
         let and = match op {
@@ -109,6 +110,8 @@ impl<'expression, Reference: Clone + Ord, Handle: Clone + Ord + Debug>
             nodes: Vec::new(),
             terms: Vec::new(),
             aliases: Vec::new(),
+            identity_casts: Vec::new(),
+            pushed_casts: Vec::new(),
             budget: settings.correlation_budget,
             chain_readings: settings.chain_readings,
         };

@@ -89,6 +89,128 @@ pub(super) fn cast_constructor<D: EvalDialect, C: Context>(
     Ok(finish(&elements, array_type, false, state.context))
 }
 
+/// A written cast over `ARRAY[...]` read with a catalog, `None` when the cast
+/// is no such cast or its target is no array and no domain over one.
+///
+/// PostgreSQL pushes the cast into the constructor. Each element takes an
+/// explicit cast to the element type of the target's base array type, each
+/// sub-array to that base type, and the result takes the cast from the base
+/// type to a domain target.
+pub(super) fn pushed_cast<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    occurrence: &Expr,
+    operand: &Expr,
+    data_type: &DataType,
+) -> Result<Option<Evaluation<C::Type>>, C::Error> {
+    let constructor = support::unnest(operand);
+    let (
+        Expr::Array(array),
+        Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, format: None, .. },
+    ) = (constructor, occurrence)
+    else {
+        return Ok(None);
+    };
+    let Some(target) = state.context.data_type(data_type) else { return Ok(None) };
+    let mut base = target.clone();
+    while let Type::Catalog(handle) = &base
+        && let Some(underlying) = state.context.domain_base(handle)
+    {
+        base = underlying;
+    }
+    let Some(element) = base.element(state.context) else { return Ok(None) };
+    let Some(evaluation) = pushed(state, operand, array, &base, &element)? else {
+        state.volatility = crate::Volatility::Volatile;
+        return Ok(Some(Evaluation::unknown(Some(target))));
+    };
+    if base == target {
+        if let Some(facts) = state.facts.as_mut() {
+            facts.identity_casts.push(super::facts::address(occurrence));
+        }
+        return Ok(Some(evaluation));
+    }
+    let Some(plan) = state.context.explicit_coercion(&base, &target)? else {
+        state.volatility = crate::Volatility::Volatile;
+        return Ok(Some(Evaluation::unknown(Some(target))));
+    };
+    if state.facts.is_some() {
+        state.volatility = state.volatility.max(crate::coercion_volatility(state.context, &plan)?);
+    }
+    crate::coercion::apply(state.context, evaluation, &plan, true).map(Some)
+}
+
+/// The constructor `array`, written as `written` under any parentheses, with
+/// each element cast to `element`, or each to `base` when one is a sub-array,
+/// as PostgreSQL's `transformArrayExpr` casts them. `None` when an element's
+/// type or cast is unresolved.
+fn pushed<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    written: &Expr,
+    array: &Array,
+    base: &Type<C::Type>,
+    element: &Type<C::Type>,
+) -> Result<Option<Evaluation<C::Type>>, C::Error> {
+    let inherited = core::mem::replace(&mut state.volatility, crate::Volatility::Immutable);
+    let evaluation = pushed_elements(state, written, array, base, element)?;
+    if let (Some(evaluation), Some(facts)) = (&evaluation, state.facts.as_mut()) {
+        facts.record_nested(written, evaluation, state.volatility);
+    }
+    state.volatility = inherited.max(state.volatility);
+    Ok(evaluation)
+}
+
+fn pushed_elements<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    written: &Expr,
+    array: &Array,
+    base: &Type<C::Type>,
+    element: &Type<C::Type>,
+) -> Result<Option<Evaluation<C::Type>>, C::Error> {
+    let mut readings = Vec::with_capacity(array.elem.len());
+    let mut multidimensional = false;
+    for item in &array.elem {
+        readings.push(if let Expr::Array(inner) = support::unnest(item) {
+            multidimensional = true;
+            let Some(reading) = pushed(state, item, inner, base, element)? else {
+                return Ok(None);
+            };
+            (true, reading)
+        } else {
+            let reading = forward(state, item)?;
+            multidimensional |= reading.scalar(state.context).is_array();
+            (false, reading)
+        });
+    }
+    let target = if multidimensional { base } else { element };
+    let unknown = Type::Builtin(BuiltinType::Unknown);
+    let mut plans = Vec::with_capacity(readings.len());
+    let mut elements = Vec::with_capacity(readings.len());
+    for (nested, reading) in readings {
+        if nested || reading.always_raises() {
+            plans.push(None);
+            elements.push(if nested { reading } else { Evaluation::raising(Some(target.clone())) });
+            continue;
+        }
+        let source = match reading.ty() {
+            Some(source) => source,
+            None if reading.is_always_null() => &unknown,
+            None => return Ok(None),
+        };
+        let Some(plan) = state.context.explicit_coercion(source, target)? else {
+            return Ok(None);
+        };
+        if state.facts.is_some() {
+            state.volatility =
+                state.volatility.max(crate::coercion_volatility(state.context, &plan)?);
+        }
+        elements.push(crate::coercion::apply(state.context, reading, &plan, true)?);
+        plans.push((!plan.steps.is_empty()).then_some(plan));
+    }
+    if let Some(facts) = state.facts.as_mut() {
+        facts.pushed_casts.push((super::facts::address(support::unnest(written)), plans));
+    }
+    Ok(Some(finish(&elements, Some(base.clone()), false, state.context)))
+}
+
 /// The finished evaluation of the listed `elements` of `array_type`,
 /// multidimensional when an element is an array, impossible when one is,
 /// and carrying the elements' raise.

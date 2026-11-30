@@ -984,8 +984,8 @@ pub(super) fn and_or<D: EvalDialect, C: Context>(
     Ok(Evaluation::condition(outcomes, error))
 }
 
-fn record_chain_aliases<Handle>(
-    facts: &mut super::facts::Collector<Handle>,
+fn record_chain_aliases<Handle, Cast>(
+    facts: &mut super::facts::Collector<Handle, Cast>,
     operands: [&Expr; 2],
     and: bool,
 ) {

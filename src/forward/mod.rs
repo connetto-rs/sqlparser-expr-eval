@@ -142,12 +142,14 @@ pub fn evaluate_with_facts<'expression, D: EvalDialect, C: Context>(
     context: &mut C,
     guarantees: &Guarantees<C::Reference, C::Type>,
     settings: EvaluationSettings,
-) -> Result<ExpressionFacts<'expression, C::Type>, C::Error> {
+) -> Result<ExpressionFacts<'expression, C::Type, C::Cast>, C::Error> {
     let budget = Cell::new(settings.correlation_budget);
     let mut facts = facts::Collector {
         nodes: Vec::new(),
         terms: Vec::new(),
         aliases: Vec::new(),
+        identity_casts: Vec::new(),
+        pushed_casts: Vec::new(),
         budget: settings.correlation_budget,
         chain_readings: settings.chain_readings,
     };
@@ -213,7 +215,7 @@ pub(super) struct State<'a, D: EvalDialect, C: Context> {
     scope: cache::Scope,
     /// How deep the pass has walked, for the depth limit.
     pub(super) depth: u32,
-    facts: Option<&'a mut facts::Collector<C::Type>>,
+    facts: Option<&'a mut facts::Collector<C::Type, C::Cast>>,
     volatility: crate::Volatility,
     last_volatility: crate::Volatility,
 }

@@ -314,6 +314,23 @@ pub trait Context {
         Ok(None)
     }
 
+    /// Resolves an explicit cast from `source` to `target`, applying the type
+    /// modifier a built-in `target` carries, as PostgreSQL casts each element
+    /// of an `ARRAY[...]` constructor a written cast is pushed into. `None`
+    /// when no cast exists.
+    ///
+    /// # Errors
+    /// Returns the catalog's resolution error.
+    #[expect(clippy::type_complexity, reason = "conversions preserve catalog handle kinds")]
+    fn explicit_coercion(
+        &mut self,
+        source: &Type<Self::Type>,
+        target: &Type<Self::Type>,
+    ) -> Result<Option<crate::Coercion<Self::Cast, Self::Type>>, Self::Error> {
+        let _ = (source, target);
+        Ok(None)
+    }
+
     /// Resolves an operator at its original occurrence, including the equality
     /// selected by `NULLIF`.
     ///

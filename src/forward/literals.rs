@@ -109,7 +109,11 @@ pub(super) fn cast<D: EvalDialect, C: Context>(
     data_type: &DataType,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     if state.context.has_catalog() {
+        if let Some(pushed) = super::arrays::pushed_cast(state, occurrence, expr, data_type)? {
+            return Ok(pushed);
+        }
         let source = forward(state, expr)?;
+        record_identity(state, occurrence, expr, &source, data_type);
         if source.always_raises() {
             state.volatility = crate::Volatility::Volatile;
             return Ok(Evaluation::raising(state.context.data_type(data_type)));
@@ -144,7 +148,36 @@ pub(super) fn cast<D: EvalDialect, C: Context>(
         return super::arrays::cast_constructor(state, kind, array, data_type, element);
     }
     let source = forward(state, expr)?;
+    record_identity(state, occurrence, expr, &source, data_type);
     cast_evaluation(state, kind, source, data_type)
+}
+
+/// Records a written cast that PostgreSQL stores as its operand, because the
+/// operand already has the cast's type and type modifier, a domain included.
+/// A cast over `ARRAY[...]` is pushed into its elements instead.
+fn record_identity<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    occurrence: &Expr,
+    operand: &Expr,
+    source: &Evaluation<C::Type>,
+    data_type: &DataType,
+) {
+    if state.facts.is_none()
+        || !matches!(
+            occurrence,
+            Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, format: None, .. }
+        )
+        || matches!(crate::support::unnest(operand), Expr::Array(_))
+    {
+        return;
+    }
+    let Some(target) = state.context.data_type(data_type) else { return };
+    if source.ty() != Some(&target) {
+        return;
+    }
+    if let Some(facts) = state.facts.as_mut() {
+        facts.identity_casts.push(super::facts::address(occurrence));
+    }
 }
 
 /// The dialect's reading of a cast of the already-evaluated `source`, met

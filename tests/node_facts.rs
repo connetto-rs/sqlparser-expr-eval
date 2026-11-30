@@ -4,7 +4,8 @@
 use sqlparser::{ast::Expr, dialect::PostgreSqlDialect};
 use sqlparser_expr_eval::{
     EvaluationSettings, Guarantees, Outcomes, PostgreSqlOptions, Type, evaluate,
-    evaluate_with_facts, sql_values::postgres::BuiltinType,
+    evaluate_with_facts,
+    sql_values::postgres::{BuiltinType, CharLength},
 };
 
 mod common;
@@ -738,8 +739,8 @@ fn retained_chain_refresh_matches_standalone_residual() {
 }
 
 struct DeferredFactsComparison<'a> {
-    eager: &'a sqlparser_expr_eval::ExpressionFacts<'a, String>,
-    collected: &'a sqlparser_expr_eval::OccurrenceFacts<'a, String>,
+    eager: &'a sqlparser_expr_eval::ExpressionFacts<'a, String, core::convert::Infallible>,
+    collected: &'a sqlparser_expr_eval::OccurrenceFacts<'a, String, core::convert::Infallible>,
     root: &'a sqlparser_expr_eval::NodeFacts<String>,
 }
 
@@ -851,4 +852,55 @@ fn deferred_chain_facts_match_eager_facts_node_by_node() {
             }
         }
     }
+}
+
+#[test]
+fn identity_casts_need_the_operand_type_and_modifier() {
+    let mut context = Ctx::with_columns(vec![
+        ("x".into(), column(Type::Builtin(BuiltinType::Integer), true)),
+        ("v".into(), column(Type::Builtin(BuiltinType::Varchar(CharLength::new(3))), true)),
+        ("d".into(), column(Type::Catalog("positive".into()), true)),
+        ("m".into(), column(Type::Catalog("mood".into()), true)),
+    ]);
+    context.domains = vec![("positive".into(), Type::Builtin(BuiltinType::Integer))];
+    for (sql, identity) in [
+        ("x::integer", true),
+        ("CAST((x) AS integer)", true),
+        ("1::integer", true),
+        ("v::varchar(3)", true),
+        ("m::mood", true),
+        ("x::bigint", false),
+        ("'1'::integer", false),
+        ("NULL::integer", false),
+        ("v::varchar", false),
+        ("v::varchar(5)", false),
+        ("d::positive", true),
+        ("x::positive", false),
+        ("ARRAY[x]::integer[]", false),
+    ] {
+        let expression = parse(sql);
+        let facts = evaluate_with_facts(
+            &expression,
+            &PostgreSqlDialect {},
+            &PostgreSqlOptions::default(),
+            &mut context,
+            &Guarantees::new(),
+            EvaluationSettings::default(),
+        )
+        .expect("context resolves");
+        assert_eq!(facts.get(&expression).expect("cast facts").identity_cast(), identity, "{sql}");
+    }
+    let expression = parse("x::integer::integer");
+    let facts = evaluate_with_facts(
+        &expression,
+        &PostgreSqlDialect {},
+        &PostgreSqlOptions::default(),
+        &mut context,
+        &Guarantees::new(),
+        EvaluationSettings::default(),
+    )
+    .expect("context resolves");
+    let Expr::Cast { expr: inner, .. } = &expression else { panic!("expected a cast") };
+    assert!(facts.get(&expression).expect("outer cast").identity_cast());
+    assert!(facts.get(inner).expect("inner cast").identity_cast());
 }
