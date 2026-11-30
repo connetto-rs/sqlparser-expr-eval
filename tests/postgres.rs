@@ -214,6 +214,22 @@ fn an_is_not_null_true_restriction_drops_null() {
 }
 
 #[test]
+fn a_postfix_null_test_reads_like_its_infix_spelling() {
+    for (postfix, infix) in
+        [("x ISNULL", "x IS NULL"), ("x NOTNULL", "x IS NOT NULL"), ("x NOT NULL", "x IS NOT NULL")]
+    {
+        assert_eq!(read(context(), postfix), read(context(), infix), "{postfix}");
+        for outcomes in [Outcomes::TRUE, Outcomes::FALSE] {
+            let written = restrict(context(), postfix, outcomes);
+            let canonical = restrict(context(), infix, outcomes);
+            let x = "x".to_string();
+            assert_eq!(written.reference(&x), canonical.reference(&x), "{postfix}");
+            assert!(written.reference(&x).is_some(), "{postfix}");
+        }
+    }
+}
+
+#[test]
 fn a_scalar_subquery_over_one_row_keeps_the_value_unknown() {
     let evaluation = column(ScalarType::Text(TextRules::DEFAULT), false);
     let context =

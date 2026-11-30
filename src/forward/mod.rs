@@ -139,8 +139,8 @@ fn evaluate_node<D: EvalDialect, C: Context>(
         Expr::Case { operand, conditions, else_result, .. } => {
             functions::case(state, operand.as_deref(), conditions, else_result.as_deref())?
         }
-        Expr::IsNull(expr) => functions::is_null(state, expr, false)?,
-        Expr::IsNotNull(expr) => functions::is_null(state, expr, true)?,
+        Expr::IsNull { expr, .. } => functions::is_null(state, expr, false)?,
+        Expr::IsNotNull { expr, .. } => functions::is_null(state, expr, true)?,
         Expr::IsUnknown(expr) => functions::is_unknown(state, expr, false)?,
         Expr::IsNotUnknown(expr) => functions::is_unknown(state, expr, true)?,
         Expr::IsTrue(expr) => functions::is_true_false(state, expr, true, false)?,

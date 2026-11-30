@@ -420,8 +420,10 @@ fn shape<D: EvalDialect, C: Context>(
         Expr::Cast { expr: operand, data_type, .. } => {
             cast_input(state, operand, data_type, outcomes)
         }
-        Expr::IsNull(inner) | Expr::IsUnknown(inner) => is_null_input(state, inner, outcomes),
-        Expr::IsNotNull(inner) | Expr::IsNotUnknown(inner) => {
+        Expr::IsNull { expr: inner, .. } | Expr::IsUnknown(inner) => {
+            is_null_input(state, inner, outcomes)
+        }
+        Expr::IsNotNull { expr: inner, .. } | Expr::IsNotUnknown(inner) => {
             is_null_input(state, inner, outcomes.negated())
         }
         Expr::IsTrue(inner) => boolean_value(state, inner, true, false, outcomes),

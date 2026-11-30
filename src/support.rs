@@ -340,8 +340,8 @@ pub(crate) fn push_operands<'a>(stack: &mut impl Extend<&'a Expr>, node: &'a Exp
         | Expr::Cast { expr: value, .. }
         | Expr::Collate { expr: value, .. }
         | Expr::UnaryOp { expr: value, .. }
-        | Expr::IsNull(value)
-        | Expr::IsNotNull(value)
+        | Expr::IsNull { expr: value, .. }
+        | Expr::IsNotNull { expr: value, .. }
         | Expr::IsTrue(value)
         | Expr::IsNotTrue(value)
         | Expr::IsFalse(value)
