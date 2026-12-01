@@ -1,11 +1,11 @@
 //! The sets of outcomes an expression can evaluate to.
 
 use alloc::collections::BTreeSet;
-use core::{cmp::Ordering, ops::Bound};
+use core::{cmp::Ordering, convert::Infallible, fmt::Debug, ops::Bound};
 
-use sql_values::postgres::{PgNumeric, PgValue};
+use sql_values::postgres::{BuiltinType, PgNumeric, PgValue};
 
-use super::{ScalarType, scalar::rounded_i64};
+use super::{Context, ScalarType, TextRules, Type};
 
 /// The most values a [`Values::Listed`] set holds before it widens into the
 /// [`Unlisted`] hull of its members.
@@ -273,12 +273,12 @@ fn integer_low(bound: &Bound<PgNumeric>) -> Option<i64> {
     match bound {
         Bound::Unbounded => None,
         Bound::Included(value) => {
-            let rounded = rounded_i64(value)?;
-            Some(if PgNumeric::from(rounded) < *value { rounded.checked_add(1)? } else { rounded })
+            let rounded = value.to_i64_rounded()?;
+            Some(if value.cmp_integer(rounded).is_gt() { rounded.checked_add(1)? } else { rounded })
         }
         Bound::Excluded(value) => {
-            let rounded = rounded_i64(value)?;
-            Some(if PgNumeric::from(rounded) <= *value { rounded.checked_add(1)? } else { rounded })
+            let rounded = value.to_i64_rounded()?;
+            Some(if value.cmp_integer(rounded).is_ge() { rounded.checked_add(1)? } else { rounded })
         }
     }
 }
@@ -289,14 +289,44 @@ fn integer_high(bound: &Bound<PgNumeric>) -> Option<i64> {
     match bound {
         Bound::Unbounded => None,
         Bound::Included(value) => {
-            let rounded = rounded_i64(value)?;
-            Some(if PgNumeric::from(rounded) > *value { rounded.checked_sub(1)? } else { rounded })
+            let rounded = value.to_i64_rounded()?;
+            Some(if value.cmp_integer(rounded).is_lt() { rounded.checked_sub(1)? } else { rounded })
         }
         Bound::Excluded(value) => {
-            let rounded = rounded_i64(value)?;
-            Some(if PgNumeric::from(rounded) >= *value { rounded.checked_sub(1)? } else { rounded })
+            let rounded = value.to_i64_rounded()?;
+            Some(if value.cmp_integer(rounded).is_le() { rounded.checked_sub(1)? } else { rounded })
         }
     }
+}
+
+fn integer_limits(
+    numbers: &mut Interval<PgNumeric>,
+    minimum: i64,
+    maximum: i64,
+) -> (Option<i64>, Option<i64>) {
+    let lower_clamped = match &numbers.low {
+        Bound::Unbounded => true,
+        Bound::Included(value) => value.cmp_integer(minimum).is_le(),
+        Bound::Excluded(value) => value.cmp_integer(minimum).is_lt(),
+    };
+    let low = if lower_clamped {
+        numbers.low = Bound::Included(PgNumeric::from(minimum));
+        Some(minimum)
+    } else {
+        integer_low(&numbers.low)
+    };
+    let upper_clamped = match &numbers.high {
+        Bound::Unbounded => true,
+        Bound::Included(value) => value.cmp_integer(maximum).is_ge(),
+        Bound::Excluded(value) => value.cmp_integer(maximum).is_gt(),
+    };
+    let high = if upper_clamped {
+        numbers.high = Bound::Included(PgNumeric::from(maximum));
+        Some(maximum)
+    } else {
+        integer_high(&numbers.high)
+    };
+    (low, high)
 }
 
 /// Which of true, false and `NULL` a condition may evaluate to.
@@ -364,49 +394,61 @@ impl Outcomes {
 /// Every field over-approximates: `null` and `error` say what may happen,
 /// and `values` holds every non-`NULL` value that may occur.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Evaluation {
-    ty: ScalarType,
+pub struct Evaluation<Handle = Infallible> {
+    ty: Option<Type<Handle>>,
+    collation: TextRules,
     null: bool,
     error: bool,
     values: Values,
 }
 
-impl Evaluation {
-    /// Builds an evaluation and brings `values` to its normal form.
+impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
+    /// Builds an evaluation and normalizes its built-in values.
     #[must_use]
-    pub fn new(ty: ScalarType, null: bool, error: bool, values: Values) -> Self {
-        let mut evaluation = Self { ty, null, error, values };
-        evaluation.normalise();
+    pub fn new(
+        ty: impl Into<Option<Type<Handle>>>,
+        null: bool,
+        error: bool,
+        values: Values,
+    ) -> Self {
+        let ty = ty.into();
+        let collation = if ty == Some(Type::Builtin(BuiltinType::Name)) {
+            TextRules::C
+        } else {
+            TextRules::DEFAULT
+        };
+        let mut evaluation = Self { ty, collation, null, error, values };
+        evaluation.normalise_builtin();
         evaluation
     }
 
     /// Nothing known: any value of `ty`, `NULL`, or an error.
     #[must_use]
-    pub fn unknown(ty: ScalarType) -> Self {
+    pub fn unknown(ty: impl Into<Option<Type<Handle>>>) -> Self {
         Self::new(ty, true, true, Values::Unlisted(Unlisted::any()))
     }
 
     /// Always `NULL`.
     #[must_use]
-    pub fn null(ty: ScalarType) -> Self {
+    pub fn null(ty: impl Into<Option<Type<Handle>>>) -> Self {
         Self::new(ty, true, false, Values::none())
     }
 
     /// Always `value`.
     #[must_use]
-    pub fn known(value: PgValue, ty: ScalarType) -> Self {
+    pub fn known(value: PgValue, ty: impl Into<Option<Type<Handle>>>) -> Self {
         Self::new(ty, false, false, Values::Listed(BTreeSet::from([value])))
     }
 
     /// Always raises an error.
     #[must_use]
-    pub fn raising(ty: ScalarType) -> Self {
+    pub fn raising(ty: impl Into<Option<Type<Handle>>>) -> Self {
         Self::new(ty, false, true, Values::none())
     }
 
     /// No outcome at all, what an expression evaluates to over no row.
     #[must_use]
-    pub fn impossible(ty: ScalarType) -> Self {
+    pub fn impossible(ty: impl Into<Option<Type<Handle>>>) -> Self {
         Self::new(ty, false, false, Values::none())
     }
 
@@ -420,13 +462,33 @@ impl Evaluation {
         if outcomes.falsity {
             values.insert(PgValue::Boolean(false));
         }
-        Self::new(ScalarType::Boolean, outcomes.null, error, Values::Listed(values))
+        Self::new(Type::Builtin(BuiltinType::Boolean), outcomes.null, error, Values::Listed(values))
     }
 
     /// The type of the values.
     #[must_use]
-    pub fn ty(&self) -> &ScalarType {
-        &self.ty
+    pub fn ty(&self) -> Option<&Type<Handle>> {
+        self.ty.as_ref()
+    }
+
+    /// The type's value category under the expression's collation.
+    #[must_use]
+    pub fn scalar<C: Context<Type = Handle>>(&self, context: &C) -> ScalarType {
+        let category = self.ty.as_ref().map_or(ScalarType::Unknown, |ty| ty.scalar(context));
+        if category.is_text() { ScalarType::Text(self.collation) } else { category }
+    }
+
+    /// The expression's collation.
+    #[must_use]
+    pub const fn collation(&self) -> TextRules {
+        self.collation
+    }
+
+    /// The same facts under another collation.
+    #[must_use]
+    pub fn with_collation(mut self, collation: TextRules) -> Self {
+        self.collation = collation;
+        self
     }
 
     /// The non-`NULL` values it may take.
@@ -457,13 +519,13 @@ impl Evaluation {
     /// never raises, which reads as the type of its context.
     #[must_use]
     pub fn is_untyped_null(&self) -> bool {
-        self.ty == ScalarType::Unknown && self.is_always_null()
+        self.ty.is_none() && self.is_always_null()
     }
 
     /// Whether it is an untyped literal or an untyped `NULL`.
     #[must_use]
     pub fn is_untyped(&self) -> bool {
-        self.ty == ScalarType::UnknownLiteral || self.is_untyped_null()
+        self.ty == Some(Type::Builtin(BuiltinType::Unknown)) || self.is_untyped_null()
     }
 
     /// Whether every evaluation raises an error.
@@ -482,10 +544,7 @@ impl Evaluation {
     /// genuine raising value is value-less, which keeps it apart.
     #[must_use]
     pub fn is_uninformative(&self) -> bool {
-        self.ty == ScalarType::Unknown
-            && self.null
-            && self.error
-            && matches!(self.values, Values::Unlisted(_))
+        self.ty.is_none() && self.null && self.error && matches!(self.values, Values::Unlisted(_))
     }
 
     /// Whether it has no outcome at all, not even an error.
@@ -561,9 +620,12 @@ impl Evaluation {
 
     /// The same outcomes read as type `ty`.
     #[must_use]
-    pub fn with_type(mut self, ty: ScalarType) -> Self {
-        self.ty = ty;
-        self.normalise();
+    pub fn with_type(mut self, ty: impl Into<Option<Type<Handle>>>) -> Self {
+        let ty = ty.into();
+        if self.ty != ty {
+            self.ty = ty;
+            self.normalise_builtin();
+        }
         self
     }
 
@@ -571,31 +633,32 @@ impl Evaluation {
     #[must_use]
     pub fn with_values(mut self, values: Values) -> Self {
         self.values = values;
-        self.normalise();
+        self.normalise_builtin();
         self
     }
 
     /// The outcomes both evaluations allow.
     #[must_use]
     pub fn meet(&self, other: &Self) -> Self {
-        let ty = if self.ty.is_untyped() { &other.ty } else { &self.ty };
+        let ty = if self.untyped_type() { &other.ty } else { &self.ty };
         Self::new(
             ty.clone(),
             self.null && other.null,
             self.error && other.error,
             self.values.meet(&other.values),
         )
+        .with_collation(if self.untyped_type() { other.collation } else { self.collation })
     }
 
     /// The outcomes either evaluation allows.
     #[must_use]
     pub fn join(&self, other: &Self) -> Self {
-        let ty = if self.ty == other.ty || other.ty.is_untyped() {
+        let ty = if self.ty == other.ty || other.untyped_type() {
             self.ty.clone()
-        } else if self.ty.is_untyped() {
+        } else if self.untyped_type() {
             other.ty.clone()
         } else {
-            ScalarType::Other(None)
+            None
         };
         Self::new(
             ty,
@@ -603,10 +666,42 @@ impl Evaluation {
             self.error || other.error,
             self.values.join(&other.values),
         )
+        .with_collation(if self.collation == other.collation {
+            self.collation
+        } else {
+            TextRules::UNKNOWN
+        })
     }
 
-    fn normalise(&mut self) {
-        self.drop_values_outside_type();
+    fn untyped_type(&self) -> bool {
+        self.ty.is_none() || self.ty == Some(Type::Builtin(BuiltinType::Unknown))
+    }
+
+    fn normalise_builtin(&mut self) {
+        let category = match &self.ty {
+            Some(Type::Builtin(builtin)) => ScalarType::from(*builtin),
+            Some(Type::Catalog(_)) => ScalarType::Other,
+            None => ScalarType::Unknown,
+        };
+        self.normalise_category(category, None);
+    }
+
+    /// Normalizes values using the context's type definitions.
+    pub fn normalise<C: Context<Type = Handle>>(&mut self, context: &C) {
+        if !matches!(self.ty, Some(Type::Catalog(_))) {
+            return;
+        }
+        let category = self.scalar(context);
+        let labels = self.ty.as_ref().and_then(|ty| ty.enum_labels(context));
+        self.normalise_category(category, labels);
+    }
+
+    fn normalise_category(
+        &mut self,
+        category: ScalarType,
+        labels: Option<&[alloc::string::String]>,
+    ) {
+        self.drop_values_outside_type(category, labels);
         if let Values::Listed(listed) = &self.values
             && listed.len() > LISTED_LIMIT
         {
@@ -619,7 +714,7 @@ impl Evaluation {
         if unlisted.length.low == Bound::Unbounded {
             unlisted.length.low = Bound::Included(0);
         }
-        match &self.ty {
+        match category {
             ScalarType::Boolean => {
                 let listed = [false, true]
                     .into_iter()
@@ -628,10 +723,10 @@ impl Evaluation {
                     .collect();
                 self.values = Values::Listed(listed);
             }
-            ScalarType::Enum(enumeration) if enumeration.labels().len() <= LISTED_LIMIT => {
-                let listed = enumeration
-                    .labels()
-                    .iter()
+            ScalarType::Enum if labels.is_some_and(|labels| labels.len() <= LISTED_LIMIT) => {
+                let listed = labels
+                    .into_iter()
+                    .flatten()
                     .map(|label| PgValue::Text(label.clone()))
                     .filter(|value| unlisted.admits(value))
                     .collect();
@@ -639,11 +734,7 @@ impl Evaluation {
             }
             ScalarType::Integer(integer) => {
                 let (min, max) = integer.range().into_inner();
-                unlisted.numbers = unlisted.numbers.meet(&Interval {
-                    low: Bound::Included(PgNumeric::from(min)),
-                    high: Bound::Included(PgNumeric::from(max)),
-                });
-                match (integer_low(&unlisted.numbers.low), integer_high(&unlisted.numbers.high)) {
+                match integer_limits(&mut unlisted.numbers, min, max) {
                     (Some(low), Some(high)) if low <= high => {
                         let count = i128::from(high) - i128::from(low) + 1;
                         if usize::try_from(count).is_ok_and(|count| count <= LISTED_LIMIT) {
@@ -684,8 +775,8 @@ impl Evaluation {
             }
         };
         if let Values::Unlisted(unlisted) = &self.values
-            && ((self.ty.is_number() && numbers_admit_nothing(unlisted))
-                || (self.ty.is_text() && unlisted.length.is_empty()))
+            && ((category.is_number() && numbers_admit_nothing(unlisted))
+                || (category.is_text() && unlisted.length.is_empty()))
         {
             self.values = Values::none();
         }
@@ -693,19 +784,22 @@ impl Evaluation {
 
     /// Drops the listed values the type cannot hold, as a type resolution
     /// such as a `meet` against a subject's type may leave them behind.
-    fn drop_values_outside_type(&mut self) {
-        let ty = &self.ty;
+    fn drop_values_outside_type(
+        &mut self,
+        category: ScalarType,
+        labels: Option<&[alloc::string::String]>,
+    ) {
         let Values::Listed(listed) = &self.values else {
             return;
         };
         let keep = |value: &PgValue| {
-            match ty {
+            match category {
                 ScalarType::Unknown
                 | ScalarType::UnknownLiteral
                 | ScalarType::Float
-                | ScalarType::Other(_) => true,
-                ScalarType::Enum(enumeration) => {
-                    matches!(value, PgValue::Text(label) if enumeration.position(label).is_some())
+                | ScalarType::Other => true,
+                ScalarType::Enum => {
+                    matches!(value, PgValue::Text(label) if labels.is_none_or(|labels| labels.contains(label)))
                 }
                 ScalarType::Boolean => matches!(value, PgValue::Boolean(_)),
                 ScalarType::Integer(target) => {
@@ -731,7 +825,7 @@ impl Evaluation {
                 ScalarType::Timestamp => {
                     matches!(value, PgValue::Timestamp(_) | PgValue::Date(_))
                 }
-                ScalarType::Array(_) => matches!(value, PgValue::Array(_)),
+                ScalarType::Array => matches!(value, PgValue::Array(_)),
             }
         };
         if listed.iter().any(|value| !keep(value)) {
@@ -747,13 +841,8 @@ mod tests {
     use alloc::collections::BTreeSet;
     use core::{cmp::Ordering, ops::Bound};
 
-    use sql_values::postgres::IntegerType;
-
     use super::*;
-    use crate::{
-        ScalarType, TextRules,
-        guarantees::{Guarantees, Subject},
-    };
+    use crate::guarantees::{Guarantees, Subject};
 
     fn num(text: &str) -> PgNumeric {
         PgNumeric::parse(text).unwrap()
@@ -829,8 +918,8 @@ mod tests {
 
     #[test]
     fn join_widens_the_unlisted_side() {
-        let listed = Evaluation::new(
-            ScalarType::Unknown,
+        let listed = Evaluation::<Infallible>::new(
+            None,
             false,
             false,
             Values::Listed(BTreeSet::from([
@@ -840,8 +929,8 @@ mod tests {
         );
         // A narrow numeric reading joins against the listed side: the
         // intervals widen to hold every member
-        let narrow = Evaluation::new(
-            ScalarType::Numeric,
+        let narrow = Evaluation::<Infallible>::new(
+            Type::Builtin(BuiltinType::Numeric(None)),
             false,
             false,
             Values::Unlisted(Unlisted {
@@ -851,7 +940,7 @@ mod tests {
             }),
         );
         let joined = listed.join(&narrow);
-        assert_eq!(*joined.ty(), ScalarType::Numeric);
+        assert_eq!(joined.ty(), Some(&Type::Builtin(BuiltinType::Numeric(None))));
         assert_eq!(
             joined.values(),
             &Values::Unlisted(Unlisted {
@@ -864,18 +953,21 @@ mod tests {
             })
         );
         // A join against a typed evaluation resolves the type
-        let typed = Evaluation::unknown(ScalarType::Unknown).join(&Evaluation::known(
+        let typed = Evaluation::<Infallible>::unknown(None).join(&Evaluation::<Infallible>::known(
             PgValue::Integer(1),
-            ScalarType::Integer(IntegerType::Integer),
+            Type::Builtin(BuiltinType::Integer),
         ));
-        assert_eq!(*typed.ty(), ScalarType::Integer(IntegerType::Integer));
+        assert_eq!(typed.ty(), Some(&Type::Builtin(BuiltinType::Integer)));
         // Two unrelated types join to an `Other` naming no type
-        let mixed = Evaluation::known(
+        let mixed = Evaluation::<Infallible>::known(
             PgValue::Text(alloc::string::String::from("a")),
-            ScalarType::Text(TextRules::DEFAULT),
+            Type::Builtin(BuiltinType::Text),
         )
-        .join(&Evaluation::known(PgValue::Integer(1), ScalarType::Integer(IntegerType::Integer)));
-        assert_eq!(*mixed.ty(), ScalarType::Other(None));
+        .join(&Evaluation::<Infallible>::known(
+            PgValue::Integer(1),
+            Type::Builtin(BuiltinType::Integer),
+        ));
+        assert_eq!(mixed.ty(), None);
     }
 
     #[test]
@@ -904,6 +996,46 @@ mod tests {
     }
 
     #[test]
+    fn integer_clamping_matches_interval_intersection() {
+        let mut bounds = vec![Bound::Unbounded];
+        for spelling in [
+            "-Infinity",
+            "-9223372036854775809",
+            "-3.5",
+            "0",
+            "3.5",
+            "32767",
+            "32768",
+            "2147483647",
+            "9223372036854775807",
+            "9223372036854775808",
+            "Infinity",
+            "NaN",
+        ] {
+            let value = num(spelling);
+            bounds.extend([Bound::Included(value.clone()), Bound::Excluded(value)]);
+        }
+        for (minimum, maximum) in [
+            (i64::from(i16::MIN), i64::from(i16::MAX)),
+            (i64::from(i32::MIN), i64::from(i32::MAX)),
+            (i64::MIN, i64::MAX),
+        ] {
+            for low in &bounds {
+                for high in &bounds {
+                    let mut actual = Interval { low: low.clone(), high: high.clone() };
+                    let expected = actual.meet(&Interval {
+                        low: Bound::Included(PgNumeric::from(minimum)),
+                        high: Bound::Included(PgNumeric::from(maximum)),
+                    });
+                    let endpoints = (integer_low(&expected.low), integer_high(&expected.high));
+                    assert_eq!(integer_limits(&mut actual, minimum, maximum), endpoints);
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn integer_ends_of_the_number_interval() {
         // `integer_low`
         assert_eq!(integer_low(&Bound::Unbounded), None);
@@ -921,16 +1053,20 @@ mod tests {
 
     #[test]
     fn impossible_evaluation() {
-        assert!(Evaluation::impossible(ScalarType::Text(TextRules::DEFAULT)).is_impossible());
-        assert!(!Evaluation::null(ScalarType::Text(TextRules::DEFAULT)).is_impossible());
-        assert!(!Evaluation::raising(ScalarType::Text(TextRules::DEFAULT)).is_impossible());
+        assert!(
+            Evaluation::<Infallible>::impossible(Type::Builtin(BuiltinType::Text)).is_impossible()
+        );
+        assert!(!Evaluation::<Infallible>::null(Type::Builtin(BuiltinType::Text)).is_impossible());
+        assert!(
+            !Evaluation::<Infallible>::raising(Type::Builtin(BuiltinType::Text)).is_impossible()
+        );
     }
 
     #[test]
     fn normalise_enumerates_small_integer_intervals() {
-        let int4 = ScalarType::Integer(IntegerType::Integer);
+        let int4 = Type::Builtin(BuiltinType::Integer);
         // A small interval enumerates its members, honouring exclusions
-        let evaluation = Evaluation::new(
+        let evaluation = Evaluation::<Infallible>::new(
             int4.clone(),
             false,
             false,
@@ -953,8 +1089,8 @@ mod tests {
             ]))
         );
         // An interval past the listing limit stays a hull
-        let evaluation = Evaluation::new(
-            ScalarType::Integer(IntegerType::Bigint),
+        let evaluation = Evaluation::<Infallible>::new(
+            Type::Builtin(BuiltinType::Bigint),
             false,
             false,
             Values::Listed((1..=65).map(PgValue::Integer).collect()),
@@ -972,7 +1108,7 @@ mod tests {
             })
         );
         // An inverted integer range admits no value of the type
-        let evaluation = Evaluation::new(
+        let evaluation = Evaluation::<Infallible>::new(
             int4,
             false,
             false,
@@ -987,8 +1123,8 @@ mod tests {
         );
         assert!(evaluation.values().is_empty());
         // A low bound past the type's range admits no value
-        let evaluation = Evaluation::new(
-            ScalarType::Integer(IntegerType::Bigint),
+        let evaluation = Evaluation::<Infallible>::new(
+            Type::Builtin(BuiltinType::Bigint),
             false,
             false,
             Values::Unlisted(Unlisted {
@@ -1005,7 +1141,7 @@ mod tests {
 
     #[test]
     fn normalise_collapses_the_empty_string() {
-        let text = ScalarType::Text(TextRules::DEFAULT);
+        let text = Type::Builtin(BuiltinType::Text);
         let length = |low: Bound<u64>, high: Bound<u64>| {
             Unlisted {
                 excluded: BTreeSet::new(),
@@ -1014,7 +1150,7 @@ mod tests {
             }
         };
         // Only the empty string fits
-        let evaluation = Evaluation::new(
+        let evaluation = Evaluation::<Infallible>::new(
             text.clone(),
             false,
             false,
@@ -1027,10 +1163,11 @@ mod tests {
         // An excluded empty string leaves no value
         let mut excluded = length(Bound::Included(0), Bound::Included(0));
         excluded.excluded.insert(PgValue::Text(alloc::string::String::new()));
-        let evaluation = Evaluation::new(text.clone(), false, false, Values::Unlisted(excluded));
+        let evaluation =
+            Evaluation::<Infallible>::new(text.clone(), false, false, Values::Unlisted(excluded));
         assert!(evaluation.values().is_empty());
         // An interval still admitting one character stays unlisted
-        let evaluation = Evaluation::new(
+        let evaluation = Evaluation::<Infallible>::new(
             text,
             false,
             false,
@@ -1043,8 +1180,8 @@ mod tests {
     fn normalise_drops_values_the_type_cannot_hold() {
         // An `int4` holds integers and the integrals in its range, not
         // fractions, out-of-range numerics or text
-        let evaluation = Evaluation::new(
-            ScalarType::Integer(IntegerType::Integer),
+        let evaluation = Evaluation::<Infallible>::new(
+            Type::Builtin(BuiltinType::Integer),
             false,
             false,
             Values::Listed(BTreeSet::from([
@@ -1060,8 +1197,8 @@ mod tests {
             &Values::Listed(BTreeSet::from([PgValue::Integer(1), PgValue::Numeric(num("2")),]))
         );
         // A `smallint` range is narrower still
-        let evaluation = Evaluation::new(
-            ScalarType::Integer(IntegerType::Smallint),
+        let evaluation = Evaluation::<Infallible>::new(
+            Type::Builtin(BuiltinType::Smallint),
             false,
             false,
             Values::Listed(BTreeSet::from([
@@ -1076,8 +1213,8 @@ mod tests {
         // A `timestamp` holds timestamps and their midnights, not text
         let date = sql_values::postgres::parse_date("2024-02-29").unwrap();
         let timestamp = sql_values::postgres::parse_timestamp("2024-02-29 12:34:56").unwrap();
-        let evaluation = Evaluation::new(
-            ScalarType::Timestamp,
+        let evaluation = Evaluation::<Infallible>::new(
+            Type::Builtin(BuiltinType::Timestamp(None)),
             false,
             false,
             Values::Listed(BTreeSet::from([
@@ -1091,24 +1228,24 @@ mod tests {
             &Values::Listed(BTreeSet::from([PgValue::Date(date), PgValue::Timestamp(timestamp)]))
         );
         // A `date` keeps only its dates
-        let evaluation = Evaluation::new(
-            ScalarType::Date,
+        let evaluation = Evaluation::<Infallible>::new(
+            Type::Builtin(BuiltinType::Date),
             false,
             false,
             Values::Listed(BTreeSet::from([PgValue::Date(date), PgValue::Timestamp(timestamp)])),
         );
         assert_eq!(evaluation.values(), &Values::Listed(BTreeSet::from([PgValue::Date(date)])));
         // A `boolean` keeps only booleans
-        let evaluation = Evaluation::new(
-            ScalarType::Boolean,
+        let evaluation = Evaluation::<Infallible>::new(
+            Type::Builtin(BuiltinType::Boolean),
             false,
             false,
             Values::Listed(BTreeSet::from([PgValue::Boolean(true), PgValue::Integer(1)])),
         );
         assert_eq!(evaluation.values(), &Values::Listed(BTreeSet::from([PgValue::Boolean(true)])));
         // A `numeric` keeps only numbers
-        let evaluation = Evaluation::new(
-            ScalarType::Numeric,
+        let evaluation = Evaluation::<Infallible>::new(
+            Type::Builtin(BuiltinType::Numeric(None)),
             false,
             false,
             Values::Listed(BTreeSet::from([
@@ -1173,8 +1310,8 @@ mod tests {
     /// the other members are.
     #[test]
     fn listed_ranges_read_the_members_of_their_kind() {
-        let mixed = Evaluation::new(
-            ScalarType::Other(None),
+        let mixed = Evaluation::<Infallible>::new(
+            None,
             false,
             false,
             Values::Listed(BTreeSet::from([PgValue::Integer(1), PgValue::Text("ab".to_string())])),
@@ -1189,8 +1326,8 @@ mod tests {
         let five = || PgNumeric::from(5);
         let point = || Interval { low: Bound::Included(five()), high: Bound::Included(five()) };
         let degenerate = || {
-            Evaluation::new(
-                ScalarType::Numeric,
+            Evaluation::<Infallible>::new(
+                Type::Builtin(BuiltinType::Numeric(None)),
                 false,
                 false,
                 Values::Unlisted(Unlisted {

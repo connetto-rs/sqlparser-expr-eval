@@ -3,78 +3,88 @@
 use alloc::collections::BTreeSet;
 use core::ops::Bound;
 
-use sql_values::postgres::{IntegerType, PgNumeric, PgValue};
+use sql_values::postgres::{BuiltinType, IntegerType, PgNumeric, PgValue};
 use sqlparser::ast::BinaryOperator;
 
 use crate::{
+    context::Context,
     domain::{Evaluation, Interval, Unlisted, Values},
     forward::fold::{arithmetic_type, interval_contains_zero, neg_bound},
-    scalar::ScalarType,
+    scalar::{ScalarType, Type},
     support::{intervals_disjoint, number_bounds},
 };
 
 /// The result of `left op right` under PostgreSQL's folding and interval
 /// arithmetic.
-pub(super) fn arithmetic(left: &Evaluation, op: &BinaryOperator, right: &Evaluation) -> Evaluation {
+pub(super) fn arithmetic<C: Context>(
+    left: &Evaluation<C::Type>,
+    op: &BinaryOperator,
+    right: &Evaluation<C::Type>,
+    context: &C,
+) -> Evaluation<C::Type> {
     let error = left.may_raise() || right.may_raise();
     let null = left.may_be_null() || right.may_be_null();
-    if let Some(result) = date_days(left, right, op, null, error) {
+    if let Some(result) = date_days(left, right, op, null, error, context) {
         return result;
     }
     // An untyped `NULL` reads as the type of a number on the other side.
-    let number = |side: &Evaluation| side.ty().is_number() || *side.ty() == ScalarType::Float;
+    let number = |side: &Evaluation<C::Type>| {
+        side.scalar(context).is_number() || side.scalar(context) == ScalarType::Float
+    };
     if left.is_untyped_null() && number(right) {
-        let typed = Evaluation::null(right.ty().clone()).with_error(left.may_raise());
-        return arithmetic(&typed, op, right);
+        let typed = Evaluation::null(right.ty().cloned()).with_error(left.may_raise());
+        return arithmetic(&typed, op, right, context);
     }
     if right.is_untyped_null() && number(left) {
-        let typed = Evaluation::null(left.ty().clone()).with_error(right.may_raise());
-        return arithmetic(left, op, &typed);
+        let typed = Evaluation::null(left.ty().cloned()).with_error(right.may_raise());
+        return arithmetic(left, op, &typed, context);
     }
-    let ty = arithmetic_type(left.ty(), right.ty());
-    if !arithmetic_has_operator(left.ty(), op, right.ty()) {
+    let ty = arithmetic_type(left.ty(), right.ty(), context);
+    let category = ty.as_ref().map_or(ScalarType::Unknown, |ty| ty.scalar(context));
+    if !arithmetic_has_operator(&left.scalar(context), op, &right.scalar(context)) {
         // PostgreSQL picks the operator from the operand types before it
         // reads a value, so a pair of modelled types without one raises
         // whatever its values.
-        if modelled(left.ty()) && modelled(right.ty()) {
-            return Evaluation::raising(ScalarType::Unknown);
+        if modelled(&left.scalar(context)) && modelled(&right.scalar(context)) {
+            return Evaluation::raising(None);
         }
         // For a type the reading does not model an operator may exist or not.
-        return Evaluation::new(ScalarType::Unknown, null, true, Values::Unlisted(Unlisted::any()));
+        return Evaluation::new(None, null, true, Values::Unlisted(Unlisted::any()));
     }
     // A `date` and a `timestamp` subtract into an `interval`, which the
     // reading leaves open and which raises past the `interval` range, or for
     // a date past the `timestamp` range.
     let temporal = |ty: &ScalarType| matches!(ty, ScalarType::Date | ScalarType::Timestamp);
-    if temporal(left.ty()) && temporal(right.ty()) {
-        let interval = ScalarType::catalog("interval");
+    if temporal(&left.scalar(context)) && temporal(&right.scalar(context)) {
+        let interval =
+            Type::Builtin(BuiltinType::Interval(sql_values::postgres::IntervalTypmod::UNMODIFIED));
         return Evaluation::new(interval, null, true, Values::Unlisted(Unlisted::any()));
     }
     // The operator is strict, so a `NULL` operand answers `NULL` without a
     // raise, save the widening of a `numeric` side to `double precision`
     // before it, which may overflow.
     if left.is_always_null() || right.is_always_null() {
-        let widened = ty == ScalarType::Float
+        let widened = category == ScalarType::Float
             && [left, right]
                 .iter()
-                .any(|side| *side.ty() == ScalarType::Numeric && !side.is_always_null());
+                .any(|side| side.scalar(context) == ScalarType::Numeric && !side.is_always_null());
         return Evaluation::null(ty).with_error(error || widened);
     }
     // A divisor that is zero whenever it is not `NULL` decides the reading
     // before the dividend's interval does.
     if matches!(op, BinaryOperator::Divide | BinaryOperator::Modulo)
-        && matches!(ty, ScalarType::Integer(_) | ScalarType::Numeric | ScalarType::Float)
+        && matches!(category, ScalarType::Integer(_) | ScalarType::Numeric | ScalarType::Float)
         && is_always_zero(right.values())
     {
         return zero_divisor(left, ty, null, error);
     }
     // Never folded, and a float may overflow or divide by zero.
-    if matches!(ty, ScalarType::Float | ScalarType::Unknown) {
-        let error = error || ty == ScalarType::Float;
+    if matches!(category, ScalarType::Float | ScalarType::Unknown) {
+        let error = error || category == ScalarType::Float;
         return Evaluation::new(ty, null, error, Values::Unlisted(Unlisted::any()));
     }
     if let (Some(left), Some(right)) = (left.constant(), right.constant()) {
-        return match fold_arithmetic(left, op, right, ty.integer_bounds()) {
+        return match fold_arithmetic(left, op, right, category.integer_bounds()) {
             Ok(datum) => Evaluation::known(datum, ty),
             Err(true) => Evaluation::raising(ty),
             Err(false) => Evaluation::new(ty, null, error, Values::Unlisted(Unlisted::any())),
@@ -82,7 +92,8 @@ pub(super) fn arithmetic(left: &Evaluation, op: &BinaryOperator, right: &Evaluat
     }
     let left_interval = number_bounds(left.values());
     let right_interval = number_bounds(right.values());
-    let (values, arith_error) = interval_values(op, &ty, &left_interval, &right_interval, error);
+    let (values, arith_error) =
+        interval_values(op, &category, &left_interval, &right_interval, error);
     Evaluation::new(ty, null, arith_error, values)
 }
 
@@ -93,7 +104,12 @@ fn is_always_zero(values: &Values) -> bool {
 
 /// `left / 0` or `left % 0` of type `ty`, which raises `division by zero`
 /// on a dividend that is not `NULL`, save a `NaN` one, which answers `NaN`.
-fn zero_divisor(left: &Evaluation, ty: ScalarType, null: bool, error: bool) -> Evaluation {
+fn zero_divisor<Handle: Clone + Ord + core::fmt::Debug>(
+    left: &Evaluation<Handle>,
+    ty: Option<Type<Handle>>,
+    null: bool,
+    error: bool,
+) -> Evaluation<Handle> {
     let is_nan = |value: &PgValue| value.as_numeric().is_some_and(|number| number.is_nan());
     let divides = match left.values() {
         Values::Listed(listed) => !listed.iter().all(is_nan),
@@ -117,8 +133,8 @@ fn modelled(ty: &ScalarType) -> bool {
             | ScalarType::Text(_)
             | ScalarType::Date
             | ScalarType::Timestamp
-            | ScalarType::Enum(_)
-            | ScalarType::Array(_)
+            | ScalarType::Enum
+            | ScalarType::Array
     )
 }
 
@@ -162,15 +178,16 @@ fn date_day_differences(
 /// reads with the integer as a count of days. PostgreSQL has these operators
 /// for `integer` alone (a `smallint` widens to it), so `bigint` and
 /// `timestamp` with an integer raise.
-fn date_days(
-    left: &Evaluation,
-    right: &Evaluation,
+fn date_days<C: Context>(
+    left: &Evaluation<C::Type>,
+    right: &Evaluation<C::Type>,
     op: &BinaryOperator,
     null: bool,
     error: bool,
-) -> Option<Evaluation> {
-    let integer_type = ScalarType::Integer(IntegerType::Integer);
-    match (left.ty(), right.ty()) {
+    context: &C,
+) -> Option<Evaluation<C::Type>> {
+    let integer_type = Type::Builtin(BuiltinType::Integer);
+    match (left.scalar(context), right.scalar(context)) {
         (ScalarType::Date, ScalarType::Date) if *op == BinaryOperator::Minus => {
             return Some(match (left.values(), right.values()) {
                 (Values::Listed(lefts), Values::Listed(rights)) => {
@@ -188,21 +205,21 @@ fn date_days(
         }
         (ScalarType::Timestamp, ScalarType::Integer(_))
         | (ScalarType::Integer(_), ScalarType::Timestamp) => {
-            return Some(Evaluation::raising(ScalarType::Timestamp));
+            return Some(Evaluation::raising(Type::Builtin(BuiltinType::Timestamp(None))));
         }
         (ScalarType::Date, ScalarType::Integer(IntegerType::Bigint))
         | (ScalarType::Integer(IntegerType::Bigint), ScalarType::Date) => {
-            return Some(Evaluation::raising(ScalarType::Date));
+            return Some(Evaluation::raising(Type::Builtin(BuiltinType::Date)));
         }
         _ => {}
     }
-    let (temporal, integer, sign) = match (left.ty(), right.ty(), op) {
+    let (temporal, integer, sign) = match (left.scalar(context), right.scalar(context), op) {
         (ScalarType::Date, ScalarType::Integer(_), BinaryOperator::Plus) => (left, right, 1),
         (ScalarType::Date, ScalarType::Integer(_), BinaryOperator::Minus) => (left, right, -1),
         (ScalarType::Integer(_), ScalarType::Date, BinaryOperator::Plus) => (right, left, 1),
         (ScalarType::Date, ScalarType::Integer(_), _)
         | (ScalarType::Integer(_), ScalarType::Date, _) => {
-            return Some(Evaluation::raising(ScalarType::Date));
+            return Some(Evaluation::raising(Type::Builtin(BuiltinType::Date)));
         }
         _ => return None,
     };
@@ -210,7 +227,7 @@ fn date_days(
     else {
         // A shifted date may leave the date range, which raises.
         return Some(Evaluation::new(
-            ScalarType::Date,
+            Type::Builtin(BuiltinType::Date),
             null,
             true,
             Values::Unlisted(Unlisted::any()),
@@ -245,7 +262,7 @@ fn date_days(
         }
     }
     let values = if misfitted { Values::Unlisted(Unlisted::any()) } else { Values::Listed(values) };
-    Some(Evaluation::new(ScalarType::Date, null, raises, values))
+    Some(Evaluation::new(Type::Builtin(BuiltinType::Date), null, raises, values))
 }
 
 /// The fold of a constant arithmetic operation, `Err(true)` when it raises.
@@ -578,27 +595,37 @@ fn ceil_number(value: &PgNumeric) -> Option<PgNumeric> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scalar::TextRules;
+    use crate::test_context::ColumnContext;
 
     fn number(text: &str) -> PgNumeric {
         PgNumeric::parse(text).expect("a number")
     }
 
     fn known_int(value: i64, width: IntegerType) -> Evaluation {
-        Evaluation::known(PgValue::Integer(value), ScalarType::Integer(width))
+        Evaluation::known(
+            PgValue::Integer(value),
+            Some(Type::Builtin(match width {
+                IntegerType::Smallint => BuiltinType::Smallint,
+                IntegerType::Integer => BuiltinType::Integer,
+                IntegerType::Bigint => BuiltinType::Bigint,
+            })),
+        )
     }
 
     fn known_number(text: &str) -> Evaluation {
-        Evaluation::known(PgValue::Numeric(number(text)), ScalarType::Numeric)
+        Evaluation::known(
+            PgValue::Numeric(number(text)),
+            Some(Type::Builtin(BuiltinType::Numeric(None))),
+        )
     }
 
     fn known_date(text: &str) -> Evaluation {
         let date = sql_values::postgres::parse_date(text).expect("a date");
-        Evaluation::known(PgValue::Date(date), ScalarType::Date)
+        Evaluation::known(PgValue::Date(date), Some(Type::Builtin(BuiltinType::Date)))
     }
 
     /// The evaluation whose numbers lie between two bounds.
-    fn unlisted(ty: ScalarType, low: &str, high: &str) -> Evaluation {
+    fn unlisted(ty: Option<Type>, low: &str, high: &str) -> Evaluation {
         Evaluation::new(
             ty,
             false,
@@ -635,11 +662,14 @@ mod tests {
 
     /// The one value a constant pair folds to.
     fn folded(left: &Evaluation, op: &BinaryOperator, right: &Evaluation) -> PgValue {
-        arithmetic(left, op, right).constant().expect("a fold to a single value").clone()
+        arithmetic(left, op, right, &ColumnContext::new())
+            .constant()
+            .expect("a fold to a single value")
+            .clone()
     }
 
     /// A raising result of the right type.
-    fn raised(result: &Evaluation, ty: &ScalarType) {
+    fn raised(result: &Evaluation, ty: Option<&Type>) {
         assert_eq!(result.ty(), ty);
         assert!(result.may_raise());
     }
@@ -647,27 +677,40 @@ mod tests {
     /// Float pairs are never folded, and may overflow or divide by zero.
     #[test]
     fn float_pairs_are_never_folded() {
-        let float =
-            Evaluation::new(ScalarType::Float, false, false, Values::Unlisted(Unlisted::any()));
-        let result = arithmetic(&float, &BinaryOperator::Plus, &float);
-        assert_eq!(*result.ty(), ScalarType::Float);
+        let float = Evaluation::new(
+            Some(Type::Builtin(BuiltinType::DoublePrecision)),
+            false,
+            false,
+            Values::Unlisted(Unlisted::any()),
+        );
+        let result = arithmetic(&float, &BinaryOperator::Plus, &float, &ColumnContext::new());
+        assert_eq!(result.ty().cloned(), Some(Type::Builtin(BuiltinType::DoublePrecision)));
         assert!(result.may_raise());
         let one = known_int(1, IntegerType::Integer);
-        assert!(arithmetic(&one, &BinaryOperator::Divide, &float).may_raise());
+        assert!(
+            arithmetic(&one, &BinaryOperator::Divide, &float, &ColumnContext::new()).may_raise()
+        );
     }
 
     /// A `numeric` widens to `double precision` before the operator reads a
     /// `NULL` side, and may overflow it.
     #[test]
     fn a_numeric_widening_may_raise_beside_a_null_float() {
-        let numeric =
-            Evaluation::new(ScalarType::Numeric, false, false, Values::Unlisted(Unlisted::any()));
-        let null = Evaluation::null(ScalarType::Float);
-        let result = arithmetic(&numeric, &BinaryOperator::Multiply, &null);
+        let numeric = Evaluation::new(
+            Some(Type::Builtin(BuiltinType::Numeric(None))),
+            false,
+            false,
+            Values::Unlisted(Unlisted::any()),
+        );
+        let null = Evaluation::null(Some(Type::Builtin(BuiltinType::DoublePrecision)));
+        let result = arithmetic(&numeric, &BinaryOperator::Multiply, &null, &ColumnContext::new());
         assert!(result.may_be_null());
         assert!(result.may_raise());
-        let null_numeric = Evaluation::null(ScalarType::Numeric);
-        assert!(!arithmetic(&null_numeric, &BinaryOperator::Multiply, &null).may_raise());
+        let null_numeric = Evaluation::null(Some(Type::Builtin(BuiltinType::Numeric(None))));
+        assert!(
+            !arithmetic(&null_numeric, &BinaryOperator::Multiply, &null, &ColumnContext::new())
+                .may_raise()
+        );
     }
 
     /// A pair PostgreSQL has no operator for raises, on every operator.
@@ -680,39 +723,69 @@ mod tests {
             BinaryOperator::Divide,
             BinaryOperator::Modulo,
         ] {
-            let result = arithmetic(&date, &op, &date);
-            raised(&result, &ScalarType::Unknown);
+            let result = arithmetic(&date, &op, &date, &ColumnContext::new());
+            raised(&result, None);
         }
         // `date + float` has no operator either
-        let float =
-            Evaluation::new(ScalarType::Float, false, false, Values::Unlisted(Unlisted::any()));
-        raised(&arithmetic(&date, &BinaryOperator::Plus, &float), &ScalarType::Unknown);
+        let float = Evaluation::new(
+            Some(Type::Builtin(BuiltinType::DoublePrecision)),
+            false,
+            false,
+            Values::Unlisted(Unlisted::any()),
+        );
+        raised(&arithmetic(&date, &BinaryOperator::Plus, &float, &ColumnContext::new()), None);
         let text = Evaluation::new(
-            ScalarType::Text(TextRules::DEFAULT),
+            Some(Type::Builtin(BuiltinType::Text)),
             false,
             false,
             Values::Unlisted(Unlisted::any()),
         );
         // Neither `int4 + text` nor `text + text` has an operator
         raised(
-            &arithmetic(&known_int(1, IntegerType::Integer), &BinaryOperator::Plus, &text),
-            &ScalarType::Unknown,
+            &arithmetic(
+                &known_int(1, IntegerType::Integer),
+                &BinaryOperator::Plus,
+                &text,
+                &ColumnContext::new(),
+            ),
+            None,
         );
-        raised(&arithmetic(&text, &BinaryOperator::Plus, &text), &ScalarType::Unknown);
+        raised(&arithmetic(&text, &BinaryOperator::Plus, &text, &ColumnContext::new()), None);
         // Two `timestamp`s have no operator between them
-        let timestamp =
-            Evaluation::new(ScalarType::Timestamp, false, false, Values::Unlisted(Unlisted::any()));
-        raised(&arithmetic(&timestamp, &BinaryOperator::Plus, &timestamp), &ScalarType::Unknown);
-        let boolean =
-            Evaluation::new(ScalarType::Boolean, false, false, Values::Unlisted(Unlisted::any()));
+        let timestamp = Evaluation::new(
+            Some(Type::Builtin(BuiltinType::Timestamp(None))),
+            false,
+            false,
+            Values::Unlisted(Unlisted::any()),
+        );
         raised(
-            &arithmetic(&boolean, &BinaryOperator::Plus, &known_int(1, IntegerType::Integer)),
-            &ScalarType::Unknown,
+            &arithmetic(&timestamp, &BinaryOperator::Plus, &timestamp, &ColumnContext::new()),
+            None,
+        );
+        let boolean = Evaluation::new(
+            Some(Type::Builtin(BuiltinType::Boolean)),
+            false,
+            false,
+            Values::Unlisted(Unlisted::any()),
+        );
+        raised(
+            &arithmetic(
+                &boolean,
+                &BinaryOperator::Plus,
+                &known_int(1, IntegerType::Integer),
+                &ColumnContext::new(),
+            ),
+            None,
         );
         // `double precision` has no `%`
         raised(
-            &arithmetic(&float, &BinaryOperator::Modulo, &known_int(2, IntegerType::Integer)),
-            &ScalarType::Unknown,
+            &arithmetic(
+                &float,
+                &BinaryOperator::Modulo,
+                &known_int(2, IntegerType::Integer),
+                &ColumnContext::new(),
+            ),
+            None,
         );
     }
 
@@ -721,10 +794,15 @@ mod tests {
     /// `NULL::date + '2020-01-01'::date` does.
     #[test]
     fn operator_less_pairs_raise_whatever_their_values() {
-        let date = Evaluation::null(ScalarType::Date);
+        let date = Evaluation::null(Some(Type::Builtin(BuiltinType::Date)));
         raised(
-            &arithmetic(&date, &BinaryOperator::Plus, &known_date("2020-01-01")),
-            &ScalarType::Unknown,
+            &arithmetic(
+                &date,
+                &BinaryOperator::Plus,
+                &known_date("2020-01-01"),
+                &ColumnContext::new(),
+            ),
+            None,
         );
     }
 
@@ -733,19 +811,36 @@ mod tests {
     /// `NULL + true` raises while `current_date - NULL` is an `integer`.
     #[test]
     fn an_untyped_null_resolves_against_the_other_side() {
-        let null = Evaluation::null(ScalarType::Unknown);
-        let plus_one =
-            arithmetic(&null, &BinaryOperator::Plus, &known_int(1, IntegerType::Integer));
+        let null = Evaluation::null(None);
+        let plus_one = arithmetic(
+            &null,
+            &BinaryOperator::Plus,
+            &known_int(1, IntegerType::Integer),
+            &ColumnContext::new(),
+        );
         assert!(!plus_one.may_raise());
         assert!(plus_one.may_be_null());
-        assert_eq!(*plus_one.ty(), ScalarType::Integer(IntegerType::Integer));
-        let float =
-            Evaluation::new(ScalarType::Float, true, false, Values::Unlisted(Unlisted::any()));
-        assert!(arithmetic(&float, &BinaryOperator::Modulo, &null).always_raises());
-        let boolean = Evaluation::known(PgValue::Boolean(true), ScalarType::Boolean);
-        let plus_true = arithmetic(&null, &BinaryOperator::Plus, &boolean);
+        assert_eq!(plus_one.ty().cloned(), Some(Type::Builtin(BuiltinType::Integer)));
+        let float = Evaluation::new(
+            Some(Type::Builtin(BuiltinType::DoublePrecision)),
+            true,
+            false,
+            Values::Unlisted(Unlisted::any()),
+        );
+        assert!(
+            arithmetic(&float, &BinaryOperator::Modulo, &null, &ColumnContext::new())
+                .always_raises()
+        );
+        let boolean =
+            Evaluation::known(PgValue::Boolean(true), Some(Type::Builtin(BuiltinType::Boolean)));
+        let plus_true = arithmetic(&null, &BinaryOperator::Plus, &boolean, &ColumnContext::new());
         assert!(plus_true.may_raise());
-        let minus_null = arithmetic(&known_date("2020-01-01"), &BinaryOperator::Minus, &null);
+        let minus_null = arithmetic(
+            &known_date("2020-01-01"),
+            &BinaryOperator::Minus,
+            &null,
+            &ColumnContext::new(),
+        );
         assert!(minus_null.may_raise());
         assert!(minus_null.may_be_null());
     }
@@ -755,15 +850,24 @@ mod tests {
     /// `interval` range or for a date past the `timestamp` range.
     #[test]
     fn timestamps_subtract_into_an_interval() {
-        let timestamp =
-            Evaluation::new(ScalarType::Timestamp, false, false, Values::Unlisted(Unlisted::any()));
+        let timestamp = Evaluation::new(
+            Some(Type::Builtin(BuiltinType::Timestamp(None))),
+            false,
+            false,
+            Values::Unlisted(Unlisted::any()),
+        );
         for (left, right) in [
             (&timestamp, &timestamp),
             (&known_date("2020-01-01"), &timestamp),
             (&timestamp, &known_date("2020-01-01")),
         ] {
-            let difference = arithmetic(left, &BinaryOperator::Minus, right);
-            assert_eq!(*difference.ty(), ScalarType::catalog("interval"));
+            let difference = arithmetic(left, &BinaryOperator::Minus, right, &ColumnContext::new());
+            assert_eq!(
+                difference.ty().cloned(),
+                Some(Type::Builtin(BuiltinType::Interval(
+                    sql_values::postgres::IntervalTypmod::UNMODIFIED
+                )))
+            );
             assert!(difference.may_raise());
             assert!(matches!(difference.values(), Values::Unlisted(_)));
         }
@@ -786,13 +890,18 @@ mod tests {
     #[test]
     fn an_unbounded_integer_operand_may_overflow() {
         let x = Evaluation::new(
-            ScalarType::Integer(IntegerType::Integer),
+            Some(Type::Builtin(BuiltinType::Integer)),
             false,
             false,
             Values::Unlisted(Unlisted::any()),
         );
-        let result = arithmetic(&x, &BinaryOperator::Plus, &known_int(1, IntegerType::Integer));
-        assert_eq!(*result.ty(), ScalarType::Integer(IntegerType::Integer));
+        let result = arithmetic(
+            &x,
+            &BinaryOperator::Plus,
+            &known_int(1, IntegerType::Integer),
+            &ColumnContext::new(),
+        );
+        assert_eq!(result.ty().cloned(), Some(Type::Builtin(BuiltinType::Integer)));
         assert!(result.may_raise());
     }
 
@@ -800,7 +909,7 @@ mod tests {
     #[test]
     fn dividing_an_open_interval_keeps_the_open_ends() {
         let x = Evaluation::new(
-            ScalarType::Numeric,
+            Some(Type::Builtin(BuiltinType::Numeric(None))),
             false,
             false,
             Values::Unlisted(Unlisted {
@@ -812,7 +921,8 @@ mod tests {
                 length: Interval::unbounded(),
             }),
         );
-        let result = arithmetic(&x, &BinaryOperator::Divide, &known_number("2"));
+        let result =
+            arithmetic(&x, &BinaryOperator::Divide, &known_number("2"), &ColumnContext::new());
         let numbers = result_numbers(&result);
         assert_eq!(numbers.low, Bound::Excluded(PgNumeric::from(0_i64)));
         assert_eq!(numbers.high, Bound::Excluded(number("5")));
@@ -834,18 +944,21 @@ mod tests {
             &known_int(32767, IntegerType::Smallint),
             &BinaryOperator::Plus,
             &known_int(1, IntegerType::Smallint),
+            &ColumnContext::new(),
         );
-        raised(&result, &ScalarType::Integer(IntegerType::Smallint));
+        raised(&result, Some(&Type::Builtin(BuiltinType::Smallint)));
         let result = arithmetic(
             &known_int(i64::from(i16::MIN), IntegerType::Smallint),
             &BinaryOperator::Plus,
             &known_int(-1, IntegerType::Smallint),
+            &ColumnContext::new(),
         );
-        raised(&result, &ScalarType::Integer(IntegerType::Smallint));
+        raised(&result, Some(&Type::Builtin(BuiltinType::Smallint)));
         let result = arithmetic(
             &known_int(i64::from(i16::MIN), IntegerType::Smallint),
             &BinaryOperator::Modulo,
             &known_int(-1, IntegerType::Smallint),
+            &ColumnContext::new(),
         );
         assert_eq!(result.constant(), Some(&PgValue::Integer(0)));
 
@@ -853,14 +966,16 @@ mod tests {
             &known_int(2_147_483_647, IntegerType::Integer),
             &BinaryOperator::Plus,
             &known_int(1, IntegerType::Integer),
+            &ColumnContext::new(),
         );
-        raised(&result, &ScalarType::Integer(IntegerType::Integer));
+        raised(&result, Some(&Type::Builtin(BuiltinType::Integer)));
         let result = arithmetic(
             &known_int(2_147_483_647, IntegerType::Integer),
             &BinaryOperator::Multiply,
             &known_int(2, IntegerType::Integer),
+            &ColumnContext::new(),
         );
-        raised(&result, &ScalarType::Integer(IntegerType::Integer));
+        raised(&result, Some(&Type::Builtin(BuiltinType::Integer)));
         // the `int4` operand widens the pair to `int8`, whose range the
         // sum fits
         assert_eq!(
@@ -877,17 +992,20 @@ mod tests {
             &known_int(i64::MIN, IntegerType::Bigint),
             &BinaryOperator::Divide,
             &known_int(-1, IntegerType::Bigint),
+            &ColumnContext::new(),
         );
-        raised(&result, &ScalarType::Integer(IntegerType::Bigint));
+        raised(&result, Some(&Type::Builtin(BuiltinType::Bigint)));
         let result = arithmetic(
             &known_int(i64::MIN, IntegerType::Bigint),
             &BinaryOperator::Modulo,
             &known_int(-1, IntegerType::Bigint),
+            &ColumnContext::new(),
         );
         assert_eq!(result.constant(), Some(&PgValue::Integer(0)));
+    }
 
-        // division truncates toward zero, the remainder takes the sign of
-        // the dividend, and a zero divisor raises
+    #[test]
+    fn integer_division_truncates_and_zero_divisors_raise() {
         assert_eq!(
             folded(
                 &known_int(-7, IntegerType::Integer),
@@ -916,14 +1034,16 @@ mod tests {
             &known_int(7, IntegerType::Integer),
             &BinaryOperator::Divide,
             &known_int(0, IntegerType::Integer),
+            &ColumnContext::new(),
         );
-        raised(&result, &ScalarType::Integer(IntegerType::Integer));
+        raised(&result, Some(&Type::Builtin(BuiltinType::Integer)));
         let result = arithmetic(
             &known_int(7, IntegerType::Integer),
             &BinaryOperator::Modulo,
             &known_int(0, IntegerType::Integer),
+            &ColumnContext::new(),
         );
-        raised(&result, &ScalarType::Integer(IntegerType::Integer));
+        raised(&result, Some(&Type::Builtin(BuiltinType::Integer)));
 
         // a non-arithmetic operator on integers raises, as PostgreSQL's
         // `operator does not exist` does
@@ -931,8 +1051,9 @@ mod tests {
             &known_int(1, IntegerType::Integer),
             &BinaryOperator::And,
             &known_int(2, IntegerType::Integer),
+            &ColumnContext::new(),
         );
-        raised(&result, &ScalarType::Integer(IntegerType::Integer));
+        raised(&result, Some(&Type::Builtin(BuiltinType::Integer)));
     }
 
     /// Constant numeric pairs fold at the numeric scale rules, and a pair
@@ -959,16 +1080,27 @@ mod tests {
             folded(&known_number("7.5"), &BinaryOperator::Modulo, &known_number("2")),
             PgValue::Numeric(number("1.5"))
         );
-        let result = arithmetic(&known_number("1.5"), &BinaryOperator::Divide, &known_number("0"));
-        raised(&result, &ScalarType::Numeric);
+        let result = arithmetic(
+            &known_number("1.5"),
+            &BinaryOperator::Divide,
+            &known_number("0"),
+            &ColumnContext::new(),
+        );
+        raised(&result, Some(&Type::Builtin(BuiltinType::Numeric(None))));
 
         let big = known_number(&"9".repeat(131_072));
-        let result = arithmetic(&big, &BinaryOperator::Plus, &known_number("1"));
-        raised(&result, &ScalarType::Numeric);
+        let result =
+            arithmetic(&big, &BinaryOperator::Plus, &known_number("1"), &ColumnContext::new());
+        raised(&result, Some(&Type::Builtin(BuiltinType::Numeric(None))));
 
         // a non-arithmetic operator on numerics leaves the values undecided
-        let result = arithmetic(&known_number("1.5"), &BinaryOperator::Or, &known_number("2.0"));
-        assert_eq!(*result.ty(), ScalarType::Numeric);
+        let result = arithmetic(
+            &known_number("1.5"),
+            &BinaryOperator::Or,
+            &known_number("2.0"),
+            &ColumnContext::new(),
+        );
+        assert_eq!(result.ty().cloned(), Some(Type::Builtin(BuiltinType::Numeric(None))));
         assert!(!result.may_raise());
         assert!(matches!(result.values(), Values::Unlisted(_)));
     }
@@ -981,8 +1113,9 @@ mod tests {
             &known_date("2020-01-31"),
             &BinaryOperator::Plus,
             &known_int(1, IntegerType::Integer),
+            &ColumnContext::new(),
         );
-        assert_eq!(*result.ty(), ScalarType::Date);
+        assert_eq!(result.ty().cloned(), Some(Type::Builtin(BuiltinType::Date)));
         assert!(!result.may_raise());
         assert_eq!(
             result.constant(),
@@ -992,6 +1125,7 @@ mod tests {
             &known_int(1, IntegerType::Integer),
             &BinaryOperator::Plus,
             &known_date("2020-01-31"),
+            &ColumnContext::new(),
         );
         assert_eq!(
             result.constant(),
@@ -1001,6 +1135,7 @@ mod tests {
             &known_date("2020-01-31"),
             &BinaryOperator::Minus,
             &known_int(1, IntegerType::Integer),
+            &ColumnContext::new(),
         );
         assert_eq!(
             result.constant(),
@@ -1012,118 +1147,158 @@ mod tests {
             &known_date("2020-01-05"),
             &BinaryOperator::Minus,
             &known_date("2020-01-01"),
+            &ColumnContext::new(),
         );
-        assert_eq!(*result.ty(), ScalarType::Integer(IntegerType::Integer));
+        assert_eq!(result.ty().cloned(), Some(Type::Builtin(BuiltinType::Integer)));
         assert_eq!(result.constant(), Some(&PgValue::Integer(4)));
         let result = arithmetic(
             &known_date("2020-01-01"),
             &BinaryOperator::Minus,
             &known_date("2020-01-05"),
+            &ColumnContext::new(),
         );
         assert_eq!(result.constant(), Some(&PgValue::Integer(-4)));
         // A date column may hold `infinity`, which `date - date` refuses.
-        let dates =
-            Evaluation::new(ScalarType::Date, false, false, Values::Unlisted(Unlisted::any()));
-        let result = arithmetic(&dates, &BinaryOperator::Minus, &dates);
-        assert_eq!(*result.ty(), ScalarType::Integer(IntegerType::Integer));
+        let dates = Evaluation::new(
+            Some(Type::Builtin(BuiltinType::Date)),
+            false,
+            false,
+            Values::Unlisted(Unlisted::any()),
+        );
+        let result = arithmetic(&dates, &BinaryOperator::Minus, &dates, &ColumnContext::new());
+        assert_eq!(result.ty().cloned(), Some(Type::Builtin(BuiltinType::Integer)));
         assert!(result.may_raise());
         let infinite = Evaluation::known(
             PgValue::Date(sql_values::postgres::PgDate::INFINITY),
-            ScalarType::Date,
+            Some(Type::Builtin(BuiltinType::Date)),
         );
-        let result = arithmetic(&infinite, &BinaryOperator::Minus, &known_date("2020-01-01"));
+        let result = arithmetic(
+            &infinite,
+            &BinaryOperator::Minus,
+            &known_date("2020-01-01"),
+            &ColumnContext::new(),
+        );
         assert!(result.always_raises());
     }
 
-    /// A date arithmetic that cannot hold its result raises, and an
-    /// operator the date-integer pair does not take raises as well.
+    /// Unsupported temporal and integer operator pairs raise.
     #[test]
-    fn date_arithmetic_that_cannot_hold_the_result_raises() {
+    fn unsupported_temporal_integer_operator_pairs_raise() {
         // a timestamp has no operator with an integer
-        let timestamp =
-            Evaluation::new(ScalarType::Timestamp, false, false, Values::Unlisted(Unlisted::any()));
-        let result =
-            arithmetic(&timestamp, &BinaryOperator::Plus, &known_int(1, IntegerType::Integer));
-        raised(&result, &ScalarType::Timestamp);
-        let result =
-            arithmetic(&known_int(1, IntegerType::Integer), &BinaryOperator::Plus, &timestamp);
-        raised(&result, &ScalarType::Timestamp);
+        let timestamp = Evaluation::new(
+            Some(Type::Builtin(BuiltinType::Timestamp(None))),
+            false,
+            false,
+            Values::Unlisted(Unlisted::any()),
+        );
+        let result = arithmetic(
+            &timestamp,
+            &BinaryOperator::Plus,
+            &known_int(1, IntegerType::Integer),
+            &ColumnContext::new(),
+        );
+        raised(&result, Some(&Type::Builtin(BuiltinType::Timestamp(None))));
+        let result = arithmetic(
+            &known_int(1, IntegerType::Integer),
+            &BinaryOperator::Plus,
+            &timestamp,
+            &ColumnContext::new(),
+        );
+        raised(&result, Some(&Type::Builtin(BuiltinType::Timestamp(None))));
 
         // PostgreSQL has no `date + bigint` or `bigint + date`
         let result = arithmetic(
             &known_date("2020-01-01"),
             &BinaryOperator::Plus,
             &known_int(1, IntegerType::Bigint),
+            &ColumnContext::new(),
         );
-        raised(&result, &ScalarType::Date);
+        raised(&result, Some(&Type::Builtin(BuiltinType::Date)));
         let result = arithmetic(
             &known_int(1, IntegerType::Bigint),
             &BinaryOperator::Plus,
             &known_date("2020-01-01"),
+            &ColumnContext::new(),
         );
-        raised(&result, &ScalarType::Date);
+        raised(&result, Some(&Type::Builtin(BuiltinType::Date)));
 
         // no other operator applies to a date with an integer
         let result = arithmetic(
             &known_date("2020-01-01"),
             &BinaryOperator::Multiply,
             &known_int(2, IntegerType::Integer),
+            &ColumnContext::new(),
         );
-        raised(&result, &ScalarType::Date);
+        raised(&result, Some(&Type::Builtin(BuiltinType::Date)));
         let result = arithmetic(
             &known_int(2, IntegerType::Integer),
             &BinaryOperator::Minus,
             &known_date("2020-01-01"),
+            &ColumnContext::new(),
         );
-        raised(&result, &ScalarType::Date);
+        raised(&result, Some(&Type::Builtin(BuiltinType::Date)));
         let result = arithmetic(
             &known_int(2, IntegerType::Integer),
             &BinaryOperator::Divide,
             &known_date("2020-01-01"),
+            &ColumnContext::new(),
         );
-        raised(&result, &ScalarType::Date);
+        raised(&result, Some(&Type::Builtin(BuiltinType::Date)));
+    }
 
-        // an unlisted day count may shift the date out of range, so it
-        // raises
-        let dates =
-            Evaluation::new(ScalarType::Date, false, false, Values::Unlisted(Unlisted::any()));
+    #[test]
+    fn date_arithmetic_that_cannot_hold_the_result_raises() {
+        let dates = Evaluation::new(
+            Some(Type::Builtin(BuiltinType::Date)),
+            false,
+            false,
+            Values::Unlisted(Unlisted::any()),
+        );
         let result = arithmetic(
             &dates,
             &BinaryOperator::Plus,
-            &unlisted(ScalarType::Integer(IntegerType::Integer), "1", "2"),
+            &unlisted(Some(Type::Builtin(BuiltinType::Integer)), "1", "2"),
+            &ColumnContext::new(),
         );
-        raised(&result, &ScalarType::Date);
+        raised(&result, Some(&Type::Builtin(BuiltinType::Date)));
 
         // a shift past the date range raises, leaving no value behind
         let result = arithmetic(
             &Evaluation::known(
                 PgValue::Date(sql_values::postgres::PgDate::from_ymd(5_874_897, 12, 31).unwrap()),
-                ScalarType::Date,
+                Some(Type::Builtin(BuiltinType::Date)),
             ),
             &BinaryOperator::Plus,
             &known_int(1, IntegerType::Integer),
+            &ColumnContext::new(),
         );
-        raised(&result, &ScalarType::Date);
+        raised(&result, Some(&Type::Builtin(BuiltinType::Date)));
         let Values::Listed(listed) = result.values() else { panic!("expected listed values") };
         assert!(listed.is_empty());
         let result = arithmetic(
             &Evaluation::known(
                 PgValue::Date(sql_values::postgres::PgDate::from_ymd(-4713, 11, 24).unwrap()),
-                ScalarType::Date,
+                Some(Type::Builtin(BuiltinType::Date)),
             ),
             &BinaryOperator::Minus,
             &known_int(1, IntegerType::Integer),
+            &ColumnContext::new(),
         );
-        raised(&result, &ScalarType::Date);
+        raised(&result, Some(&Type::Builtin(BuiltinType::Date)));
 
         // a value the type cannot hold is simply skipped
         let days = Evaluation::new(
-            ScalarType::Integer(IntegerType::Integer),
+            Some(Type::Builtin(BuiltinType::Integer)),
             false,
             false,
             Values::Listed(BTreeSet::from([PgValue::Integer(1), PgValue::Numeric(number("1.5"))])),
         );
-        let result = arithmetic(&known_date("2020-01-01"), &BinaryOperator::Plus, &days);
+        let result = arithmetic(
+            &known_date("2020-01-01"),
+            &BinaryOperator::Plus,
+            &days,
+            &ColumnContext::new(),
+        );
         assert_eq!(
             result.constant(),
             Some(&PgValue::Date(sql_values::postgres::parse_date("2020-01-02").expect("a date")))
@@ -1136,9 +1311,10 @@ mod tests {
     #[test]
     fn the_interval_arithmetic_of_addition_and_subtraction() {
         let result = arithmetic(
-            &unlisted(ScalarType::Numeric, "1", "2"),
+            &unlisted(Some(Type::Builtin(BuiltinType::Numeric(None))), "1", "2"),
             &BinaryOperator::Plus,
-            &unlisted(ScalarType::Numeric, "3", "4"),
+            &unlisted(Some(Type::Builtin(BuiltinType::Numeric(None))), "3", "4"),
+            &ColumnContext::new(),
         );
         assert_eq!(
             result_numbers(&result),
@@ -1147,9 +1323,10 @@ mod tests {
         assert!(!result.may_raise());
 
         let result = arithmetic(
-            &unlisted(ScalarType::Numeric, "1", "10"),
+            &unlisted(Some(Type::Builtin(BuiltinType::Numeric(None))), "1", "10"),
             &BinaryOperator::Minus,
-            &unlisted(ScalarType::Numeric, "2", "3"),
+            &unlisted(Some(Type::Builtin(BuiltinType::Numeric(None))), "2", "3"),
+            &ColumnContext::new(),
         );
         assert_eq!(
             result_numbers(&result),
@@ -1204,9 +1381,10 @@ mod tests {
     #[test]
     fn the_interval_arithmetic_of_multiplication() {
         let result = arithmetic(
-            &unlisted(ScalarType::Numeric, "-2", "3"),
+            &unlisted(Some(Type::Builtin(BuiltinType::Numeric(None))), "-2", "3"),
             &BinaryOperator::Multiply,
-            &unlisted(ScalarType::Numeric, "-1", "2"),
+            &unlisted(Some(Type::Builtin(BuiltinType::Numeric(None))), "-1", "2"),
+            &ColumnContext::new(),
         );
         assert_eq!(
             result_numbers(&result),
@@ -1270,9 +1448,10 @@ mod tests {
     #[test]
     fn the_interval_arithmetic_of_division() {
         let result = arithmetic(
-            &unlisted(ScalarType::Numeric, "1", "4"),
+            &unlisted(Some(Type::Builtin(BuiltinType::Numeric(None))), "1", "4"),
             &BinaryOperator::Divide,
-            &unlisted(ScalarType::Numeric, "2", "4"),
+            &unlisted(Some(Type::Builtin(BuiltinType::Numeric(None))), "2", "4"),
+            &ColumnContext::new(),
         );
         assert_eq!(
             result_numbers(&result),
@@ -1373,19 +1552,40 @@ mod tests {
     fn a_zero_divisor_raises_unless_the_dividend_is_nan() {
         let float = |values: &[&str]| {
             let values = values.iter().map(|text| PgValue::Numeric(number(text))).collect();
-            Evaluation::new(ScalarType::Float, false, false, Values::Listed(values))
+            Evaluation::new(
+                Some(Type::Builtin(BuiltinType::DoublePrecision)),
+                false,
+                false,
+                Values::Listed(values),
+            )
         };
         let zero = known_int(0, IntegerType::Integer);
         let nan = PgValue::Numeric(PgNumeric::NAN);
-        let result = arithmetic(&float(&["1.5", "2.5"]), &BinaryOperator::Divide, &zero);
+        let result = arithmetic(
+            &float(&["1.5", "2.5"]),
+            &BinaryOperator::Divide,
+            &zero,
+            &ColumnContext::new(),
+        );
         assert!(result.always_raises());
-        let result = arithmetic(&float(&["NaN"]), &BinaryOperator::Divide, &zero);
+        let result =
+            arithmetic(&float(&["NaN"]), &BinaryOperator::Divide, &zero, &ColumnContext::new());
         assert_eq!(result.constant(), Some(&nan));
-        let result = arithmetic(&float(&["1.5", "NaN"]), &BinaryOperator::Divide, &zero);
+        let result = arithmetic(
+            &float(&["1.5", "NaN"]),
+            &BinaryOperator::Divide,
+            &zero,
+            &ColumnContext::new(),
+        );
         assert!(result.may_raise());
         assert_eq!(result.constant_value(), Some(&nan));
         // an operand that raises still raises beside a `NaN`
-        let result = arithmetic(&float(&["NaN"]), &BinaryOperator::Divide, &zero.with_error(true));
+        let result = arithmetic(
+            &float(&["NaN"]),
+            &BinaryOperator::Divide,
+            &zero.with_error(true),
+            &ColumnContext::new(),
+        );
         assert!(result.may_raise());
     }
 
@@ -1394,9 +1594,10 @@ mod tests {
     #[test]
     fn an_integer_result_keeps_the_integer_values() {
         let result = arithmetic(
-            &unlisted(ScalarType::Integer(IntegerType::Integer), "1", "2"),
+            &unlisted(Some(Type::Builtin(BuiltinType::Integer)), "1", "2"),
             &BinaryOperator::Plus,
-            &unlisted(ScalarType::Integer(IntegerType::Integer), "3", "4"),
+            &unlisted(Some(Type::Builtin(BuiltinType::Integer)), "3", "4"),
+            &ColumnContext::new(),
         );
         assert_eq!(
             result_numbers(&result),
@@ -1406,15 +1607,17 @@ mod tests {
 
         // an endpoint past the width adds an error
         let result = arithmetic(
-            &unlisted(ScalarType::Integer(IntegerType::Integer), "2147483646", "2147483647"),
+            &unlisted(Some(Type::Builtin(BuiltinType::Integer)), "2147483646", "2147483647"),
             &BinaryOperator::Plus,
-            &unlisted(ScalarType::Integer(IntegerType::Integer), "1", "1"),
+            &unlisted(Some(Type::Builtin(BuiltinType::Integer)), "1", "1"),
+            &ColumnContext::new(),
         );
         assert!(result.may_raise());
         let result = arithmetic(
-            &unlisted(ScalarType::Integer(IntegerType::Integer), "-2147483648", "-2147483647"),
+            &unlisted(Some(Type::Builtin(BuiltinType::Integer)), "-2147483648", "-2147483647"),
             &BinaryOperator::Plus,
-            &unlisted(ScalarType::Integer(IntegerType::Integer), "-1", "0"),
+            &unlisted(Some(Type::Builtin(BuiltinType::Integer)), "-1", "0"),
+            &ColumnContext::new(),
         );
         assert!(result.may_raise());
 
@@ -1470,21 +1673,23 @@ mod tests {
         // an unlisted endpoint the width cannot hold raises
         let result = arithmetic(
             &Evaluation::new(
-                ScalarType::Integer(IntegerType::Integer),
+                Some(Type::Builtin(BuiltinType::Integer)),
                 false,
                 false,
                 Values::Unlisted(Unlisted::any()),
             ),
             &BinaryOperator::Plus,
-            &unlisted(ScalarType::Integer(IntegerType::Integer), "1", "2"),
+            &unlisted(Some(Type::Builtin(BuiltinType::Integer)), "1", "2"),
+            &ColumnContext::new(),
         );
         assert!(result.may_raise());
 
         // a numeric result keeps the non-integer endpoints as they are
         let result = arithmetic(
-            &unlisted(ScalarType::Numeric, "0.5", "1.5"),
+            &unlisted(Some(Type::Builtin(BuiltinType::Numeric(None))), "0.5", "1.5"),
             &BinaryOperator::Plus,
-            &unlisted(ScalarType::Numeric, "0.5", "0.5"),
+            &unlisted(Some(Type::Builtin(BuiltinType::Numeric(None))), "0.5", "0.5"),
+            &ColumnContext::new(),
         );
         assert_eq!(
             result_numbers(&result),
@@ -1554,7 +1759,7 @@ mod tests {
     /// The numbers a `numeric` evaluation lies between.
     fn numeric_between(low: Bound<PgNumeric>, high: Bound<PgNumeric>) -> Evaluation {
         Evaluation::new(
-            ScalarType::Numeric,
+            Some(Type::Builtin(BuiltinType::Numeric(None))),
             false,
             false,
             Values::Unlisted(Unlisted {
@@ -1592,11 +1797,13 @@ mod tests {
     fn a_numeric_difference_admits_nan() {
         let one_two = numeric_between(Bound::Included(number("1")), Bound::Included(number("2")));
         let from_zero = numeric_between(Bound::Included(number("0")), Bound::Unbounded);
-        let result = arithmetic(&one_two, &BinaryOperator::Minus, &from_zero);
+        let result =
+            arithmetic(&one_two, &BinaryOperator::Minus, &from_zero, &ColumnContext::new());
         assert!(result_numbers(&result).contains(&PgNumeric::NAN));
         let to_infinity =
             numeric_between(Bound::Included(number("0")), Bound::Included(PgNumeric::INFINITY));
-        let result = arithmetic(&to_infinity, &BinaryOperator::Minus, &to_infinity);
+        let result =
+            arithmetic(&to_infinity, &BinaryOperator::Minus, &to_infinity, &ColumnContext::new());
         assert!(result_numbers(&result).contains(&PgNumeric::NAN));
     }
 }

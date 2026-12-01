@@ -1,7 +1,7 @@
 //! Literals, typed string literals, and the casts and collations applied
 //! to an expression, forward.
 
-use sql_values::postgres::PgValue;
+use sql_values::postgres::{BuiltinType, PgValue};
 use sqlparser::ast::{CastKind, DataType, Expr, ObjectName, TypedString, Value, ValueWithSpan};
 
 use super::{
@@ -9,57 +9,135 @@ use super::{
         context::Context,
         dialect::EvalDialect,
         domain::Evaluation,
-        scalar::{self, ArrayElement, Cast, ScalarType, TextRules},
+        scalar::{self, Cast, TextRules, Type},
     },
     State, forward,
 };
 
 /// The forward evaluation of a literal, typed the way PostgreSQL types it.
-pub(super) fn value(value: &ValueWithSpan) -> Evaluation {
+pub(super) fn value<H: Clone + Ord + core::fmt::Debug>(value: &ValueWithSpan) -> Evaluation<H> {
     match &value.value {
         Value::Number(number, _) => {
             match scalar::number_literal(number, false) {
-                Some((datum, ty)) => Evaluation::known(datum, ty),
-                None => Evaluation::unknown(ScalarType::Unknown),
+                Some((datum, ty)) => Evaluation::known(datum, Type::Builtin(ty)),
+                None => Evaluation::unknown(None),
             }
         }
-        Value::Null => Evaluation::null(ScalarType::Unknown),
-        Value::Boolean(true) => Evaluation::known(PgValue::Boolean(true), ScalarType::Boolean),
-        Value::Boolean(false) => Evaluation::known(PgValue::Boolean(false), ScalarType::Boolean),
+        Value::Null => Evaluation::null(None),
+        Value::Boolean(true) => {
+            Evaluation::known(PgValue::Boolean(true), Type::Builtin(BuiltinType::Boolean))
+        }
+        Value::Boolean(false) => {
+            Evaluation::known(PgValue::Boolean(false), Type::Builtin(BuiltinType::Boolean))
+        }
         Value::SingleQuotedString(text)
         | Value::EscapedStringLiteral(text)
         | Value::NationalStringLiteral(text) => {
-            Evaluation::known(PgValue::Text(text.clone()), ScalarType::UnknownLiteral)
+            Evaluation::known(PgValue::Text(text.clone()), Type::Builtin(BuiltinType::Unknown))
         }
         Value::DollarQuotedString(dollar) => {
-            Evaluation::known(PgValue::Text(dollar.value.clone()), ScalarType::UnknownLiteral)
+            Evaluation::known(
+                PgValue::Text(dollar.value.clone()),
+                Type::Builtin(BuiltinType::Unknown),
+            )
         }
-        _ => Evaluation::unknown(ScalarType::Unknown),
+        _ => Evaluation::unknown(None),
+    }
+}
+
+pub(super) fn interval<H: Clone + Ord + core::fmt::Debug>(
+    interval: &sqlparser::ast::Interval,
+) -> Evaluation<H> {
+    let Some(BuiltinType::Interval(modifier)) = crate::data_type::interval_literal_type(interval)
+    else {
+        return Evaluation::raising(None);
+    };
+    let ty = Type::Builtin(BuiltinType::Interval(modifier));
+    let Expr::Value(value) = interval.value.as_ref() else {
+        return Evaluation::unknown(ty);
+    };
+    let text = match &value.value {
+        Value::SingleQuotedString(text) | Value::EscapedStringLiteral(text) => text,
+        Value::DollarQuotedString(value) => &value.value,
+        _ => return Evaluation::unknown(ty),
+    };
+    match sql_values::postgres::parse_interval_typmod(text, modifier) {
+        Ok(value) => Evaluation::known(PgValue::Interval(value), ty),
+        Err(_) => Evaluation::raising(ty),
     }
 }
 
 /// The forward evaluation of a typed string literal, such as `DATE
 /// '2024-01-01'`, which PostgreSQL reads with the type's input function.
-pub(super) fn typed_string<C: Context>(context: &mut C, typed: &TypedString) -> Evaluation {
+pub(super) fn typed_string<C: Context>(
+    context: &mut C,
+    typed: &TypedString,
+) -> Evaluation<C::Type> {
     let ty = context.data_type(&typed.data_type);
     let Value::SingleQuotedString(text) = &typed.value.value else {
         return Evaluation::unknown(ty);
     };
-    match scalar::cast(&PgValue::Text(text.clone()), &ScalarType::UnknownLiteral, &ty) {
+    match scalar::cast(
+        &PgValue::Text(text.clone()),
+        Some(&Type::Builtin(BuiltinType::Unknown)),
+        ty.as_ref(),
+        context,
+    ) {
         Cast::Folded(datum) => Evaluation::known(datum, ty),
         Cast::Raises => Evaluation::raising(ty),
         Cast::Null | Cast::Unknown => Evaluation::unknown(ty),
     }
 }
 
+#[inline(never)]
+pub(super) fn typed_literal<C: Context>(
+    context: &mut C,
+    typed: &TypedString,
+) -> Result<Evaluation<C::Type>, C::Error> {
+    let converted = typed_string(context, typed);
+    checked(context, &typed.data_type, converted)
+}
+
 /// The forward evaluation of a cast, asking the dialect for its reading of
 /// the cast.
+#[inline(never)]
 pub(super) fn cast<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
+    occurrence: &Expr,
     kind: &CastKind,
     expr: &Expr,
     data_type: &DataType,
-) -> Result<Evaluation, C::Error> {
+) -> Result<Evaluation<C::Type>, C::Error> {
+    if state.context.has_catalog() {
+        if let Some(pushed) = super::arrays::pushed_cast(state, occurrence, expr, data_type)? {
+            return Ok(pushed);
+        }
+        let source = forward(state, expr)?;
+        record_identity(state, occurrence, expr, &source, data_type);
+        if source.always_raises() {
+            state.volatility = crate::Volatility::Volatile;
+            return Ok(Evaluation::raising(state.context.data_type(data_type)));
+        }
+        let unknown = Type::Builtin(BuiltinType::Unknown);
+        let source_type = match source.ty() {
+            Some(source_type) => source_type,
+            None if source.is_always_null() => &unknown,
+            None => {
+                state.volatility = crate::Volatility::Volatile;
+                return Ok(Evaluation::unknown(state.context.data_type(data_type)));
+            }
+        };
+        return if let Some(plan) = state.context.explicit_cast(occurrence, source_type)? {
+            if state.facts.is_some() {
+                state.volatility =
+                    state.volatility.max(crate::coercion_volatility(state.context, &plan)?);
+            }
+            crate::coercion::apply(state.context, source, &plan, true)
+        } else {
+            state.volatility = crate::Volatility::Volatile;
+            Ok(Evaluation::unknown(state.context.data_type(data_type)))
+        };
+    }
     // PostgreSQL casts each element of a cast `ARRAY[...]` to the element
     // type, which also types an empty one.
     if let (Expr::Array(array), DataType::Array(definition)) =
@@ -70,7 +148,33 @@ pub(super) fn cast<D: EvalDialect, C: Context>(
         return super::arrays::cast_constructor(state, kind, array, data_type, element);
     }
     let source = forward(state, expr)?;
+    record_identity(state, occurrence, expr, &source, data_type);
     cast_evaluation(state, kind, source, data_type)
+}
+
+/// Records a written cast that PostgreSQL stores as its operand, because the
+/// operand already has the cast's type and type modifier, a domain included.
+/// A cast over `ARRAY[...]` is pushed into its elements instead.
+fn record_identity<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    occurrence: &Expr,
+    operand: &Expr,
+    source: &Evaluation<C::Type>,
+    data_type: &DataType,
+) {
+    let Some(facts) = state.facts.as_mut() else { return };
+    if !matches!(
+        occurrence,
+        Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, format: None, .. }
+    ) || matches!(crate::support::unnest(operand), Expr::Array(_))
+    {
+        return;
+    }
+    let Some(target) = state.context.data_type(data_type) else { return };
+    if source.ty() != Some(&target) {
+        return;
+    }
+    facts.identity_casts.push(super::facts::address(occurrence));
 }
 
 /// The dialect's reading of a cast of the already-evaluated `source`, met
@@ -78,9 +182,9 @@ pub(super) fn cast<D: EvalDialect, C: Context>(
 pub(super) fn cast_evaluation<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     kind: &CastKind,
-    source: Evaluation,
+    source: Evaluation<C::Type>,
     data_type: &DataType,
-) -> Result<Evaluation, C::Error> {
+) -> Result<Evaluation<C::Type>, C::Error> {
     let converted = conversion(state, kind, source, data_type);
     checked(state.context, data_type, converted)
 }
@@ -90,18 +194,11 @@ pub(super) fn cast_evaluation<D: EvalDialect, C: Context>(
 pub(super) fn conversion<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     kind: &CastKind,
-    source: Evaluation,
+    source: Evaluation<C::Type>,
     data_type: &DataType,
-) -> Evaluation {
+) -> Evaluation<C::Type> {
     let to = state.context.data_type(data_type);
-    state.dialect.cast(
-        source,
-        kind,
-        data_type,
-        to,
-        |element| state.context.data_type(element),
-        state.options,
-    )
+    state.dialect.cast(source, kind, data_type, to, state.options, state.context)
 }
 
 /// `converted`, the value a cast or a typed literal of `data_type` converts
@@ -109,13 +206,17 @@ pub(super) fn conversion<D: EvalDialect, C: Context>(
 pub(super) fn checked<C: Context>(
     context: &mut C,
     data_type: &DataType,
-    converted: Evaluation,
-) -> Result<Evaluation, C::Error> {
-    if !context.cast_checks(data_type)? {
+    converted: Evaluation<C::Type>,
+) -> Result<Evaluation<C::Type>, C::Error> {
+    let identity = context.data_type(data_type);
+    let Some(Type::Catalog(handle)) = identity.as_ref() else {
         return Ok(converted);
+    };
+    if !context.cast_checks(handle)? {
+        return Ok(converted.with_type(identity));
     }
     let raises = converted.may_raise();
-    let checked = context.checked_cast(data_type, converted)?;
+    let checked = context.checked_cast(handle, converted)?.with_type(identity);
     Ok(if raises { checked.with_error(true) } else { checked })
 }
 
@@ -130,7 +231,7 @@ pub(super) fn checks_at_run_time<C: Context>(
     let (data_type, untyped) = match node {
         Expr::Cast { expr, data_type, .. } => {
             let untyped = match crate::support::unnest(expr) {
-                Expr::Value(literal) => value(literal).is_untyped(),
+                Expr::Value(literal) => value::<C::Type>(literal).is_untyped(),
                 _ => false,
             };
             (data_type, untyped)
@@ -141,7 +242,17 @@ pub(super) fn checks_at_run_time<C: Context>(
     if untyped && matches!(data_type, DataType::Array(_)) {
         return Ok(false);
     }
-    context.cast_checks(data_type)
+    let mut data_type = data_type;
+    while let DataType::Array(definition) = data_type {
+        let Some(element) = scalar::array_element(definition) else {
+            return Ok(false);
+        };
+        data_type = element;
+    }
+    match context.data_type(data_type) {
+        Some(Type::Catalog(handle)) => context.cast_checks(&handle),
+        _ => Ok(false),
+    }
 }
 
 /// The forward evaluation of `expr COLLATE collation`, the operand's values
@@ -152,16 +263,23 @@ pub(super) fn collate<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     expr: &Expr,
     collation: &ObjectName,
-) -> Result<Evaluation, C::Error> {
+) -> Result<Evaluation<C::Type>, C::Error> {
     let operand = forward(state, expr)?;
     let rules = TextRules { explicit: true, ..state.context.collation(collation)? };
-    Ok(match operand.ty() {
-        ty if ty.is_text() || operand.is_untyped() => operand.with_type(ScalarType::Text(rules)),
-        ScalarType::Array(ArrayElement::Text(_)) => {
-            operand.with_type(ScalarType::Array(ArrayElement::Text(rules)))
-        }
-        _ => operand.with_error(true),
-    })
+    let scalar = operand.scalar(state.context);
+    if scalar.is_text() || operand.is_untyped() {
+        let operand = if operand.is_untyped() {
+            operand.with_type(Type::Builtin(BuiltinType::Text))
+        } else {
+            operand
+        };
+        return Ok(operand.with_collation(rules));
+    }
+    let text_array = operand
+        .ty()
+        .and_then(|ty| ty.element(state.context))
+        .is_some_and(|element| element.scalar(state.context).is_text());
+    Ok(if text_array { operand.with_collation(rules) } else { operand.with_error(true) })
 }
 
 #[cfg(test)]
@@ -186,11 +304,121 @@ mod tests {
         ColumnContext::new()
     }
 
+    #[test]
+    fn interval_input_rejects_bad_modifiers_and_keeps_nontext_unknown() {
+        use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+        let dialect = PostgreSqlDialect {};
+        let mut interval = sqlparser::ast::Interval {
+            value: Box::new(sqlparser::ast::Expr::Value(vspan(Value::SingleQuotedString(
+                "1".into(),
+            )))),
+            leading_field: Some(sqlparser::ast::DateTimeField::Second),
+            leading_precision: None,
+            last_field: None,
+            fractional_seconds_precision: Some(7),
+        };
+        assert!(super::interval::<core::convert::Infallible>(&interval).always_raises());
+        interval.fractional_seconds_precision = None;
+        *interval.value = sqlparser::ast::Expr::Value(vspan(Value::Boolean(true)));
+        assert!(super::interval::<core::convert::Infallible>(&interval).constant().is_none());
+        let expression = Parser::new(&dialect)
+            .try_with_sql("INTERVAL $$1 second$$")
+            .unwrap()
+            .parse_expr()
+            .unwrap();
+        let result = crate::evaluate(
+            &expression,
+            &dialect,
+            &crate::PostgreSqlOptions::default(),
+            &mut ctx(),
+            &crate::Guarantees::new(),
+        )
+        .unwrap();
+        assert_eq!(result.constant().map(ToString::to_string), Some("00:00:01".into()));
+        let expression = sqlparser::ast::Expr::Cast {
+            kind: sqlparser::ast::CastKind::Cast,
+            expr: Box::new(sqlparser::ast::Expr::Identifier(sqlparser::ast::Ident::new("value"))),
+            data_type: DataType::Array(sqlparser::ast::ArrayElemTypeDef::None),
+            format: None,
+        };
+        assert!(!super::checks_at_run_time(&mut ctx(), &expression).unwrap());
+    }
+    #[test]
+    fn interval_literals_apply_input_fields_and_precision() {
+        use sql_values::postgres::{BuiltinType, IntervalFields, IntervalTypmod};
+        use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+        let dialect = PostgreSqlDialect {};
+        for (text, expected, fields, precision) in [
+            ("INTERVAL '1' HOUR", "01:00:00", Some(IntervalFields::Hour), None),
+            ("INTERVAL '1.23456' SECOND(3)", "00:00:01.235", Some(IntervalFields::Second), Some(3)),
+            ("INTERVAL '1 day'", "1 day", None, None),
+            (
+                "INTERVAL '1:30.5' MINUTE TO SECOND(0)",
+                "00:01:31",
+                Some(IntervalFields::MinuteToSecond),
+                Some(0),
+            ),
+            ("INTERVAL '3 4' HOUR", "3 days 04:00:00", Some(IntervalFields::Hour), None),
+            ("INTERVAL '1.5' YEAR", "1 year", Some(IntervalFields::Year), None),
+            (
+                "INTERVAL '1 year 2 mons 3 days 04:05:06.789' DAY TO MINUTE",
+                "1 year 2 mons 3 days 04:05:00",
+                Some(IntervalFields::DayToMinute),
+                None,
+            ),
+        ] {
+            let expression = Parser::new(&dialect)
+                .try_with_sql(text)
+                .expect("SQL")
+                .parse_expr()
+                .expect("expression");
+            let evaluation = crate::evaluate(
+                &expression,
+                &dialect,
+                &crate::PostgreSqlOptions::default(),
+                &mut ctx(),
+                &crate::Guarantees::new(),
+            )
+            .expect("infallible");
+            assert_eq!(
+                evaluation.constant().map(ToString::to_string),
+                Some(expected.into()),
+                "{text}"
+            );
+            assert_eq!(
+                evaluation.ty(),
+                Some(&crate::Type::Builtin(BuiltinType::Interval(
+                    IntervalTypmod::new(fields, precision).expect("modifier")
+                )))
+            );
+            assert!(!evaluation.may_raise(), "{text}");
+        }
+        let expression = Parser::new(&dialect)
+            .try_with_sql("INTERVAL 'invalid' HOUR")
+            .expect("SQL")
+            .parse_expr()
+            .expect("expression");
+        assert!(
+            crate::evaluate(
+                &expression,
+                &dialect,
+                &crate::PostgreSqlOptions::default(),
+                &mut ctx(),
+                &crate::Guarantees::new()
+            )
+            .expect("infallible")
+            .always_raises()
+        );
+    }
+
     /// A number PostgreSQL cannot type is unknown, not a value.
     #[test]
     fn an_untypeable_number_stays_unknown() {
-        let evaluation = super::value(&vspan(Value::Number("0x".to_string(), false)));
-        assert_eq!(*evaluation.ty(), ScalarType::Unknown);
+        let evaluation = super::value::<core::convert::Infallible>(&vspan(Value::Number(
+            "0x".to_string(),
+            false,
+        )));
+        assert_eq!(evaluation.scalar(&ctx()), ScalarType::Unknown);
         assert!(evaluation.may_raise());
     }
 
@@ -198,19 +426,19 @@ mod tests {
     #[test]
     fn a_dollar_quoted_string_is_an_untyped_literal() {
         let evaluation =
-            super::value(&vspan(Value::DollarQuotedString(sqlparser::ast::DollarQuotedString {
-                value: "hello".to_string(),
-                tag: None,
-            })));
+            super::value::<core::convert::Infallible>(&vspan(Value::DollarQuotedString(
+                sqlparser::ast::DollarQuotedString { value: "hello".to_string(), tag: None },
+            )));
         assert_eq!(evaluation.constant(), Some(&PgValue::Text("hello".to_string())));
-        assert_eq!(*evaluation.ty(), ScalarType::UnknownLiteral);
+        assert_eq!(evaluation.scalar(&ctx()), ScalarType::UnknownLiteral);
     }
 
     /// A placeholder is unknown to the evaluator.
     #[test]
     fn a_placeholder_is_unknown() {
-        let evaluation = super::value(&vspan(Value::Placeholder("?".to_string())));
-        assert_eq!(*evaluation.ty(), ScalarType::Unknown);
+        let evaluation =
+            super::value::<core::convert::Infallible>(&vspan(Value::Placeholder("?".to_string())));
+        assert_eq!(evaluation.scalar(&ctx()), ScalarType::Unknown);
         assert!(evaluation.may_raise());
     }
 
@@ -221,7 +449,7 @@ mod tests {
             &mut ctx(),
             &typed(DataType::Date, Value::SingleQuotedString("2024-01-01".to_string())),
         );
-        assert_eq!(*good.ty(), ScalarType::Date);
+        assert_eq!(good.scalar(&ctx()), ScalarType::Date);
         assert!(!good.may_raise());
         assert!(matches!(good.constant(), Some(PgValue::Date(_))));
 
@@ -229,7 +457,7 @@ mod tests {
             &mut ctx(),
             &typed(DataType::Date, Value::SingleQuotedString("2024-13-40".to_string())),
         );
-        assert_eq!(*bad.ty(), ScalarType::Date);
+        assert_eq!(bad.scalar(&ctx()), ScalarType::Date);
         assert!(bad.always_raises());
     }
 
@@ -243,7 +471,7 @@ mod tests {
                 Value::SingleQuotedString("2024-01-01 01:02:03".to_string()),
             ),
         );
-        assert_eq!(*good.ty(), ScalarType::Timestamp);
+        assert_eq!(good.scalar(&ctx()), ScalarType::Timestamp);
         assert!(!good.may_raise());
         assert!(matches!(good.constant(), Some(PgValue::Timestamp(_))));
 
@@ -254,7 +482,7 @@ mod tests {
                 Value::SingleQuotedString("2024-01-01 25:00:00".to_string()),
             ),
         );
-        assert_eq!(*bad.ty(), ScalarType::Timestamp);
+        assert_eq!(bad.scalar(&ctx()), ScalarType::Timestamp);
         assert!(bad.always_raises());
     }
 
@@ -266,13 +494,13 @@ mod tests {
             &mut ctx(),
             &typed(DataType::Int(None), Value::SingleQuotedString(" 5 ".to_string())),
         );
-        assert_eq!(*integer.ty(), ScalarType::Integer(IntegerType::Integer));
+        assert_eq!(integer.scalar(&ctx()), ScalarType::Integer(IntegerType::Integer));
         assert_eq!(integer.constant(), Some(&PgValue::Integer(5)));
         let float = super::typed_string(
             &mut ctx(),
             &typed(DataType::Real, Value::SingleQuotedString("1.5".to_string())),
         );
-        assert_eq!(*float.ty(), ScalarType::Float);
+        assert_eq!(float.scalar(&ctx()), ScalarType::Float);
         assert!(float.may_raise());
     }
 
@@ -283,7 +511,7 @@ mod tests {
             &mut ctx(),
             &typed(DataType::Date, Value::Number("5".to_string(), false)),
         );
-        assert_eq!(*evaluation.ty(), ScalarType::Date);
+        assert_eq!(evaluation.scalar(&ctx()), ScalarType::Date);
         assert!(evaluation.may_raise());
     }
 }

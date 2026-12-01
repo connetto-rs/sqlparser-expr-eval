@@ -1,27 +1,29 @@
 //! PostgreSQL's reading of a cast of an evaluated expression.
 
 use alloc::collections::BTreeSet;
-use core::ops::Bound;
+use core::{fmt::Debug, ops::Bound};
 
 use sql_values::postgres::{
-    CastTarget, CastValue, CharLength, IntegerType, NumericTypmod, PgNumeric, PgValue, cast_value,
+    BuiltinType, CastValue, CharLength, IntegerType, NumericTypmod, PgNumeric, PgValue,
+    TimePrecision, cast_value,
 };
 use sqlparser::ast::{CastKind, CharacterLength, DataType, ExactNumberInfo};
 
 use crate::{
+    Context,
     domain::{Evaluation, Unlisted, Values},
-    scalar::{self, ArrayElement, ScalarType},
+    scalar::{self, ScalarType, Type},
 };
 
 /// The result of a cast of `source` to `to` under PostgreSQL's casts and
 /// typmods.
-pub(super) fn cast(
-    source: &Evaluation,
+pub(super) fn cast<C: Context>(
+    source: &Evaluation<C::Type>,
     kind: &CastKind,
     data_type: &DataType,
-    to: ScalarType,
-    element_type: impl Fn(&DataType) -> ScalarType,
-) -> Evaluation {
+    to: Option<Type<C::Type>>,
+    context: &C,
+) -> Evaluation<C::Type> {
     if source.is_impossible() {
         return Evaluation::impossible(to).with_error(source.may_raise());
     }
@@ -31,18 +33,22 @@ pub(super) fn cast(
     if let DataType::Array(definition) = data_type {
         // An array without a stated element type casts nothing we can fold.
         let Some(element) = scalar::array_element(definition) else {
-            return Evaluation::unknown(ScalarType::Other(None)).with_error(source.may_raise());
+            return Evaluation::unknown(to).with_error(source.may_raise());
         };
-        return cast_array(element, &element_type(element), source);
+        let element_type = to.as_ref().and_then(|ty| ty.element(context));
+        return cast_array(element, element_type.as_ref(), to, source, context);
     }
     // A typed `NULL` still needs a cast between the two types.
-    let mut fold_error =
-        source.may_raise() || (source.is_always_null() && cast_raises(source, &to));
+    let mut fold_error = source.may_raise()
+        || (source.is_always_null() && cast_raises(source, to.as_ref(), context));
     let mut null = source.may_be_null();
     let values = match source.values() {
         Values::Listed(listed) => {
-            let fold = scalar::cast_datums(listed, |datum| scalar::cast(datum, source.ty(), &to));
-            fold_error |= fold.raises || (fold.undecided && cast_raises(source, &to));
+            let fold = scalar::cast_datums(listed, |datum| {
+                scalar::cast(datum, source.ty(), to.as_ref(), context)
+            });
+            fold_error |=
+                fold.raises || (fold.undecided && cast_raises(source, to.as_ref(), context));
             null |= fold.null;
             if fold.undecided {
                 Values::Unlisted(Unlisted::any())
@@ -51,20 +57,20 @@ pub(super) fn cast(
             }
         }
         Values::Unlisted(_) => {
-            fold_error |= cast_raises(source, &to);
+            fold_error |= cast_raises(source, to.as_ref(), context);
             Values::Unlisted(Unlisted::any())
         }
     };
     let mut evaluation = Evaluation::new(to, null, fold_error, values);
     match modifier(data_type) {
         Modifier::Varchar(limit) => {
-            if evaluation.ty().is_text() {
+            if evaluation.scalar(context).is_text() {
                 evaluation = truncate_text(&evaluation, limit);
             }
         }
         Modifier::Refused => {
             // PostgreSQL refuses the type itself.
-            evaluation = Evaluation::raising(evaluation.ty().clone());
+            evaluation = Evaluation::raising(evaluation.ty().cloned());
         }
         Modifier::Numeric(typmod) => {
             let raise = numeric_typmod_raises(source, typmod) || evaluation.may_raise();
@@ -73,7 +79,7 @@ pub(super) fn cast(
         Modifier::None => {
             // A modifier on an unmodelled type may refuse a value of the type
             // itself, as `geometry(Point)` refuses a polygon.
-            if matches!(evaluation.ty(), ScalarType::Other(_))
+            if matches!(evaluation.scalar(context), ScalarType::Other | ScalarType::Unknown)
                 && states_modifier(data_type)
                 && !source.is_always_null()
             {
@@ -87,20 +93,25 @@ pub(super) fn cast(
 /// The cast of `source` to an array of `element`: text read by `array_in`
 /// and an array cast element by element, both under the element's
 /// modifiers, while PostgreSQL has no cast from another type to an array.
-fn cast_array(element: &DataType, ty: &ScalarType, source: &Evaluation) -> Evaluation {
-    let array = ScalarType::Array(ArrayElement::of(ty));
+fn cast_array<C: Context>(
+    element: &DataType,
+    ty: Option<&Type<C::Type>>,
+    array: Option<Type<C::Type>>,
+    source: &Evaluation<C::Type>,
+    context: &C,
+) -> Evaluation<C::Type> {
     let readable = matches!(
-        source.ty(),
-        ScalarType::Array(_)
+        source.scalar(context),
+        ScalarType::Array
             | ScalarType::Text(_)
             | ScalarType::UnknownLiteral
             | ScalarType::Unknown
-            | ScalarType::Other(_)
+            | ScalarType::Other
     );
     if !readable {
         return Evaluation::raising(array);
     }
-    let target = match element_target(element, ty) {
+    let target = match element_target(element, ty, context) {
         ElementTarget::Refused => return Evaluation::raising(array),
         ElementTarget::Unmodelled => None,
         ElementTarget::Cast(target) => Some(target),
@@ -109,7 +120,7 @@ fn cast_array(element: &DataType, ty: &ScalarType, source: &Evaluation) -> Evalu
         return Evaluation::null(array).with_error(source.may_raise());
     }
     // A type the evaluator does not model may have no cast to the array.
-    let unmodelled = source.ty().is_unmodelled();
+    let unmodelled = source.scalar(context).is_unmodelled();
     let (Some(target), Values::Listed(listed)) = (target, source.values()) else {
         return Evaluation::new(
             array,
@@ -135,26 +146,31 @@ enum ElementTarget {
     /// The casts do not model the type.
     Unmodelled,
     /// The target with its modifier.
-    Cast(CastTarget),
+    Cast(BuiltinType),
 }
 
 /// The cast target of an array's element type `ty`, spelled `element`, with
 /// the `varchar`, `numeric` and `timestamp` modifiers it states.
-fn element_target(element: &DataType, ty: &ScalarType) -> ElementTarget {
+fn element_target<C: Context>(
+    element: &DataType,
+    ty: Option<&Type<C::Type>>,
+    context: &C,
+) -> ElementTarget {
     match modifier(element) {
         // `modifier` checks the limit against PostgreSQL's range.
         Modifier::Varchar(limit) => {
-            ElementTarget::Cast(CastTarget::Varchar(CharLength::new(limit)))
+            ElementTarget::Cast(BuiltinType::Varchar(CharLength::new(limit)))
         }
         Modifier::Refused => ElementTarget::Refused,
-        Modifier::Numeric(typmod) => ElementTarget::Cast(CastTarget::Numeric(Some(typmod))),
+        Modifier::Numeric(typmod) => ElementTarget::Cast(BuiltinType::Numeric(Some(typmod))),
         Modifier::None => {
-            if let (ScalarType::Timestamp, DataType::Timestamp(Some(precision), _)) = (ty, element)
+            if let (Some(ScalarType::Timestamp), DataType::Timestamp(Some(precision), _)) =
+                (ty.map(|ty| ty.scalar(context)), element)
             {
-                let precision = u8::try_from((*precision).min(6)).unwrap_or(6);
-                return ElementTarget::Cast(CastTarget::Timestamp(Some(precision)));
+                let precision = TimePrecision::new(u8::try_from(*precision).unwrap_or(u8::MAX));
+                return ElementTarget::Cast(BuiltinType::Timestamp(Some(precision)));
             }
-            match scalar::cast_target(ty) {
+            match scalar::cast_target(ty, context) {
                 Some(target) => ElementTarget::Cast(target),
                 None => ElementTarget::Unmodelled,
             }
@@ -243,7 +259,7 @@ fn states_modifier(data_type: &DataType) -> bool {
 
 /// The value cast to `numeric` under `typmod`, `None` when the cast raises.
 fn apply_typmod(value: &PgNumeric, typmod: NumericTypmod) -> Option<PgNumeric> {
-    match cast_value(CastValue::Numeric(value.clone()), CastTarget::Numeric(Some(typmod))) {
+    match cast_value(CastValue::Numeric(value.clone()), BuiltinType::Numeric(Some(typmod))) {
         Ok(Some(CastValue::Numeric(rounded))) => Some(rounded),
         _ => None,
     }
@@ -253,7 +269,10 @@ fn apply_typmod(value: &PgNumeric, typmod: NumericTypmod) -> Option<PgNumeric> {
 /// values. Rounding to the scale and the precision check are monotone in
 /// the magnitude of a finite value, so finite extremes decide it, and an
 /// unbounded or infinite extreme may hold an infinity, which raises.
-fn numeric_typmod_raises(source: &Evaluation, typmod: NumericTypmod) -> bool {
+pub(crate) fn numeric_typmod_raises<Handle: Clone + Ord + Debug>(
+    source: &Evaluation<Handle>,
+    typmod: NumericTypmod,
+) -> bool {
     let range = source.number_range();
     let fits = |bound: &Bound<PgNumeric>| {
         match bound {
@@ -266,13 +285,49 @@ fn numeric_typmod_raises(source: &Evaluation, typmod: NumericTypmod) -> bool {
     !(fits(&range.low) && fits(&range.high))
 }
 
+fn same_base<C: Context>(
+    source: Option<&Type<C::Type>>,
+    target: Option<&Type<C::Type>>,
+    context: &C,
+) -> bool {
+    let (Some(source), Some(target)) = (source, target) else { return false };
+    if source == target {
+        return true;
+    }
+    if let (Type::Builtin(source), Type::Builtin(target)) = (source, target)
+        && matches!(
+            target,
+            BuiltinType::TimestampTz(_) | BuiltinType::Time(_) | BuiltinType::TimeTz(_)
+        )
+        && source.pg_type() == target.pg_type()
+    {
+        return true;
+    }
+    if let Type::Catalog(handle) = source
+        && let Some(base) = context.domain_base(handle)
+    {
+        return same_base(Some(&base), Some(target), context);
+    }
+    if let Type::Catalog(handle) = target
+        && let Some(base) = context.domain_base(handle)
+    {
+        return same_base(Some(source), Some(&base), context);
+    }
+    false
+}
+
 /// Whether casting a non-constant of the source's type to `to` can raise.
-fn cast_raises(source: &Evaluation, to: &ScalarType) -> bool {
-    let from = source.ty();
+pub(crate) fn cast_raises<C: Context>(
+    source: &Evaluation<C::Type>,
+    to: Option<&Type<C::Type>>,
+    context: &C,
+) -> bool {
+    let from = source.scalar(context);
+    let target = to.map_or(ScalarType::Unknown, |ty| ty.scalar(context));
     if source.is_always_null() && from.is_untyped() {
         return false;
     }
-    match to {
+    match target {
         ScalarType::Text(_) | ScalarType::Unknown | ScalarType::UnknownLiteral => false,
         // PostgreSQL casts only `integer` among the other types to `boolean`.
         ScalarType::Boolean => {
@@ -298,7 +353,7 @@ fn cast_raises(source: &Evaluation, to: &ScalarType) -> bool {
             }
         }
         ScalarType::Numeric => {
-            if from.is_text() || *from == ScalarType::UnknownLiteral {
+            if from.is_text() || from == ScalarType::UnknownLiteral {
                 true
             } else {
                 !from.is_number()
@@ -307,26 +362,29 @@ fn cast_raises(source: &Evaluation, to: &ScalarType) -> bool {
         ScalarType::Date | ScalarType::Timestamp => {
             // An identity cast and `timestamp::date` never raise, while
             // `date::timestamp` refuses a date from 294277-01-01.
-            !(from == to || (*from == ScalarType::Timestamp && *to == ScalarType::Date))
+            !(from == target || (from == ScalarType::Timestamp && target == ScalarType::Date))
         }
         // An integer always fits a `float`, a `numeric` or `float` may not.
         ScalarType::Float => !matches!(from, ScalarType::Integer(_)),
         // A label reads only as its own enum, and text may hold no label,
         // while a value of an unmodelled type reads as its own type unchanged.
-        ScalarType::Enum(_) | ScalarType::Other(Some(_)) => from != to,
-        ScalarType::Other(None) | ScalarType::Array(_) => true,
+        ScalarType::Enum | ScalarType::Other => !same_base(source.ty(), to, context),
+        ScalarType::Array => true,
     }
 }
 
 /// The evaluation with its listed values truncated to at most `limit`
 /// characters and its length interval bounded, as an explicit cast to a
 /// bounded `varchar` does.
-fn truncate_text(evaluation: &Evaluation, limit: usize) -> Evaluation {
+fn truncate_text<Handle: Clone + Ord + Debug>(
+    evaluation: &Evaluation<Handle>,
+    limit: usize,
+) -> Evaluation<Handle> {
     let (null, error, ty) = (evaluation.may_be_null(), evaluation.may_raise(), evaluation.ty());
     match evaluation.values() {
         Values::Listed(listed) => {
             let kept: BTreeSet<PgValue> = listed.iter().map(|value| clip(value, limit)).collect();
-            Evaluation::new(ty.clone(), null, error, Values::Listed(kept))
+            Evaluation::new(ty.cloned(), null, error, Values::Listed(kept))
         }
         Values::Unlisted(unlisted) => {
             let cap = u64::try_from(limit).unwrap_or(u64::MAX);
@@ -341,7 +399,7 @@ fn truncate_text(evaluation: &Evaluation, limit: usize) -> Evaluation {
             };
             let mut narrowed = unlisted.clone();
             narrowed.length.high = high;
-            Evaluation::new(ty.clone(), null, error, Values::Unlisted(narrowed))
+            Evaluation::new(ty.cloned(), null, error, Values::Unlisted(narrowed))
         }
     }
 }
@@ -351,14 +409,14 @@ fn truncate_text(evaluation: &Evaluation, limit: usize) -> Evaluation {
 fn clip(value: &PgValue, limit: usize) -> PgValue {
     let clipped = match (value, CharLength::new(limit)) {
         (PgValue::Text(text), Some(length)) => {
-            cast_value(CastValue::Text(text.clone()), CastTarget::Varchar(Some(length)))
+            cast_value(CastValue::Text(text.clone()), BuiltinType::Varchar(Some(length)))
                 .ok()
                 .flatten()
         }
         _ => None,
     };
-    match clipped.map(PgValue::try_from) {
-        Some(Ok(clipped)) => clipped,
+    match clipped.map(PgValue::from) {
+        Some(clipped) => clipped,
         _ => value.clone(),
     }
 }
@@ -366,7 +424,10 @@ fn clip(value: &PgValue, limit: usize) -> PgValue {
 /// The evaluation with its listed `numeric` values rounded to the typmod
 /// scale, raising for a value the typmod's precision cannot hold after
 /// rounding.
-fn round_numeric(evaluation: Evaluation, typmod: NumericTypmod) -> Evaluation {
+fn round_numeric<Handle: Clone + Ord + Debug>(
+    evaluation: Evaluation<Handle>,
+    typmod: NumericTypmod,
+) -> Evaluation<Handle> {
     let Values::Listed(values) = evaluation.values() else {
         return evaluation;
     };
@@ -390,33 +451,35 @@ fn round_numeric(evaluation: Evaluation, typmod: NumericTypmod) -> Evaluation {
 #[cfg(test)]
 mod tests {
     use alloc::{collections::BTreeSet, string::ToString};
-    use core::ops::Bound;
+    use core::{convert::Infallible, ops::Bound};
 
-    use sql_values::postgres::{IntegerType, NumericTypmod, PgJsonb, PgNumeric, PgValue};
+    use sql_values::postgres::{BuiltinType, NumericTypmod, PgJsonb, PgNumeric, PgValue};
     use sqlparser::ast::{ArrayElemTypeDef, CastKind, CharacterLength, DataType, ExactNumberInfo};
 
     use crate::{
+        builtin_type,
         domain::{Evaluation, Interval, Unlisted, Values},
-        scalar::{ScalarType, TextRules},
+        scalar::Type,
+        test_context::ColumnContext,
     };
 
-    type Element = fn(&DataType) -> ScalarType;
-    const ELEMENT: Element = ScalarType::of;
-
     fn text(value: &str) -> Evaluation {
-        Evaluation::known(PgValue::Text(value.to_string()), ScalarType::UnknownLiteral)
+        Evaluation::<Infallible>::known(
+            PgValue::Text(value.to_string()),
+            Type::Builtin(BuiltinType::Unknown),
+        )
     }
 
     fn num(text: &str) -> Evaluation {
-        Evaluation::known(
+        Evaluation::<Infallible>::known(
             PgValue::Numeric(PgNumeric::parse(text).expect("a numeric literal")),
-            ScalarType::Numeric,
+            Type::Builtin(BuiltinType::Numeric(None)),
         )
     }
 
     /// A nullable, non-raising column of `ty` with unlisted values.
-    fn column(ty: ScalarType) -> Evaluation {
-        Evaluation::new(ty, true, false, Values::Unlisted(Unlisted::any()))
+    fn column(ty: impl Into<Option<Type>>) -> Evaluation {
+        Evaluation::<Infallible>::new(ty, true, false, Values::Unlisted(Unlisted::any()))
     }
 
     /// A `varchar(n)` data type.
@@ -431,8 +494,8 @@ mod tests {
 
     /// A Unlisted numeric source whose values lie in `range`.
     fn numeric_in(low: Bound<PgNumeric>, high: Bound<PgNumeric>) -> Evaluation {
-        Evaluation::new(
-            ScalarType::Numeric,
+        Evaluation::<Infallible>::new(
+            Type::Builtin(BuiltinType::Numeric(None)),
             true,
             false,
             Values::Unlisted(Unlisted {
@@ -443,20 +506,40 @@ mod tests {
         )
     }
 
-    fn cast(source: &Evaluation, data_type: &DataType, to: ScalarType) -> Evaluation {
-        super::cast(source, &CastKind::Cast, data_type, to, ELEMENT)
+    fn cast(source: &Evaluation, data_type: &DataType, to: impl Into<Option<Type>>) -> Evaluation {
+        super::cast(
+            source,
+            &CastKind::Cast,
+            data_type,
+            builtin_type(data_type).map(Type::Builtin).or_else(|| to.into()),
+            &ColumnContext::new(),
+        )
+    }
+
+    fn cast_raises(source: &Evaluation, target: &Type) -> bool {
+        super::cast_raises(source, Some(target), &ColumnContext::new())
+    }
+
+    fn cast_array(element: &DataType, target: &Type, source: &Evaluation) -> Evaluation {
+        super::cast_array(
+            element,
+            Some(target),
+            target.array(&ColumnContext::new()),
+            source,
+            &ColumnContext::new(),
+        )
     }
 
     /// A cast of an impossible source is impossible.
     #[test]
     fn a_cast_of_an_impossible_source_is_impossible() {
-        let source = Evaluation::impossible(ScalarType::Unknown);
+        let source = Evaluation::<Infallible>::impossible(None);
         let evaluation = super::cast(
             &source,
             &CastKind::Cast,
             &DataType::Text,
-            ScalarType::Text(TextRules::DEFAULT),
-            ELEMENT,
+            Some(Type::Builtin(BuiltinType::Text)),
+            &ColumnContext::new(),
         );
         assert!(evaluation.is_impossible());
     }
@@ -469,8 +552,8 @@ mod tests {
             &source,
             &CastKind::TryCast,
             &DataType::Text,
-            ScalarType::Text(TextRules::DEFAULT),
-            ELEMENT,
+            Some(Type::Builtin(BuiltinType::Text)),
+            &ColumnContext::new(),
         );
         assert!(evaluation.may_be_null());
     }
@@ -480,7 +563,7 @@ mod tests {
     fn a_cast_to_an_untyped_array_is_unknown() {
         let source = text("1");
         let data_type = DataType::Array(ArrayElemTypeDef::None);
-        let evaluation = cast(&source, &data_type, ScalarType::Other(None));
+        let evaluation = cast(&source, &data_type, None);
         assert!(evaluation.may_be_null());
         assert!(matches!(evaluation.values(), Values::Unlisted(_)));
     }
@@ -489,7 +572,7 @@ mod tests {
     #[test]
     fn a_listed_cast_that_raises_carries_the_error() {
         let source = text("not a boolean");
-        let evaluation = cast(&source, &DataType::Boolean, ScalarType::Boolean);
+        let evaluation = cast(&source, &DataType::Boolean, Type::Builtin(BuiltinType::Boolean));
         assert!(evaluation.may_raise());
     }
 
@@ -497,8 +580,11 @@ mod tests {
     #[test]
     fn a_listed_cast_to_a_special_number_folds() {
         let source = text("infinity");
-        let evaluation =
-            cast(&source, &DataType::Numeric(ExactNumberInfo::None), ScalarType::Numeric);
+        let evaluation = cast(
+            &source,
+            &DataType::Numeric(ExactNumberInfo::None),
+            Type::Builtin(BuiltinType::Numeric(None)),
+        );
         assert_eq!(evaluation.constant(), Some(&PgValue::Numeric(PgNumeric::INFINITY)));
     }
 
@@ -508,14 +594,14 @@ mod tests {
     fn a_jsonb_null_casts_to_null() {
         let jsonb = |texts: &[&str]| {
             let listed = texts.iter().map(|text| PgValue::Jsonb(PgJsonb::parse(text).unwrap()));
-            Evaluation::new(
-                ScalarType::catalog("jsonb"),
+            Evaluation::<Infallible>::new(
+                Type::Builtin(BuiltinType::Jsonb),
                 false,
                 false,
                 Values::Listed(listed.collect()),
             )
         };
-        let int4 = ScalarType::Integer(IntegerType::Integer);
+        let int4 = Type::Builtin(BuiltinType::Integer);
         let evaluation = cast(&jsonb(&["null"]), &DataType::Integer(None), int4.clone());
         assert!(evaluation.is_always_null());
         assert!(!evaluation.may_raise());
@@ -530,7 +616,7 @@ mod tests {
     #[test]
     fn a_varchar_cast_truncates_listed_members() {
         let source = text("abcdefgh");
-        let evaluation = cast(&source, &varchar(3), ScalarType::Text(TextRules::DEFAULT));
+        let evaluation = cast(&source, &varchar(3), Type::Builtin(BuiltinType::Text));
         assert_eq!(evaluation.constant(), Some(&PgValue::Text("abc".to_string())));
     }
 
@@ -538,18 +624,20 @@ mod tests {
     /// an array element cast included.
     #[test]
     fn a_varchar_zero_cast_raises() {
-        let text_type = ScalarType::Text(TextRules::DEFAULT);
+        let text_type = Type::Builtin(BuiltinType::Text);
         assert!(cast(&text("abc"), &varchar(0), text_type.clone()).always_raises());
         assert!(cast(&column(text_type.clone()), &varchar(0), text_type).always_raises());
         let array = DataType::Array(ArrayElemTypeDef::SquareBracket(Box::new(varchar(0)), None));
-        assert!(cast(&text("ab"), &array, ScalarType::Other(None)).always_raises());
+        assert!(cast(&text("ab"), &array, None).always_raises());
     }
 
     /// A `varchar` bound does not shrink a listed non-text value.
     #[test]
     fn a_varchar_bound_keeps_a_listed_non_text_value() {
-        let source =
-            Evaluation::known(PgValue::Integer(5), ScalarType::Integer(IntegerType::Integer));
+        let source = Evaluation::<Infallible>::known(
+            PgValue::Integer(5),
+            Type::Builtin(BuiltinType::Integer),
+        );
         let evaluation = super::truncate_text(&source, 2);
         assert_eq!(evaluation.constant(), Some(&PgValue::Integer(5)));
     }
@@ -557,8 +645,8 @@ mod tests {
     /// A `varchar` bound keeps a length bound already within the cap.
     #[test]
     fn a_varchar_bound_keeps_an_in_range_length_bound() {
-        let source = Evaluation::new(
-            ScalarType::Text(TextRules::DEFAULT),
+        let source = Evaluation::<Infallible>::new(
+            Type::Builtin(BuiltinType::Text),
             true,
             false,
             Values::Unlisted(Unlisted {
@@ -574,8 +662,8 @@ mod tests {
     /// A `varchar` bound keeps an excluded length bound within the cap.
     #[test]
     fn a_varchar_bound_keeps_an_in_range_excluded_bound() {
-        let source = Evaluation::new(
-            ScalarType::Text(TextRules::DEFAULT),
+        let source = Evaluation::<Infallible>::new(
+            Type::Builtin(BuiltinType::Text),
             true,
             false,
             Values::Unlisted(Unlisted {
@@ -601,7 +689,7 @@ mod tests {
     #[test]
     fn a_numeric_cast_rounds_to_the_scale() {
         let source = num("12.349");
-        let evaluation = cast(&source, &numeric(10, 2), ScalarType::Numeric);
+        let evaluation = cast(&source, &numeric(10, 2), Type::Builtin(BuiltinType::Numeric(None)));
         assert_eq!(
             evaluation.constant(),
             Some(&PgValue::Numeric(PgNumeric::parse("12.35").expect("rounded")))
@@ -623,8 +711,10 @@ mod tests {
     /// A `numeric(p, s)` cast of a non-numeric value raises.
     #[test]
     fn a_numeric_cast_of_a_non_numeric_value_raises() {
-        let source =
-            Evaluation::known(PgValue::Integer(5), ScalarType::Integer(IntegerType::Integer));
+        let source = Evaluation::<Infallible>::known(
+            PgValue::Integer(5),
+            Type::Builtin(BuiltinType::Integer),
+        );
         assert!(super::round_numeric(source, typmod(10, 2)).may_raise());
     }
 
@@ -633,7 +723,8 @@ mod tests {
     #[test]
     fn a_numeric_cast_past_the_precision_raises() {
         assert!(super::round_numeric(num("123.45"), typmod(2, 1)).may_raise());
-        let rounded_up = cast(&num("9.995"), &numeric(3, 2), ScalarType::Numeric);
+        let rounded_up =
+            cast(&num("9.995"), &numeric(3, 2), Type::Builtin(BuiltinType::Numeric(None)));
         assert!(rounded_up.may_raise());
         assert!(rounded_up.constant().is_none());
     }
@@ -642,7 +733,7 @@ mod tests {
     #[test]
     fn a_numeric_cast_with_a_precision_alone_rounds_to_integers() {
         let data_type = DataType::Numeric(ExactNumberInfo::Precision(5));
-        let evaluation = cast(&num("1.5"), &data_type, ScalarType::Numeric);
+        let evaluation = cast(&num("1.5"), &data_type, Type::Builtin(BuiltinType::Numeric(None)));
         assert_eq!(evaluation.constant(), Some(&PgValue::Numeric(PgNumeric::from(2))));
         assert!(!evaluation.may_raise());
     }
@@ -650,7 +741,8 @@ mod tests {
     /// A `numeric` typmod on a non-listed source is left as is.
     #[test]
     fn a_numeric_rounding_of_an_unlisted_source_is_left_alone() {
-        let evaluation = super::round_numeric(column(ScalarType::Numeric), typmod(10, 2));
+        let evaluation =
+            super::round_numeric(column(Type::Builtin(BuiltinType::Numeric(None))), typmod(10, 2));
         assert!(matches!(evaluation.values(), Values::Unlisted(_)));
     }
 
@@ -662,7 +754,10 @@ mod tests {
         let one = num("1");
         assert!(super::numeric_typmod_raises(&one, typmod(2, 5)));
         assert!(!super::numeric_typmod_raises(&one, typmod(10, -1)));
-        assert!(super::numeric_typmod_raises(&column(ScalarType::Numeric), typmod(10, 2)));
+        assert!(super::numeric_typmod_raises(
+            &column(Type::Builtin(BuiltinType::Numeric(None))),
+            typmod(10, 2)
+        ));
         let infinite =
             numeric_in(Bound::Included(PgNumeric::from(1)), Bound::Included(PgNumeric::INFINITY));
         assert!(super::numeric_typmod_raises(&infinite, typmod(10, 2)));
@@ -671,7 +766,10 @@ mod tests {
     /// A modifier PostgreSQL refuses, as `numeric(0, 0)`, makes the cast raise.
     #[test]
     fn a_refused_numeric_modifier_raises() {
-        assert!(cast(&num("1"), &numeric(0, 0), ScalarType::Numeric).always_raises());
+        assert!(
+            cast(&num("1"), &numeric(0, 0), Type::Builtin(BuiltinType::Numeric(None)))
+                .always_raises()
+        );
     }
 
     /// `numeric_typmod_raises` is false when the range fits the integer digits.
@@ -685,28 +783,33 @@ mod tests {
     /// `cast_raises` is false for an always-`NULL` source.
     #[test]
     fn cast_raises_is_false_for_an_always_null_source() {
-        let source = Evaluation::null(ScalarType::Unknown);
-        assert!(!super::cast_raises(&source, &ScalarType::Boolean));
+        let source = Evaluation::<Infallible>::null(None);
+        assert!(!cast_raises(&source, &Type::Builtin(BuiltinType::Boolean)));
         // A typed `NULL` still needs a cast between the two types.
-        let bigint = Evaluation::null(ScalarType::Integer(IntegerType::Bigint));
-        assert!(super::cast_raises(&bigint, &ScalarType::Boolean));
+        let bigint = Evaluation::<Infallible>::null(Type::Builtin(BuiltinType::Bigint));
+        assert!(cast_raises(&bigint, &Type::Builtin(BuiltinType::Boolean)));
     }
 
     /// Only an `integer` or a `boolean` source never raises casting to boolean.
     #[test]
     fn cast_raises_from_text_to_boolean() {
-        assert!(super::cast_raises(
-            &column(ScalarType::Text(TextRules::DEFAULT)),
-            &ScalarType::Boolean
+        assert!(cast_raises(
+            &column(Type::Builtin(BuiltinType::Text)),
+            &Type::Builtin(BuiltinType::Boolean)
         ));
-        assert!(super::cast_raises(&column(ScalarType::UnknownLiteral), &ScalarType::Boolean));
-        for raising in
-            [ScalarType::Numeric, ScalarType::Integer(IntegerType::Bigint), ScalarType::Date]
-        {
-            assert!(super::cast_raises(&column(raising), &ScalarType::Boolean));
+        assert!(cast_raises(
+            &column(Type::Builtin(BuiltinType::Unknown)),
+            &Type::Builtin(BuiltinType::Boolean)
+        ));
+        for raising in [
+            Type::Builtin(BuiltinType::Numeric(None)),
+            Type::Builtin(BuiltinType::Bigint),
+            Type::Builtin(BuiltinType::Date),
+        ] {
+            assert!(cast_raises(&column(raising), &Type::Builtin(BuiltinType::Boolean)));
         }
-        for clear in [ScalarType::Integer(IntegerType::Integer), ScalarType::Boolean] {
-            assert!(!super::cast_raises(&column(clear), &ScalarType::Boolean));
+        for clear in [Type::Builtin(BuiltinType::Integer), Type::Builtin(BuiltinType::Boolean)] {
+            assert!(!cast_raises(&column(clear), &Type::Builtin(BuiltinType::Boolean)));
         }
     }
 
@@ -714,7 +817,7 @@ mod tests {
     #[test]
     fn cast_raises_from_unbounded_numeric_to_integer() {
         let source = numeric_in(Bound::Unbounded, Bound::Unbounded);
-        assert!(super::cast_raises(&source, &ScalarType::Integer(IntegerType::Integer)));
+        assert!(cast_raises(&source, &Type::Builtin(BuiltinType::Integer)));
     }
 
     /// A bounded numeric source's included and excluded bounds are checked.
@@ -724,28 +827,31 @@ mod tests {
         let high = PgNumeric::from(2);
         let included = numeric_in(Bound::Included(low.clone()), Bound::Included(high.clone()));
         let excluded = numeric_in(Bound::Excluded(low), Bound::Excluded(high));
-        let target = ScalarType::Integer(IntegerType::Bigint);
-        assert!(!super::cast_raises(&included, &target));
-        assert!(!super::cast_raises(&excluded, &target));
+        let target = Type::Builtin(BuiltinType::Bigint);
+        assert!(!cast_raises(&included, &target));
+        assert!(!cast_raises(&excluded, &target));
     }
 
     /// A non-number source may raise casting to an integer.
     #[test]
     fn cast_raises_from_non_number_to_integer() {
-        assert!(super::cast_raises(
-            &column(ScalarType::Date),
-            &ScalarType::Integer(IntegerType::Integer)
+        assert!(cast_raises(
+            &column(Type::Builtin(BuiltinType::Date)),
+            &Type::Builtin(BuiltinType::Integer)
         ));
     }
 
     /// A text or unknown source may raise casting to numeric.
     #[test]
     fn cast_raises_from_text_to_numeric() {
-        assert!(super::cast_raises(
-            &column(ScalarType::Text(TextRules::DEFAULT)),
-            &ScalarType::Numeric
+        assert!(cast_raises(
+            &column(Type::Builtin(BuiltinType::Text)),
+            &Type::Builtin(BuiltinType::Numeric(None))
         ));
-        assert!(!super::cast_raises(&column(ScalarType::Numeric), &ScalarType::Numeric));
+        assert!(!cast_raises(
+            &column(Type::Builtin(BuiltinType::Numeric(None))),
+            &Type::Builtin(BuiltinType::Numeric(None))
+        ));
     }
 
     /// Identity casts and `timestamp::date` do not raise, while a date
@@ -753,24 +859,42 @@ mod tests {
     /// refuses.
     #[test]
     fn cast_raises_between_temporal_types() {
-        assert!(super::cast_raises(&column(ScalarType::Date), &ScalarType::Timestamp));
-        assert!(!super::cast_raises(&column(ScalarType::Date), &ScalarType::Date));
-        assert!(!super::cast_raises(&column(ScalarType::Timestamp), &ScalarType::Date));
-        assert!(!super::cast_raises(&column(ScalarType::Timestamp), &ScalarType::Timestamp));
+        assert!(cast_raises(
+            &column(Type::Builtin(BuiltinType::Date)),
+            &Type::Builtin(BuiltinType::Timestamp(None))
+        ));
+        assert!(!cast_raises(
+            &column(Type::Builtin(BuiltinType::Date)),
+            &Type::Builtin(BuiltinType::Date)
+        ));
+        assert!(!cast_raises(
+            &column(Type::Builtin(BuiltinType::Timestamp(None))),
+            &Type::Builtin(BuiltinType::Date)
+        ));
+        assert!(!cast_raises(
+            &column(Type::Builtin(BuiltinType::Timestamp(None))),
+            &Type::Builtin(BuiltinType::Timestamp(None))
+        ));
     }
 
     /// Only an integer source never raises casting to float.
     #[test]
     fn cast_raises_to_float() {
-        assert!(super::cast_raises(
-            &column(ScalarType::Text(TextRules::DEFAULT)),
-            &ScalarType::Float
+        assert!(cast_raises(
+            &column(Type::Builtin(BuiltinType::Text)),
+            &Type::Builtin(BuiltinType::DoublePrecision)
         ));
-        assert!(super::cast_raises(&column(ScalarType::Numeric), &ScalarType::Float));
-        assert!(super::cast_raises(&column(ScalarType::Float), &ScalarType::Float));
-        assert!(!super::cast_raises(
-            &column(ScalarType::Integer(IntegerType::Bigint)),
-            &ScalarType::Float
+        assert!(cast_raises(
+            &column(Type::Builtin(BuiltinType::Numeric(None))),
+            &Type::Builtin(BuiltinType::DoublePrecision)
+        ));
+        assert!(cast_raises(
+            &column(Type::Builtin(BuiltinType::DoublePrecision)),
+            &Type::Builtin(BuiltinType::DoublePrecision)
+        ));
+        assert!(!cast_raises(
+            &column(Type::Builtin(BuiltinType::Bigint)),
+            &Type::Builtin(BuiltinType::DoublePrecision)
         ));
     }
 
@@ -778,19 +902,24 @@ mod tests {
     fn array(members: &[&str]) -> Evaluation {
         let elements =
             members.iter().map(|member| Some(PgValue::Text((*member).to_string()))).collect();
-        Evaluation::known(
+        Evaluation::<Infallible>::known(
             PgValue::Array(sql_values::postgres::PgArray::new(elements)),
-            ScalarType::Array(crate::scalar::ArrayElement::Text(TextRules::DEFAULT)),
+            Type::Builtin(
+                builtin_type(&DataType::Array(ArrayElemTypeDef::SquareBracket(
+                    Box::new(DataType::Text),
+                    None,
+                )))
+                .unwrap(),
+            ),
         )
     }
 
     /// A cast to an array of a non-listed source is unknown.
     #[test]
     fn an_array_cast_of_an_unlisted_source_is_unknown() {
-        let source = column(ScalarType::Unknown);
+        let source = column(None);
         let elem = DataType::Int(None);
-        let evaluation =
-            super::cast_array(&elem, &ScalarType::Integer(IntegerType::Integer), &source);
+        let evaluation = cast_array(&elem, &Type::Builtin(BuiltinType::Integer), &source);
         assert!(evaluation.may_be_null());
     }
 
@@ -799,8 +928,7 @@ mod tests {
     fn an_array_cast_that_raises_carries_the_error() {
         let source = array(&["not an integer"]);
         let elem = DataType::Int(None);
-        let evaluation =
-            super::cast_array(&elem, &ScalarType::Integer(IntegerType::Integer), &source);
+        let evaluation = cast_array(&elem, &Type::Builtin(BuiltinType::Integer), &source);
         assert!(evaluation.may_raise());
     }
 
@@ -808,13 +936,13 @@ mod tests {
     /// malformed literal or element, and a `NULL` never raises.
     #[test]
     fn an_array_cast_reads_text_through_array_in() {
-        let int = ScalarType::Integer(IntegerType::Integer);
-        let evaluation = super::cast_array(&DataType::Int(None), &int, &text("{1,2}"));
+        let int = Type::Builtin(BuiltinType::Integer);
+        let evaluation = cast_array(&DataType::Int(None), &int, &text("{1,2}"));
         assert_eq!(evaluation.constant().map(ToString::to_string).as_deref(), Some("{1,2}"));
-        assert!(super::cast_array(&DataType::Int(None), &int, &text("{a}")).always_raises());
-        assert!(super::cast_array(&DataType::Int(None), &int, &text("{1")).always_raises());
-        let null = Evaluation::null(ScalarType::Text(TextRules::DEFAULT));
-        let evaluation = super::cast_array(&DataType::Int(None), &int, &null);
+        assert!(cast_array(&DataType::Int(None), &int, &text("{a}")).always_raises());
+        assert!(cast_array(&DataType::Int(None), &int, &text("{1")).always_raises());
+        let null = Evaluation::<Infallible>::null(Type::Builtin(BuiltinType::Text));
+        let evaluation = cast_array(&DataType::Int(None), &int, &null);
         assert!(!evaluation.may_raise());
     }
 
@@ -823,10 +951,11 @@ mod tests {
     /// array.
     #[test]
     fn a_cast_that_is_undecided_is_unknown() {
-        let evaluation = cast(&text("01/02/2026"), &DataType::Date, ScalarType::Date);
+        let evaluation =
+            cast(&text("01/02/2026"), &DataType::Date, Type::Builtin(BuiltinType::Date));
         assert!(matches!(evaluation.values(), Values::Unlisted(_)));
         let evaluation =
-            super::cast_array(&DataType::Date, &ScalarType::Date, &array(&["01/02/2026"]));
+            cast_array(&DataType::Date, &Type::Builtin(BuiltinType::Date), &array(&["01/02/2026"]));
         assert!(matches!(evaluation.values(), Values::Unlisted(_)));
     }
 
@@ -834,11 +963,8 @@ mod tests {
     #[test]
     fn an_array_cast_casts_its_elements() {
         let elem = varchar(1);
-        let evaluation = super::cast_array(
-            &elem,
-            &ScalarType::Text(TextRules::DEFAULT),
-            &array(&["abcd", "xy"]),
-        );
+        let evaluation =
+            cast_array(&elem, &Type::Builtin(BuiltinType::Text), &array(&["abcd", "xy"]));
         assert_eq!(evaluation.constant().map(ToString::to_string).as_deref(), Some("{a,x}"));
     }
 }

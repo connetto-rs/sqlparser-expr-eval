@@ -7,7 +7,9 @@
 extern crate alloc;
 
 mod backward;
+mod coercion;
 mod context;
+mod data_type;
 mod dialect;
 mod domain;
 mod forward;
@@ -16,20 +18,25 @@ mod guarantees;
 mod minimal;
 mod postgres;
 mod relation;
+mod resolution;
+mod resolution_effects;
 mod scalar;
 mod support;
 #[cfg(test)]
 mod test_context;
 
-pub use backward::implied;
+pub use backward::{implied, implied_comparison};
+pub use coercion::coerce;
 pub use context::{
     Builtin, Callee, CalleeKind, Context, NullInput, NullResult, QueryEvaluation, Resolved, Rows,
     Volatility,
 };
+pub use data_type::builtin_type;
 pub use dialect::EvalDialect;
 pub use domain::{Evaluation, Interval, Outcomes, Unlisted, Values};
 pub use forward::{
-    evaluate,
+    ChainReadings, EvaluationSettings, ExpressionFacts, NodeFacts, OccurrenceFacts, TermFacts,
+    evaluate, evaluate_comparison, evaluate_with_facts,
     fold::{Comparison, RowKinds},
 };
 pub use guarantees::{Guarantees, Subject};
@@ -37,5 +44,12 @@ pub use guarantees::{Guarantees, Subject};
 pub use minimal::{Atom, MAX_CONNECTIVES, Minimal, Site, minimal};
 pub use postgres::PostgreSqlOptions;
 pub use relation::{Order, Relation};
-pub use scalar::{ArrayElement, Collation, EnumType, OtherType, ScalarType, TextRules};
+pub use resolution::{
+    ArrayCoercions, CallArgument, CallCoercions, CallResolution, CastDescription,
+    CastFunctionArity, Coercion, CoercionStep, CommonType, CommonTypeKind, MembershipCoercions,
+    MembershipElement, OperatorCoercions, OperatorDescription, PatternCoercions,
+    QuantifiedCoercions, QuantifiedElements, RangeCoercions,
+};
+pub use resolution_effects::coercion_volatility;
+pub use scalar::{Collation, ScalarType, TextRules, Type};
 pub use sql_values;

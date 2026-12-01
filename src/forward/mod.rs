@@ -1,17 +1,25 @@
 //! The forward pass: what an expression evaluates to over every row.
 
 mod arrays;
+mod cache;
+mod chain;
+mod effects;
+mod facts;
 pub(crate) mod fold;
 mod functions;
 mod literals;
+mod resolved;
 
+use alloc::vec::Vec;
 use core::cell::Cell;
 
+pub(super) use cache::ReadCache;
+pub use chain::ChainReadings;
+pub use facts::{EvaluationSettings, ExpressionFacts, NodeFacts, OccurrenceFacts, TermFacts};
 use sqlparser::ast::Expr;
 
 use super::{
-    context::Context, dialect::EvalDialect, domain::Evaluation, guarantees::Guarantees,
-    scalar::ScalarType, support,
+    context::Context, dialect::EvalDialect, domain::Evaluation, guarantees::Guarantees, support,
 };
 
 /// How many times one top-level evaluation reads the right operand of an
@@ -41,9 +49,131 @@ pub fn evaluate<D: EvalDialect, C: Context>(
     dialect: &D,
     options: &D::Options,
     context: &mut C,
-    guarantees: &Guarantees<C::Reference>,
-) -> Result<Evaluation, C::Error> {
-    evaluate_within(expression, dialect, options, context, guarantees, &Cell::new(PATH_BUDGET))
+    guarantees: &Guarantees<C::Reference, C::Type>,
+) -> Result<Evaluation<C::Type>, C::Error> {
+    let evaluation = evaluate_within(
+        expression,
+        dialect,
+        options,
+        context,
+        guarantees,
+        &Cell::new(PATH_BUDGET),
+        &mut ReadCache::default(),
+    )?;
+    match context.root_conversion(expression)? {
+        Some(conversion) => crate::coercion::apply(context, evaluation, &conversion, false),
+        None => Ok(evaluation),
+    }
+}
+
+/// Evaluates borrowed comparison operands using the selected operator.
+///
+/// Without a plan, a catalog-free context uses equality. A catalog context
+/// leaves the comparison unknown.
+///
+/// # Errors
+///
+/// Returns the context's operand, operator or coercion error.
+pub fn evaluate_comparison<D: EvalDialect, C: Context>(
+    left: &Expr,
+    right: &Expr,
+    plan: Option<&crate::OperatorCoercions<C::Operator, C::Cast, C::Type>>,
+    dialect: &D,
+    options: &D::Options,
+    context: &mut C,
+    guarantees: &Guarantees<C::Reference, C::Type>,
+) -> Result<Evaluation<C::Type>, C::Error> {
+    let budget = Cell::new(PATH_BUDGET);
+    let mut state = State {
+        dialect,
+        options,
+        context,
+        guarantees,
+        budget: &budget,
+        cache: &mut ReadCache::default(),
+        scope: cache::Scope::default(),
+        depth: 0,
+        facts: None,
+        volatility: crate::Volatility::Immutable,
+        last_volatility: crate::Volatility::Immutable,
+    };
+    let left_value = forward(&mut state, left)?;
+    let right_value = forward(&mut state, right)?;
+    comparison_reading(&mut state, (left, left_value), (right, right_value), plan)
+}
+
+pub(super) fn comparison_reading<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    left: (&Expr, Evaluation<C::Type>),
+    right: (&Expr, Evaluation<C::Type>),
+    plan: Option<&crate::OperatorCoercions<C::Operator, C::Cast, C::Type>>,
+) -> Result<Evaluation<C::Type>, C::Error> {
+    match plan {
+        Some(plan) => resolved::operator(state, plan, left.1, right.1, Some((left.0, right.0))),
+        None if state.context.has_catalog() => {
+            Ok(if left.1.always_raises() || right.1.always_raises() {
+                Evaluation::raising(None)
+            } else {
+                Evaluation::unknown(None)
+            })
+        }
+        None => {
+            fold::comparison_values(state, left, &sqlparser::ast::BinaryOperator::Eq, right, true)
+        }
+    }
+}
+
+/// Evaluates occurrences with uncorrelated leave-one-out readings that can miss
+/// correlated implications.
+///
+/// Flattened chain interiors combine uncorrelated child readings and may be
+/// weaker than standalone evaluation.
+///
+/// Context-answered, skipped and depth-limited occurrences have no entry.
+/// A zero correlation budget still collects leave-one-out readings.
+///
+/// # Errors
+///
+/// Returns the context's resolution error.
+pub fn evaluate_with_facts<'expression, D: EvalDialect, C: Context>(
+    expression: &'expression Expr,
+    dialect: &D,
+    options: &D::Options,
+    context: &mut C,
+    guarantees: &Guarantees<C::Reference, C::Type>,
+    settings: EvaluationSettings,
+) -> Result<ExpressionFacts<'expression, C::Type, C::Cast>, C::Error> {
+    let budget = Cell::new(settings.correlation_budget);
+    let mut facts = facts::Collector {
+        nodes: Vec::new(),
+        terms: Vec::new(),
+        aliases: Vec::new(),
+        identity_casts: Vec::new(),
+        pushed_casts: Vec::new(),
+        budget: settings.correlation_budget,
+        chain_readings: settings.chain_readings,
+    };
+    let mut state = State {
+        dialect,
+        options,
+        context,
+        guarantees,
+        budget: &budget,
+        cache: &mut ReadCache::default(),
+        scope: cache::Scope::default(),
+        depth: 0,
+        facts: Some(&mut facts),
+        volatility: crate::Volatility::Immutable,
+        last_volatility: crate::Volatility::Immutable,
+    };
+    let mut evaluation = forward(&mut state, expression)?;
+    if let Some(conversion) = state.context.root_conversion(expression)? {
+        let volatility =
+            state.last_volatility.max(crate::coercion_volatility(state.context, &conversion)?);
+        evaluation = crate::coercion::apply(state.context, evaluation, &conversion, false)?;
+        facts.update_root(expression, &evaluation, volatility);
+    }
+    Ok(facts.finish(expression, evaluation))
 }
 
 /// [`evaluate`] drawing on the path budget of an enclosing pass.
@@ -52,10 +182,23 @@ pub(super) fn evaluate_within<D: EvalDialect, C: Context>(
     dialect: &D,
     options: &D::Options,
     context: &mut C,
-    guarantees: &Guarantees<C::Reference>,
+    guarantees: &Guarantees<C::Reference, C::Type>,
     budget: &Cell<u32>,
-) -> Result<Evaluation, C::Error> {
-    let mut state = State { dialect, options, context, guarantees, budget, depth: 0 };
+    cache: &mut ReadCache<C::Reference, C::Type>,
+) -> Result<Evaluation<C::Type>, C::Error> {
+    let mut state = State {
+        dialect,
+        options,
+        context,
+        guarantees,
+        budget,
+        cache,
+        scope: self::cache::Scope::default(),
+        depth: 0,
+        facts: None,
+        volatility: crate::Volatility::Immutable,
+        last_volatility: crate::Volatility::Immutable,
+    };
     forward(&mut state, expression)
 }
 
@@ -66,34 +209,134 @@ pub(super) struct State<'a, D: EvalDialect, C: Context> {
     pub(super) dialect: &'a D,
     pub(super) options: &'a D::Options,
     pub(super) context: &'a mut C,
-    pub(super) guarantees: &'a Guarantees<C::Reference>,
+    pub(super) guarantees: &'a Guarantees<C::Reference, C::Type>,
     pub(super) budget: &'a Cell<u32>,
+    pub(super) cache: &'a mut ReadCache<C::Reference, C::Type>,
+    scope: cache::Scope,
     /// How deep the pass has walked, for the depth limit.
     pub(super) depth: u32,
+    facts: Option<&'a mut facts::Collector<C::Type, C::Cast>>,
+    volatility: crate::Volatility,
+    last_volatility: crate::Volatility,
 }
 
 /// The forward evaluation of one node, meeting its subject's guarantee.
+#[cfg_attr(feature = "recursive-protection", recursive::recursive)]
 fn forward<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     expression: &Expr,
-) -> Result<Evaluation, C::Error> {
-    let mut expression = expression;
-    while let Expr::Nested(inner) = expression {
-        expression = inner;
+) -> Result<Evaluation<C::Type>, C::Error> {
+    let original = expression;
+    let expression = support::unnest(expression);
+    if !state.cache.enabled() && state.facts.is_none() {
+        return forward_read(state, expression).map(|(evaluation, _)| evaluation);
     }
+    let inherited_volatility =
+        core::mem::replace(&mut state.volatility, crate::Volatility::Immutable);
+    let (evaluation, recorded) = if state.cache.enabled() {
+        cached_read(state, expression)?
+    } else {
+        forward_read(state, expression)?
+    };
+    state.last_volatility = state.volatility;
+    state.volatility = inherited_volatility.max(state.volatility);
+    if recorded && let Some(facts) = state.facts.as_mut() {
+        let mut occurrence = original;
+        loop {
+            facts.record(occurrence, &evaluation, state.last_volatility);
+            if let Expr::Nested(inner) = occurrence {
+                occurrence = inner;
+            } else {
+                break;
+            }
+        }
+    }
+    Ok(evaluation)
+}
+
+#[inline(never)]
+fn cached_read<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    expression: &Expr,
+) -> Result<(Evaluation<C::Type>, bool), C::Error> {
+    let inherited_scope =
+        core::mem::replace(&mut state.scope, cache::Scope { deepest: state.depth, chain: false });
+    let budget = state.budget.get();
+    let address = facts::address(expression);
+    let collecting = state.facts.is_some();
+    let cached = state.cache.get(address, state.guarantees, budget, state.depth, collecting);
+    let result = if let Some(reading) = cached {
+        state.scope.deepest = state.depth + reading.depth;
+        state.scope.chain = reading.chain;
+        state.volatility = reading.volatility;
+        state.budget.set(budget - reading.spent);
+        (reading.evaluation.clone(), true)
+    } else {
+        let (evaluation, recorded) = forward_read(state, expression)?;
+        if recorded && state.scope.deepest < DEPTH_LIMIT {
+            state.cache.insert(
+                address,
+                cache::Reading {
+                    guarantees: state.guarantees.clone(),
+                    evaluation: evaluation.clone(),
+                    budget,
+                    spent: budget.saturating_sub(state.budget.get()),
+                    depth: state.scope.deepest - state.depth,
+                    chain: state.scope.chain,
+                    collected: collecting,
+                    volatility: state.volatility,
+                },
+            );
+        }
+        (evaluation, recorded)
+    };
+    state.scope.deepest = inherited_scope.deepest.max(state.scope.deepest);
+    state.scope.chain |= inherited_scope.chain;
+    Ok(result)
+}
+
+fn forward_read<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    expression: &Expr,
+) -> Result<(Evaluation<C::Type>, bool), C::Error> {
     if state.depth >= DEPTH_LIMIT {
         // Past the depth limit the node answers unknown, which is a safe
         // over-approximation.
-        return Ok(Evaluation::unknown(ScalarType::Unknown));
+        state.volatility = crate::Volatility::Volatile;
+        return Ok((Evaluation::unknown(None), false));
     }
-    if let Some(resolved) = support::resolve_reference(state.context, expression)? {
-        let evaluation = resolved.evaluation;
-        return Ok(match state.guarantees.reference(&resolved.reference) {
-            Some(guarantee) => evaluation.meet(guarantee),
-            None => evaluation,
-        });
+    if support::is_reference(expression) {
+        return read_reference(state, expression);
     }
-    let evaluation = if let Some(answer) = state.context.expression(expression)? {
+    read_expression(state, expression)
+}
+
+#[inline(never)]
+fn read_reference<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    expression: &Expr,
+) -> Result<(Evaluation<C::Type>, bool), C::Error> {
+    let Some(resolved) = state.context.reference(expression)? else {
+        return read_expression(state, expression);
+    };
+    let mut evaluation = resolved.evaluation;
+    evaluation.normalise(state.context);
+    if let Some(guarantee) = state.guarantees.reference(&resolved.reference) {
+        evaluation = evaluation.meet(guarantee);
+        evaluation.normalise(state.context);
+    }
+    Ok((evaluation, true))
+}
+
+fn read_expression<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    expression: &Expr,
+) -> Result<(Evaluation<C::Type>, bool), C::Error> {
+    let answer = state.context.expression(expression)?;
+    let mut evaluation = if let Some(answer) = answer {
+        if state.facts.is_some() {
+            state.volatility = effects::skipped(state.context, expression, state.depth)?;
+        }
         answer
     } else {
         // An error abandons the pass, so only the success path restores the
@@ -101,22 +344,38 @@ fn forward<D: EvalDialect, C: Context>(
         state.depth += 1;
         let evaluation = evaluate_node(state, expression)?;
         state.depth -= 1;
+        if state.facts.is_some() {
+            state.volatility = state.volatility.max(effects::node(state.context, expression)?);
+        }
         evaluation
     };
+    evaluation.normalise(state.context);
     // Only an expression some guarantee is about pays for resolving the
     // names that key it.
     if !state.guarantees.names_expression(expression) {
-        return Ok(evaluation);
+        return Ok((evaluation, true));
     }
-    Ok(match support::subject(state.dialect, state.options, state.context, expression)? {
-        Some(subject) => {
-            match state.guarantees.get(&subject) {
-                Some(guarantee) => evaluation.meet(guarantee),
-                None => evaluation,
+    meet_subject(state, expression, evaluation)
+}
+
+#[inline(never)]
+fn meet_subject<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    expression: &Expr,
+    evaluation: Evaluation<C::Type>,
+) -> Result<(Evaluation<C::Type>, bool), C::Error> {
+    let mut evaluation =
+        match crate::support::subject(state.dialect, state.options, state.context, expression)? {
+            Some(subject) => {
+                match state.guarantees.get(&subject) {
+                    Some(guarantee) => evaluation.meet(guarantee),
+                    None => evaluation,
+                }
             }
-        }
-        None => evaluation,
-    })
+            None => evaluation,
+        };
+    evaluation.normalise(state.context);
+    Ok((evaluation, true))
 }
 
 /// The forward evaluation of a non-reference, non-nested node, nested
@@ -124,62 +383,106 @@ fn forward<D: EvalDialect, C: Context>(
 fn evaluate_node<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     expression: &Expr,
-) -> Result<Evaluation, C::Error> {
-    Ok(match expression {
-        Expr::Value(value) => literals::value(value),
-        Expr::TypedString(typed) => {
-            let converted = literals::typed_string(state.context, typed);
-            literals::checked(state.context, &typed.data_type, converted)?
+) -> Result<Evaluation<C::Type>, C::Error> {
+    if let Expr::UnaryOp { op: sqlparser::ast::UnaryOperator::Minus, expr } = expression
+        && let Some(value) = fold::signed_literal(state, expr)
+    {
+        return Ok(value);
+    }
+    if let Expr::UnaryOp { op: sqlparser::ast::UnaryOperator::Plus, expr } = expression
+        && support::signed_number(expr, false).is_some()
+    {
+        return fold::unary(state, sqlparser::ast::UnaryOperator::Plus, expr);
+    }
+    if let Some(evaluation) = resolved::evaluate(state, expression)? {
+        return Ok(evaluation);
+    }
+    match expression {
+        Expr::Value(value) => Ok(literals::value(value)),
+        Expr::Interval(interval) => Ok(literals::interval(interval)),
+        Expr::TypedString(typed) => literals::typed_literal(state.context, typed),
+        Expr::UnaryOp { op, expr } => fold::unary(state, *op, expr),
+        Expr::BinaryOp { left, op, right } => fold::binary(state, left, op, right),
+        Expr::Cast { kind, expr, data_type, .. } => {
+            literals::cast(state, expression, kind, expr, data_type)
         }
-        Expr::UnaryOp { op, expr } => fold::unary(state, *op, expr)?,
-        Expr::BinaryOp { left, op, right } => fold::binary(state, left, op, right)?,
-        Expr::Cast { kind, expr, data_type, .. } => literals::cast(state, kind, expr, data_type)?,
-        Expr::Collate { expr, collation } => literals::collate(state, expr, collation)?,
-        Expr::Function(call) => functions::call(state, call)?,
+        Expr::Collate { expr, collation } => literals::collate(state, expr, collation),
+        Expr::Function(call) => functions::call(state, call),
         Expr::Case { operand, conditions, else_result, .. } => {
-            functions::case(state, operand.as_deref(), conditions, else_result.as_deref())?
+            functions::case(state, operand.as_deref(), conditions, else_result.as_deref())
         }
-        Expr::IsNull { expr, .. } => functions::is_null(state, expr, false)?,
-        Expr::IsNotNull { expr, .. } => functions::is_null(state, expr, true)?,
-        Expr::IsUnknown(expr) => functions::is_unknown(state, expr, false)?,
-        Expr::IsNotUnknown(expr) => functions::is_unknown(state, expr, true)?,
-        Expr::IsTrue(expr) => functions::is_true_false(state, expr, true, false)?,
-        Expr::IsNotTrue(expr) => functions::is_true_false(state, expr, true, true)?,
-        Expr::IsFalse(expr) => functions::is_true_false(state, expr, false, false)?,
-        Expr::IsNotFalse(expr) => functions::is_true_false(state, expr, false, true)?,
-        Expr::IsDistinctFrom(left, right) => functions::is_distinct(state, left, right, false)?,
-        Expr::IsNotDistinctFrom(left, right) => functions::is_distinct(state, left, right, true)?,
+        Expr::IsNull { expr, .. } => functions::is_null(state, expr, false),
+        Expr::IsNotNull { expr, .. } => functions::is_null(state, expr, true),
+        Expr::IsUnknown(expr) => functions::is_unknown(state, expr, false),
+        Expr::IsNotUnknown(expr) => functions::is_unknown(state, expr, true),
+        Expr::IsTrue(expr) => functions::is_true_false(state, expr, true, false),
+        Expr::IsNotTrue(expr) => functions::is_true_false(state, expr, true, true),
+        Expr::IsFalse(expr) => functions::is_true_false(state, expr, false, false),
+        Expr::IsNotFalse(expr) => functions::is_true_false(state, expr, false, true),
+        Expr::IsDistinctFrom(left, right) => functions::is_distinct(state, left, right, false),
+        Expr::IsNotDistinctFrom(left, right) => functions::is_distinct(state, left, right, true),
         Expr::In { expr, target, negated, .. } => {
-            functions::in_target(state, expr, target, *negated)?
+            functions::in_target(state, expr, target, *negated)
         }
         Expr::Between { expr, negated, low, high } => {
-            fold::between(state, expr, low, high, *negated)?
+            fold::between(state, expr, low, high, *negated)
         }
         Expr::Like { expr, pattern, escape_char, .. }
         | Expr::ILike { expr, pattern, escape_char, .. } => {
-            functions::like(state, expr, pattern, escape_char.as_deref(), false)?
+            functions::like(state, expr, pattern, escape_char.as_deref(), false)
         }
         Expr::SimilarTo { expr, pattern, escape_char, .. } => {
-            functions::like(state, expr, pattern, escape_char.as_deref(), true)?
+            functions::like(state, expr, pattern, escape_char.as_deref(), true)
         }
         Expr::AnyOp { left, compare_op, right, .. } => {
-            functions::any_all(state, left, compare_op, right, true)?
+            functions::any_all(state, left, compare_op, right, true)
         }
         Expr::AllOp { left, compare_op, right, .. } => {
-            functions::any_all(state, left, compare_op, right, false)?
+            functions::any_all(state, left, compare_op, right, false)
         }
-        Expr::Exists { subquery, negated } => functions::exists(state, subquery, *negated)?,
-        Expr::Subquery(query) => functions::scalar_subquery(state, query)?,
-        Expr::Array(array) => arrays::constructor(state, array)?,
-        _ => Evaluation::unknown(ScalarType::Unknown),
-    })
+        Expr::Exists { subquery, negated } => functions::exists(state, subquery, *negated),
+        Expr::Subquery(query) => functions::scalar_subquery(state, query),
+        Expr::Array(array) => arrays::constructor(state, array),
+        Expr::CompoundFieldAccess { root, access_chain } => field_access(state, root, access_chain),
+        _ => Ok(Evaluation::unknown(None)),
+    }
+}
+
+fn field_access<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    root: &Expr,
+    access_chain: &[sqlparser::ast::AccessExpr],
+) -> Result<Evaluation<C::Type>, C::Error> {
+    let mut evaluation = forward(state, root)?;
+    for access in access_chain {
+        let sqlparser::ast::AccessExpr::Dot(Expr::Identifier(identifier)) = access else {
+            return Ok(Evaluation::unknown(None));
+        };
+        let identity = evaluation
+            .ty()
+            .and_then(|ty| ty.composite_fields(state.context))
+            .and_then(|fields| fields.iter().find(|(name, _)| name == &identifier.value))
+            .map(|(_, identity)| identity.clone());
+        let Some(identity) = identity else {
+            return Ok(Evaluation::unknown(None));
+        };
+        evaluation = if evaluation.values().is_empty() {
+            Evaluation::null(identity)
+                .with_null(evaluation.may_be_null())
+                .with_error(evaluation.may_raise())
+        } else {
+            Evaluation::unknown(identity).with_error(evaluation.may_raise())
+        };
+        evaluation.normalise(state.context);
+    }
+    Ok(evaluation)
 }
 
 #[cfg(test)]
 mod tests {
     use alloc::collections::BTreeSet;
 
-    use sql_values::postgres::{IntegerType, PgValue};
+    use sql_values::postgres::{BuiltinType, PgValue};
     use sqlparser::dialect::PostgreSqlDialect;
 
     use super::{
@@ -189,11 +492,31 @@ mod tests {
             domain::{Evaluation, Outcomes, Unlisted, Values},
             guarantees::Guarantees,
             postgres::PostgreSqlOptions,
-            scalar::{ScalarType, TextRules},
+            scalar::{ScalarType, Type},
             test_context::{self, ColumnContext, read, read_default},
         },
         evaluate,
     };
+
+    #[test]
+    fn ordinary_chains_leave_lazy_reading_cache_disabled() {
+        for sql in ["x > 3 AND x > 5", "x > 3 OR x > 5"] {
+            let mut context = ColumnContext::new()
+                .with_column("x", Evaluation::unknown(Type::Builtin(BuiltinType::Integer)));
+            let mut cache = super::ReadCache::default();
+            super::evaluate_within(
+                &test_context::parse(sql),
+                &PostgreSqlDialect {},
+                &PostgreSqlOptions::default(),
+                &mut context,
+                &Guarantees::new(),
+                &core::cell::Cell::new(64),
+                &mut cache,
+            )
+            .expect("context resolves");
+            assert!(!cache.enabled(), "{sql}");
+        }
+    }
 
     #[test]
     fn integer_overflow_always_raises() {
@@ -214,7 +537,7 @@ mod tests {
         let context = ColumnContext::new().with_column(
             "t",
             Evaluation::new(
-                ScalarType::Text(TextRules::DEFAULT),
+                Type::Builtin(BuiltinType::Text),
                 true,
                 false,
                 Values::Unlisted(Unlisted::any()),
@@ -256,7 +579,7 @@ mod tests {
         let context = ColumnContext::new().with_column(
             "x",
             Evaluation::new(
-                ScalarType::Integer(IntegerType::Integer),
+                Type::Builtin(BuiltinType::Integer),
                 true,
                 false,
                 Values::Unlisted(Unlisted::any()),
@@ -269,16 +592,14 @@ mod tests {
 
     #[test]
     fn arithmetic_with_an_untyped_side_keeps_the_unknown_reading() {
-        let context =
-            ColumnContext::new().with_column("x", Evaluation::unknown(ScalarType::Unknown));
+        let context = ColumnContext::new().with_column("x", Evaluation::unknown(None));
         let evaluation = read(context, "x + 1");
         assert!(evaluation.is_uninformative());
     }
 
     #[test]
     fn a_concat_with_an_untyped_side_keeps_the_unknown_reading() {
-        let context =
-            ColumnContext::new().with_column("x", Evaluation::unknown(ScalarType::Unknown));
+        let context = ColumnContext::new().with_column("x", Evaluation::unknown(None));
         let evaluation = read(context, "x || 'a'");
         assert!(evaluation.is_uninformative());
     }
@@ -286,7 +607,7 @@ mod tests {
     #[test]
     fn date_adding_a_listed_numeric_shift_cannot_fold() {
         let date = Evaluation::new(
-            ScalarType::Date,
+            Type::Builtin(BuiltinType::Date),
             false,
             false,
             Values::Listed(BTreeSet::from([PgValue::Date(
@@ -294,7 +615,7 @@ mod tests {
             )])),
         );
         let days = Evaluation::new(
-            ScalarType::Integer(IntegerType::Integer),
+            Type::Builtin(BuiltinType::Integer),
             false,
             false,
             Values::Listed(BTreeSet::from([PgValue::Numeric(
@@ -305,7 +626,7 @@ mod tests {
         // A numeric shift stands for the same day count but cannot be folded
         // against a listed date, so the shift stays open
         let evaluation = read(context, "d + n");
-        assert_eq!(*evaluation.ty(), ScalarType::Date);
+        assert_eq!(evaluation.scalar(&ColumnContext::new()), ScalarType::Date);
         assert!(matches!(evaluation.values(), Values::Unlisted(_)));
     }
 
@@ -321,12 +642,12 @@ mod tests {
     fn an_array_with_a_non_constant_member_is_unlisted() {
         let evaluation = read(
             ColumnContext::new()
-                .with_column("x", Evaluation::unknown(ScalarType::Text(TextRules::DEFAULT))),
+                .with_column("x", Evaluation::unknown(Type::Builtin(BuiltinType::Text))),
             "ARRAY[x]",
         );
         assert_eq!(
-            *evaluation.ty(),
-            ScalarType::Array(crate::scalar::ArrayElement::Text(TextRules::DEFAULT))
+            evaluation.ty(),
+            Type::Builtin(BuiltinType::Text).array(&ColumnContext::new()).as_ref()
         );
         assert!(!matches!(evaluation.values(), Values::Listed(_)));
     }
@@ -334,7 +655,7 @@ mod tests {
     #[test]
     fn concat_call_skips_nulls() {
         let mut callee =
-            test_context::builtin_callee(Builtin::Concat, ScalarType::Text(TextRules::DEFAULT));
+            test_context::builtin_callee(Builtin::Concat, Type::Builtin(BuiltinType::Text));
         callee.null_input = NullInput::CalledOnNull(Vec::new());
         let evaluation =
             read(ColumnContext::new().with_callee("concat", callee), "concat('a', NULL)");
@@ -371,7 +692,7 @@ mod tests {
 
     /// A context with an integer `id`, nullable when `null`.
     fn id_column(null: bool) -> ColumnContext {
-        let id = ScalarType::Integer(IntegerType::Integer);
+        let id = Type::Builtin(BuiltinType::Integer);
         let values = Values::Unlisted(super::super::domain::Unlisted::any());
         ColumnContext::new().with_column("id", Evaluation::new(id, null, false, values))
     }
@@ -490,7 +811,7 @@ mod tests {
 
     #[test]
     fn a_called_on_null_callee_keeps_the_values() {
-        let strict = test_context::strict_callee(ScalarType::Text(TextRules::DEFAULT));
+        let strict = test_context::strict_callee(Type::Builtin(BuiltinType::Text));
         let called_on_null =
             Callee { null_input: NullInput::CalledOnNull(Vec::new()), token: 1, ..strict.clone() };
         let context =
@@ -502,9 +823,9 @@ mod tests {
 
     #[test]
     fn a_builtin_folds_only_when_every_callee_folds() {
-        let mut folding = test_context::strict_callee(ScalarType::Integer(IntegerType::Integer));
+        let mut folding = test_context::strict_callee(Type::Builtin(BuiltinType::Integer));
         folding.builtin = Some(Builtin::Length);
-        let opaque = test_context::strict_callee(ScalarType::Integer(IntegerType::Integer));
+        let opaque = test_context::strict_callee(Type::Builtin(BuiltinType::Integer));
         let context =
             ColumnContext::new().with_callee("length", folding).with_callee("length", opaque);
         let evaluation = read(context, "length('abc')");
@@ -514,9 +835,9 @@ mod tests {
 
     #[test]
     fn a_builtin_still_folds_with_equal_callees() {
-        let mut folding = test_context::strict_callee(ScalarType::Integer(IntegerType::Integer));
+        let mut folding = test_context::strict_callee(Type::Builtin(BuiltinType::Integer));
         folding.builtin = Some(Builtin::Length);
-        let mut equal = test_context::strict_callee(ScalarType::Integer(IntegerType::Integer));
+        let mut equal = test_context::strict_callee(Type::Builtin(BuiltinType::Integer));
         equal.builtin = Some(Builtin::Length);
         equal.token = 1;
         let context =
@@ -530,7 +851,7 @@ mod tests {
         let context = ColumnContext::new().with_column(
             "x",
             Evaluation::new(
-                ScalarType::Integer(IntegerType::Integer),
+                Type::Builtin(BuiltinType::Integer),
                 false,
                 false,
                 Values::Listed(alloc::collections::BTreeSet::from([PgValue::Integer(1)])),
@@ -545,7 +866,7 @@ mod tests {
         let context = ColumnContext::new().with_column(
             "x",
             Evaluation::new(
-                ScalarType::Integer(IntegerType::Integer),
+                Type::Builtin(BuiltinType::Integer),
                 false,
                 false,
                 Values::Listed(alloc::collections::BTreeSet::from([
@@ -566,7 +887,7 @@ mod tests {
     fn a_quantifier_over_a_sometimes_empty_result_takes_its_empty_reading() {
         let column = |value: i64| {
             Evaluation::new(
-                ScalarType::Integer(IntegerType::Integer),
+                Type::Builtin(BuiltinType::Integer),
                 false,
                 false,
                 Values::Listed(BTreeSet::from([PgValue::Integer(value)])),
@@ -590,7 +911,7 @@ mod tests {
         let context = ColumnContext::new().with_column(
             "x",
             Evaluation::new(
-                ScalarType::Integer(IntegerType::Integer),
+                Type::Builtin(BuiltinType::Integer),
                 false,
                 false,
                 Values::Listed(alloc::collections::BTreeSet::from([PgValue::Integer(2)])),
@@ -602,18 +923,18 @@ mod tests {
 
     #[test]
     fn alternative_callee_bodies_join_their_answers() {
-        let callee = test_context::strict_callee(ScalarType::Text(TextRules::DEFAULT));
+        let callee = test_context::strict_callee(Type::Builtin(BuiltinType::Text));
         let other = Callee { token: 1, ..callee.clone() };
         let context = ColumnContext::new()
             .with_callee("f", callee)
             .with_callee("f", other)
             .with_body(
                 0,
-                Evaluation::known(PgValue::Text("x".into()), ScalarType::Text(TextRules::DEFAULT)),
+                Evaluation::known(PgValue::Text("x".into()), Type::Builtin(BuiltinType::Text)),
             )
             .with_body(
                 1,
-                Evaluation::known(PgValue::Text("y".into()), ScalarType::Text(TextRules::DEFAULT)),
+                Evaluation::known(PgValue::Text("y".into()), Type::Builtin(BuiltinType::Text)),
             );
         let evaluation = read(context, "f('a')");
         assert!(evaluation.may_be(&PgValue::Text("x".into())));
@@ -645,7 +966,7 @@ mod tests {
     #[test]
     fn a_date_plus_days_folds_to_a_date() {
         let evaluation = read(ColumnContext::new(), "DATE '2026-01-01' + 5");
-        assert_eq!(*evaluation.ty(), ScalarType::Date);
+        assert_eq!(evaluation.scalar(&ColumnContext::new()), ScalarType::Date);
         assert!(evaluation.constant().is_some());
         assert!(!evaluation.may_be_null());
     }
@@ -674,7 +995,7 @@ mod tests {
     #[test]
     fn a_numeric_typmod_rounds_to_the_scale() {
         let evaluation = read(ColumnContext::new(), "1.9999::numeric(10, 4)");
-        assert_eq!(*evaluation.ty(), ScalarType::Numeric);
+        assert_eq!(evaluation.scalar(&ColumnContext::new()), ScalarType::Numeric);
         assert!(evaluation.constant().is_some());
     }
 
@@ -726,12 +1047,17 @@ mod tests {
     }
 
     fn boolean_unknown() -> Evaluation {
-        Evaluation::new(ScalarType::Boolean, true, false, Values::Unlisted(Unlisted::any()))
+        Evaluation::new(
+            Type::Builtin(BuiltinType::Boolean),
+            true,
+            false,
+            Values::Unlisted(Unlisted::any()),
+        )
     }
 
     fn integer_unknown() -> Evaluation {
         Evaluation::new(
-            ScalarType::Integer(IntegerType::Integer),
+            Type::Builtin(BuiltinType::Integer),
             true,
             false,
             Values::Unlisted(Unlisted::any()),
@@ -860,7 +1186,9 @@ mod tests {
         let answered = || {
             ColumnContext::new().with_expression(
                 cast,
-                Evaluation::unknown(ScalarType::catalog("uuid")).with_null(false).with_error(false),
+                Evaluation::unknown(Type::Builtin(BuiltinType::Uuid))
+                    .with_null(false)
+                    .with_error(false),
             )
         };
         assert!(!read(answered(), cast).may_raise());
@@ -874,10 +1202,10 @@ mod tests {
     fn an_answered_node_meets_its_guarantee() {
         let context = || {
             ColumnContext::new()
-                .with_callee("f", test_context::strict_callee(ScalarType::Text(TextRules::DEFAULT)))
+                .with_callee("f", test_context::strict_callee(Type::Builtin(BuiltinType::Text)))
                 .with_expression(
                     "f()",
-                    Evaluation::unknown(ScalarType::Text(TextRules::DEFAULT)).with_error(false),
+                    Evaluation::unknown(Type::Builtin(BuiltinType::Text)).with_error(false),
                 )
         };
         let options = PostgreSqlOptions::default();
@@ -899,5 +1227,426 @@ mod tests {
         )
         .expect("the context resolves");
         assert!(!read.may_be_null() && !read.may_raise());
+    }
+
+    struct CatalogContext {
+        labels: Vec<String>,
+        checks: usize,
+        fields: Vec<(String, Type<u32>)>,
+        catalog: bool,
+    }
+
+    impl crate::Context for CatalogContext {
+        type Reference = String;
+        type Type = u32;
+        type Operator = core::convert::Infallible;
+        type Function = core::convert::Infallible;
+        type Cast = core::convert::Infallible;
+        type OperatorFamily = core::convert::Infallible;
+        type Error = core::convert::Infallible;
+
+        fn has_catalog(&self) -> bool {
+            self.catalog
+        }
+
+        fn reference(
+            &mut self,
+            expression: &Expr,
+        ) -> Result<Option<crate::Resolved<String, u32>>, Self::Error> {
+            let Expr::Identifier(identifier) = expression else { return Ok(None) };
+            if matches!(identifier.value.as_str(), "null_record" | "raising_record") {
+                return Ok(Some(crate::Resolved {
+                    reference: identifier.value.clone(),
+                    evaluation: if identifier.value == "null_record" {
+                        Evaluation::null(Type::Catalog(4))
+                    } else {
+                        Evaluation::raising(Type::Catalog(4))
+                    },
+                }));
+            }
+            let identity = match identifier.value.as_str() {
+                "mood" => Type::Catalog(1),
+                "positive" => Type::Catalog(2),
+                "record" => Type::Catalog(4),
+                _ => return Ok(None),
+            };
+            Ok(Some(crate::Resolved {
+                reference: identifier.value.clone(),
+                evaluation: Evaluation::new(
+                    identity,
+                    false,
+                    false,
+                    Values::Unlisted(Unlisted::any()),
+                ),
+            }))
+        }
+
+        fn callees(
+            &mut self,
+            _: &sqlparser::ast::Function,
+        ) -> Result<Vec<Callee<u32>>, Self::Error> {
+            Ok(Vec::new())
+        }
+
+        fn data_type(&self, data_type: &sqlparser::ast::DataType) -> Option<Type<u32>> {
+            if let sqlparser::ast::DataType::Custom(name, _) = data_type {
+                match name.to_string().as_str() {
+                    "mood" => return Some(Type::Catalog(1)),
+                    "positive" => return Some(Type::Catalog(2)),
+                    _ => {}
+                }
+            }
+            crate::builtin_type(data_type).map(Type::Builtin)
+        }
+
+        fn enum_labels(&self, handle: &u32) -> Option<&[String]> {
+            (*handle == 1).then_some(self.labels.as_slice())
+        }
+
+        fn domain_base(&self, handle: &u32) -> Option<Type<u32>> {
+            (*handle == 2).then_some(Type::Builtin(BuiltinType::Integer))
+        }
+
+        fn composite_fields(&self, handle: &u32) -> Option<&[(String, Type<u32>)]> {
+            (*handle == 4).then_some(self.fields.as_slice())
+        }
+
+        fn array_element(&self, handle: &u32) -> Option<Type<u32>> {
+            (*handle == 3).then_some(Type::Catalog(1))
+        }
+
+        fn array_type(&self, element: &Type<u32>) -> Option<Type<u32>> {
+            (*element == Type::Catalog(1)).then_some(Type::Catalog(3))
+        }
+
+        fn cast_checks(&mut self, handle: &u32) -> Result<bool, Self::Error> {
+            Ok(*handle == 2)
+        }
+
+        fn checked_cast(
+            &mut self,
+            handle: &u32,
+            converted: Evaluation<u32>,
+        ) -> Result<Evaluation<u32>, Self::Error> {
+            assert_eq!(*handle, 2);
+            self.checks += 1;
+            Ok(match converted.constant() {
+                Some(PgValue::Integer(value)) if *value > 0 => converted,
+                _ => Evaluation::raising(Type::Catalog(*handle)),
+            })
+        }
+    }
+
+    fn catalog_context() -> CatalogContext {
+        CatalogContext {
+            labels: vec!["sad".into(), "happy".into()],
+            checks: 0,
+            fields: vec![("mood".into(), Type::Catalog(1)), ("positive".into(), Type::Catalog(2))],
+            catalog: false,
+        }
+    }
+
+    fn catalog_read(context: &mut CatalogContext, expression: &str) -> Evaluation<u32> {
+        evaluate(
+            &test_context::parse(expression),
+            &PostgreSqlDialect {},
+            &PostgreSqlOptions::default(),
+            context,
+            &Guarantees::new(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn catalog_enum_references_are_normalised_before_restriction() {
+        let mut context = catalog_context();
+        let evaluation = catalog_read(&mut context, "mood");
+        assert_eq!(evaluation.ty(), Some(&Type::Catalog(1)));
+        assert!(evaluation.may_be(&PgValue::Text("happy".into())));
+        assert!(!evaluation.may_be(&PgValue::Text("missing".into())));
+        let options = PostgreSqlOptions::default();
+        let guarantees = implied(
+            &test_context::parse("mood = 'happy'"),
+            Outcomes::TRUE,
+            &PostgreSqlDialect {},
+            &options,
+            &mut context,
+            &Guarantees::new(),
+        )
+        .unwrap();
+        let restricted = evaluate(
+            &test_context::parse("mood"),
+            &PostgreSqlDialect {},
+            &options,
+            &mut context,
+            &guarantees,
+        )
+        .unwrap();
+        assert_eq!(restricted.ty(), Some(&Type::Catalog(1)));
+        assert_eq!(restricted.constant(), Some(&PgValue::Text("happy".into())));
+    }
+
+    #[test]
+    fn domain_casts_check_converted_values_and_keep_identity() {
+        let mut context = catalog_context();
+        let converted = catalog_read(&mut context, "'7'::positive");
+        assert_eq!(converted.ty(), Some(&Type::Catalog(2)));
+        assert_eq!(converted.constant(), Some(&PgValue::Integer(7)));
+        assert_eq!(context.checks, 1);
+        assert!(catalog_read(&mut context, "'-1'::positive").always_raises());
+        let joined = catalog_read(&mut context, "coalesce('7'::positive, '8'::positive)");
+        assert_eq!(joined.ty(), Some(&Type::Catalog(2)));
+    }
+
+    #[test]
+    fn catalog_arrays_preserve_their_element_identity() {
+        let mut context = catalog_context();
+        for expression in [
+            "ARRAY['happy'::mood]",
+            "ARRAY['happy']::mood[]",
+            "ARRAY['happy'::mood] || ARRAY['sad'::mood]",
+        ] {
+            let array = catalog_read(&mut context, expression);
+            assert_eq!(array.ty(), Some(&Type::Catalog(3)));
+            assert_eq!(array.ty().and_then(|ty| ty.element(&context)), Some(Type::Catalog(1)));
+        }
+    }
+
+    #[test]
+    fn composite_fields_keep_catalog_identity() {
+        let mut context = catalog_context();
+        let mood = catalog_read(&mut context, "(record).mood");
+        assert_eq!(mood.ty(), Some(&Type::Catalog(1)));
+        assert!(mood.may_be_null());
+        assert!(!mood.may_be(&PgValue::Text("missing".into())));
+        let positive = catalog_read(&mut context, "(record).positive");
+        assert_eq!(positive.ty(), Some(&Type::Catalog(2)));
+    }
+
+    #[test]
+    fn checked_array_elements_remain_runtime_casts() {
+        let mut context = catalog_context();
+        for expression in ["ARRAY[5]::positive[]", "ARRAY[[5]]::positive[][]"] {
+            assert!(
+                super::literals::checks_at_run_time(
+                    &mut context,
+                    &test_context::parse(expression),
+                )
+                .unwrap(),
+                "{expression}",
+            );
+        }
+        assert!(
+            !super::literals::checks_at_run_time(
+                &mut context,
+                &test_context::parse("'{5}'::positive[]"),
+            )
+            .unwrap(),
+        );
+    }
+    #[test]
+    fn null_composite_fields_preserve_nullness_and_identity() {
+        let mut context = catalog_context();
+        let field = catalog_read(&mut context, "(null_record).mood");
+        assert_eq!(field.ty(), Some(&Type::Catalog(1)));
+        assert!(field.values().is_empty() && field.may_be_null());
+        assert!(!field.may_raise());
+        let raising = catalog_read(&mut context, "(raising_record).mood");
+        assert_eq!(raising.ty(), Some(&Type::Catalog(1)));
+        assert!(raising.always_raises());
+    }
+
+    #[test]
+    fn unresolved_fields_and_catalog_names_remain_unknown() {
+        let mut context = catalog_context();
+        for expression in ["(record).missing", "(record)[1]", "missing", "f()"] {
+            let result = catalog_read(&mut context, expression);
+            assert_eq!(result.ty(), None, "{expression}");
+            assert!(result.may_be_null(), "{expression}");
+            assert!(result.may_raise(), "{expression}");
+        }
+        context.catalog = true;
+        let cast = catalog_read(&mut context, "'7'::missing");
+        assert_eq!(cast.ty(), None);
+        assert!(cast.may_raise());
+        assert_eq!(cast.constant(), None);
+        let positive = catalog_read(&mut context, "positive");
+        assert_eq!(positive.ty(), Some(&Type::Catalog(2)));
+        assert!(positive.may_be(&PgValue::Integer(7)));
+    }
+
+    #[test]
+    fn unresolved_catalog_comparison_propagates_operand_errors() {
+        let mut context = catalog_context();
+        context.catalog = true;
+        let result = super::evaluate_comparison(
+            &test_context::parse("raising_record"),
+            &test_context::parse("1"),
+            None,
+            &PostgreSqlDialect {},
+            &PostgreSqlOptions::default(),
+            &mut context,
+            &Guarantees::new(),
+        )
+        .expect("catalog resolution is infallible");
+        assert!(result.always_raises());
+    }
+
+    #[test]
+    fn decided_nested_chains_retain_occurrence_facts() {
+        let expression = test_context::parse("((TRUE AND FALSE) AND TRUE) AND TRUE");
+        let facts = super::evaluate_with_facts(
+            &expression,
+            &PostgreSqlDialect {},
+            &PostgreSqlOptions::default(),
+            &mut ColumnContext::new(),
+            &Guarantees::new(),
+            super::EvaluationSettings::default(),
+        )
+        .expect("context resolves");
+        assert_eq!(facts.evaluation().constant(), Some(&PgValue::Boolean(false)));
+        let root = facts.occurrences().expression();
+        assert_eq!(
+            facts.get(root).expect("root fact").base().constant(),
+            Some(&PgValue::Boolean(false)),
+        );
+    }
+    #[test]
+    fn guarantees_ignore_calls_that_no_longer_resolve() {
+        let mut context = ColumnContext::new()
+            .with_callee("f", test_context::strict_callee(Type::Builtin(BuiltinType::Text)));
+        let options = PostgreSqlOptions::default();
+        let guarantees = implied(
+            &test_context::parse("f() IS NOT NULL"),
+            Outcomes::TRUE,
+            &PostgreSqlDialect {},
+            &options,
+            &mut context,
+            &Guarantees::new(),
+        )
+        .expect("context resolves");
+        let result = evaluate(
+            &test_context::parse("f()"),
+            &PostgreSqlDialect {},
+            &options,
+            &mut ColumnContext::new(),
+            &guarantees,
+        )
+        .expect("context resolves");
+        assert!(result.may_be_null());
+        assert!(result.may_raise());
+    }
+    #[test]
+    fn repeated_nested_chain_readings_preserve_term_facts() {
+        let expression = test_context::parse("((flag) AND (other)) OR fallback");
+        let mut context = ColumnContext::new();
+        for name in ["flag", "other", "fallback"] {
+            context = context.with_column(
+                name,
+                Evaluation::unknown(Type::Builtin(BuiltinType::Boolean)).with_error(false),
+            );
+        }
+        let facts = super::evaluate_with_facts(
+            &expression,
+            &PostgreSqlDialect {},
+            &PostgreSqlOptions::default(),
+            &mut context,
+            &Guarantees::new(),
+            super::EvaluationSettings::default(),
+        )
+        .expect("context resolves");
+        let Expr::BinaryOp { left, .. } = &expression else { panic!("outer chain") };
+        let Expr::Nested(inner) = left.as_ref() else { panic!("nested chain") };
+        let Expr::BinaryOp { left: term, .. } = inner.as_ref() else { panic!("inner chain") };
+        let alias = facts.get(term).expect("nested term facts");
+        let reading = alias.term().expect("peer-conditioned term");
+        assert!(reading.decisive().may_be_true());
+        assert!(reading.decisive().may_be_false());
+        assert!(!reading.decisive().may_raise());
+        assert_eq!(alias.base().ty(), Some(&Type::Builtin(BuiltinType::Boolean)));
+    }
+    #[test]
+    fn depth_limited_readings_do_not_poison_shallower_cache_reads() {
+        let expression = test_context::parse("1 + 2");
+        let mut context = ColumnContext::new();
+        let mut cache = super::ReadCache::default();
+        cache.enable();
+        let mut state = super::State {
+            dialect: &PostgreSqlDialect {},
+            options: &PostgreSqlOptions::default(),
+            context: &mut context,
+            guarantees: &Guarantees::new(),
+            budget: &core::cell::Cell::new(64),
+            cache: &mut cache,
+            scope: super::cache::Scope::default(),
+            depth: super::DEPTH_LIMIT - 1,
+            facts: None,
+            volatility: crate::Volatility::Immutable,
+            last_volatility: crate::Volatility::Immutable,
+        };
+        let limited = super::forward(&mut state, &expression).expect("context resolves");
+        assert_eq!(limited.constant(), None);
+        state.depth = 0;
+        let shallow = super::forward(&mut state, &expression).expect("context resolves");
+        assert_eq!(shallow.constant(), Some(&PgValue::Integer(3)));
+        assert!(!shallow.may_raise());
+    }
+
+    #[test]
+    fn signed_number_ast_facts_preserve_the_valid_sign_reading() {
+        let number = Expr::Value(sqlparser::ast::Value::Number("-7".into(), false).into());
+        let expression = Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr: Box::new(Expr::UnaryOp { op: UnaryOperator::Minus, expr: Box::new(number) }),
+        };
+        let facts = super::evaluate_with_facts(
+            &expression,
+            &PostgreSqlDialect {},
+            &PostgreSqlOptions::default(),
+            &mut ColumnContext::new(),
+            &Guarantees::new(),
+            super::EvaluationSettings::default(),
+        )
+        .expect("context resolves");
+        assert_eq!(facts.evaluation().constant(), Some(&PgValue::Integer(-7)));
+        let Expr::UnaryOp { expr: inner, .. } = &expression else { panic!("outer minus") };
+        let Expr::UnaryOp { expr: number, .. } = inner.as_ref() else { panic!("inner minus") };
+        assert_eq!(
+            facts.get(number).expect("number facts").base().constant(),
+            Some(&PgValue::Integer(-7)),
+        );
+    }
+    #[test]
+    fn depth_limited_chain_terms_have_no_occurrence_facts() {
+        let mut expression = test_context::parse("flag AND other");
+        for _ in 1..super::DEPTH_LIMIT {
+            expression = Expr::UnaryOp { op: UnaryOperator::Not, expr: Box::new(expression) };
+        }
+        let mut context = ColumnContext::new();
+        for name in ["flag", "other"] {
+            context = context.with_column(
+                name,
+                Evaluation::unknown(Type::Builtin(BuiltinType::Boolean)).with_error(false),
+            );
+        }
+        let facts = super::evaluate_with_facts(
+            &expression,
+            &PostgreSqlDialect {},
+            &PostgreSqlOptions::default(),
+            &mut context,
+            &Guarantees::new(),
+            super::EvaluationSettings::default(),
+        )
+        .expect("context resolves");
+        let mut chain = &expression;
+        while let Expr::UnaryOp { expr, .. } = chain {
+            chain = expr;
+        }
+        let Expr::BinaryOp { left, right, .. } = chain else { panic!("chain") };
+        assert!(facts.get(left).is_none());
+        assert!(facts.get(right).is_none());
+        assert!(facts.evaluation().may_be_true());
+        assert!(facts.evaluation().may_be_false());
+        assert!(!facts.evaluation().may_raise());
     }
 }

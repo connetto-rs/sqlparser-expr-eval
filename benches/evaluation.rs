@@ -11,8 +11,8 @@ use core::hint::black_box;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser_expr_eval::{
-    Builtin, Guarantees, Outcomes, PostgreSqlOptions, ScalarType, TextRules, evaluate, implied,
-    sql_values::postgres::IntegerType,
+    Builtin, EvaluationSettings, Guarantees, Outcomes, PostgreSqlOptions, Type, evaluate,
+    evaluate_with_facts, implied, sql_values::postgres::BuiltinType,
 };
 
 #[path = "../tests/common/mod.rs"]
@@ -20,8 +20,8 @@ mod common;
 
 use common::{Ctx, builtin_callee, column, parse};
 
-const INTEGER: ScalarType = ScalarType::Integer(IntegerType::Integer);
-const TEXT: ScalarType = ScalarType::Text(TextRules::DEFAULT);
+const INTEGER: Type<String> = Type::Builtin(BuiltinType::Integer);
+const TEXT: Type<String> = Type::Builtin(BuiltinType::Text);
 
 /// The sizes an expression whose cost grows linearly is measured at.
 const LINEAR: &[usize] = &[8, 64, 512];
@@ -112,6 +112,50 @@ fn text_calls(criterion: &mut Criterion) {
     });
 }
 
+fn node_facts(criterion: &mut Criterion) {
+    for (name, sql) in [
+        ("facts/and_or", joined(8, " OR ", |index| format!("x = {index}"))),
+        (
+            "facts/text_calls",
+            joined(8, " AND ", |index| {
+                format!("(lower(s) = 'v{index}' OR length(s) < {index} OR s LIKE 'v{index}%')")
+            }),
+        ),
+    ] {
+        let expression = parse(&sql);
+        let mut context = context(0, false);
+        let guarantees = Guarantees::new();
+        let mut counted =
+            CountedContext { context: self::context(0, false), references: 0, callees: 0 };
+        evaluate_with_facts(
+            &expression,
+            &PostgreSqlDialect {},
+            &PostgreSqlOptions::default(),
+            &mut counted,
+            &guarantees,
+            EvaluationSettings::default(),
+        )
+        .expect("the context resolves");
+        eprintln!(
+            "{name} metadata lookups, references {}, callees {}",
+            counted.references, counted.callees,
+        );
+        criterion.bench_function(name, |bencher| {
+            bencher.iter(|| {
+                evaluate_with_facts(
+                    black_box(&expression),
+                    &PostgreSqlDialect {},
+                    &PostgreSqlOptions::default(),
+                    &mut context,
+                    &guarantees,
+                    EvaluationSettings::default(),
+                )
+                .expect("the context resolves")
+            });
+        });
+    }
+}
+
 /// Measures `implied` taking `outcomes` for each expression of `group`,
 /// built from each of `sizes` over a context holding that many integer
 /// columns, nullable when `nullable`.
@@ -200,6 +244,38 @@ fn sign_pairs(criterion: &mut Criterion) {
     });
 }
 
+struct CountedContext {
+    context: Ctx,
+    references: usize,
+    callees: usize,
+}
+
+impl sqlparser_expr_eval::Context for CountedContext {
+    type Reference = String;
+    type Type = String;
+    type Operator = core::convert::Infallible;
+    type Function = core::convert::Infallible;
+    type Cast = core::convert::Infallible;
+    type OperatorFamily = core::convert::Infallible;
+    type Error = sqlparser::parser::ParserError;
+
+    fn reference(
+        &mut self,
+        expression: &sqlparser::ast::Expr,
+    ) -> Result<Option<sqlparser_expr_eval::Resolved<String, String>>, Self::Error> {
+        self.references += 1;
+        self.context.reference(expression)
+    }
+
+    fn callees(
+        &mut self,
+        call: &sqlparser::ast::Function,
+    ) -> Result<Vec<sqlparser_expr_eval::Callee<String>>, Self::Error> {
+        self.callees += 1;
+        self.context.callees(call)
+    }
+}
+
 criterion_group!(
     benches,
     or_chain,
@@ -207,6 +283,7 @@ criterion_group!(
     case_branches,
     arithmetic_fold,
     text_calls,
+    node_facts,
     relation_chain,
     bounds,
     disjoint_values,

@@ -2,14 +2,14 @@
 //! backward pass places on the columns a condition names, and the relations
 //! it keeps between two compared operands.
 
-use std::{collections::HashSet, sync::Arc};
-
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser_expr_eval::{
-    Builtin, Callee, CalleeKind, Collation, EnumType, Evaluation, Guarantees, Interval, NullInput,
-    NullResult, Order, OtherType, Outcomes, PostgreSqlOptions, QueryEvaluation, Relation, Rows,
-    ScalarType, Subject, TextRules, Values, Volatility, evaluate, implied,
-    sql_values::postgres::{IntegerType, PgArray, PgNumeric, PgValue},
+    Builtin, Callee, CalleeKind, Collation, Evaluation, Guarantees, Interval, NullInput,
+    NullResult, Order, Outcomes, PostgreSqlOptions, QueryEvaluation, Relation, Rows, Subject,
+    TextRules, Type, Values, Volatility, evaluate, implied,
+    sql_values::postgres::{
+        BuiltinType, IntervalTypmod, PgArray, PgNumeric, PgValue, TimePrecision,
+    },
 };
 
 mod common;
@@ -18,7 +18,7 @@ use common::{Ctx, builtin_callee, column, parse};
 
 impl Ctx {
     /// The context with the nested query reading as `query`.
-    fn with_query(mut self, query: QueryEvaluation) -> Self {
+    fn with_query(mut self, query: QueryEvaluation<String>) -> Self {
         self.query = Some(query);
         self
     }
@@ -31,7 +31,7 @@ impl Ctx {
 }
 
 /// Reads `sql` under PostgreSQL with no settings.
-fn read(mut context: Ctx, sql: &str) -> Evaluation {
+fn read(mut context: Ctx, sql: &str) -> Evaluation<String> {
     let dialect = PostgreSqlDialect {};
     let options = PostgreSqlOptions::default();
     evaluate(&parse(sql), &dialect, &options, &mut context, &Guarantees::new())
@@ -39,7 +39,7 @@ fn read(mut context: Ctx, sql: &str) -> Evaluation {
 }
 
 /// Reads `sql` and returns the guarantee it places under the given outcomes.
-fn restrict(mut context: Ctx, sql: &str, outcomes: Outcomes) -> Guarantees<String> {
+fn restrict(mut context: Ctx, sql: &str, outcomes: Outcomes) -> Guarantees<String, String> {
     let dialect = PostgreSqlDialect {};
     let options = PostgreSqlOptions::default();
     implied(&parse(sql), outcomes, &dialect, &options, &mut context, &Guarantees::new())
@@ -49,15 +49,15 @@ fn restrict(mut context: Ctx, sql: &str, outcomes: Outcomes) -> Guarantees<Strin
 /// A context with a nullable text `x` and a non-null integer `id`.
 fn context() -> Ctx {
     Ctx::with_columns(vec![
-        ("x".into(), column(ScalarType::Text(TextRules::DEFAULT), true)),
-        ("id".into(), column(ScalarType::Integer(IntegerType::Integer), false)),
+        ("x".into(), column(Type::Builtin(BuiltinType::Text), true)),
+        ("id".into(), column(Type::Builtin(BuiltinType::Integer), false)),
     ])
 }
 
 #[test]
 fn int4_max_literal_is_typed_int4() {
     let evaluation = read(context(), "2147483647");
-    assert_eq!(*evaluation.ty(), ScalarType::Integer(IntegerType::Integer));
+    assert_eq!(evaluation.ty(), Some(&Type::Builtin(BuiltinType::Integer)));
     assert!(evaluation.constant().is_some());
     assert!(!evaluation.may_be_null());
 }
@@ -65,7 +65,7 @@ fn int4_max_literal_is_typed_int4() {
 #[test]
 fn an_int4_overflow_literal_is_typed_int8() {
     let evaluation = read(context(), "2147483648");
-    assert_eq!(*evaluation.ty(), ScalarType::Integer(IntegerType::Bigint));
+    assert_eq!(evaluation.ty(), Some(&Type::Builtin(BuiltinType::Bigint)));
 }
 
 #[test]
@@ -104,8 +104,8 @@ fn a_zero_divisor_answers_null_for_a_null_operand() {
 fn a_zero_divisor_keeps_a_nan_dividend() {
     let numbers = || {
         Ctx::with_columns(vec![
-            ("amount".into(), column(ScalarType::Numeric, false)),
-            ("ratio".into(), column(ScalarType::Float, false)),
+            ("amount".into(), column(Type::Builtin(BuiltinType::Numeric(None)), false)),
+            ("ratio".into(), column(Type::Builtin(BuiltinType::DoublePrecision), false)),
         ])
     };
     let nan = PgValue::Numeric(PgNumeric::NAN);
@@ -231,17 +231,17 @@ fn a_postfix_null_test_reads_like_its_infix_spelling() {
 
 #[test]
 fn a_scalar_subquery_over_one_row_keeps_the_value_unknown() {
-    let evaluation = column(ScalarType::Text(TextRules::DEFAULT), false);
+    let evaluation = column(Type::Builtin(BuiltinType::Text), false);
     let context =
-        Ctx::with_columns(vec![("x".into(), column(ScalarType::Text(TextRules::DEFAULT), true))])
+        Ctx::with_columns(vec![("x".into(), column(Type::Builtin(BuiltinType::Text), true))])
             .with_query(QueryEvaluation::new(Rows::ONE, Some(vec![evaluation]), false));
     let evaluation = read(context, "(SELECT note FROM t) = 'read'");
     assert!(evaluation.may_be_true());
     assert!(evaluation.may_be_false());
 }
 
-fn length_callee() -> Callee {
-    builtin_callee(Builtin::Length, ScalarType::Integer(IntegerType::Integer))
+fn length_callee() -> Callee<String> {
+    builtin_callee(Builtin::Length, Type::Builtin(BuiltinType::Integer))
 }
 
 #[test]
@@ -306,10 +306,8 @@ fn a_null_upper_result_comes_from_a_null_input() {
     // `upper(x)` was `NULL`, and PostgreSQL's `upper` returns `NULL` exactly
     // on a `NULL` argument, so `x` was `NULL`
     let guarantees = restrict(
-        context().with_callee(
-            "upper",
-            builtin_callee(Builtin::Upper, ScalarType::Text(TextRules::DEFAULT)),
-        ),
+        context()
+            .with_callee("upper", builtin_callee(Builtin::Upper, Type::Builtin(BuiltinType::Text))),
         "upper(x) = 'A'",
         Outcomes::NULL,
     );
@@ -320,14 +318,14 @@ fn a_null_upper_result_comes_from_a_null_input() {
 
 /// A catalog function the context declares to return `NULL` only on a
 /// `NULL` argument and never to raise, such as `now()`, which takes none.
-fn now_callee() -> Callee {
+fn now_callee() -> Callee<String> {
     Callee::new(
         None,
         NullInput::Strict,
         NullResult::OnlyOnNullInput,
         Volatility::Stable,
         CalleeKind::Normal,
-        catalog("timestamptz"),
+        Type::Builtin(BuiltinType::TimestampTz(None)),
         false,
         false,
         false,
@@ -346,7 +344,7 @@ fn a_function_returning_null_only_on_null_input_without_arguments_is_never_null(
     assert!(guarantees.is_impossible());
 }
 
-const INTEGER: ScalarType = ScalarType::Integer(IntegerType::Integer);
+const INTEGER: Type<String> = Type::Builtin(BuiltinType::Integer);
 
 /// Integers `x`, `y` and `z` that are never `NULL` and a nullable integer
 /// `n`.
@@ -360,7 +358,11 @@ fn integers() -> Ctx {
 }
 
 /// The outcomes `sql` may take under `guarantees`.
-fn outcomes_under(mut context: Ctx, sql: &str, guarantees: &Guarantees<String>) -> Outcomes {
+fn outcomes_under(
+    mut context: Ctx,
+    sql: &str,
+    guarantees: &Guarantees<String, String>,
+) -> Outcomes {
     let dialect = PostgreSqlDialect {};
     let options = PostgreSqlOptions::default();
     evaluate(&parse(sql), &dialect, &options, &mut context, guarantees)
@@ -414,7 +416,7 @@ fn a_check_guarantee_decides_a_later_comparison() {
 
 /// A strict, non-raising ordinary function returning `returns`, a set of
 /// them when `returns_set`.
-fn routine(volatility: Volatility, returns: ScalarType, returns_set: bool) -> Callee {
+fn routine(volatility: Volatility, returns: Type<String>, returns_set: bool) -> Callee<String> {
     Callee::new(
         None,
         NullInput::Strict,
@@ -437,12 +439,15 @@ fn atoms() -> Ctx {
         ("o".into(), column(INTEGER, true)),
         ("$1".into(), column(INTEGER, true)),
     ])
-    .with_callee("g", routine(Volatility::Stable, ScalarType::Boolean, false))
+    .with_callee("g", routine(Volatility::Stable, Type::Builtin(BuiltinType::Boolean), false))
     .with_callee("f", routine(Volatility::Stable, INTEGER, true))
-    .with_callee("t", routine(Volatility::Stable, ScalarType::Text(TextRules::DEFAULT), false))
-    .with_callee("v", routine(Volatility::Volatile, ScalarType::Boolean, false))
+    .with_callee("t", routine(Volatility::Stable, Type::Builtin(BuiltinType::Text), false))
+    .with_callee("v", routine(Volatility::Volatile, Type::Builtin(BuiltinType::Boolean), false))
     .with_callee("r", routine(Volatility::Volatile, INTEGER, true))
-    .with_callee("random", routine(Volatility::Volatile, ScalarType::Float, false))
+    .with_callee(
+        "random",
+        routine(Volatility::Volatile, Type::Builtin(BuiltinType::DoublePrecision), false),
+    )
 }
 
 #[test]
@@ -517,8 +522,8 @@ fn a_relation_alone_narrows_no_values() {
     // `numeric` has no type bounds for the comparison to narrow towards.
     let numbers = || {
         Ctx::with_columns(vec![
-            ("p".into(), column(ScalarType::Numeric, false)),
-            ("q".into(), column(ScalarType::Numeric, false)),
+            ("p".into(), column(Type::Builtin(BuiltinType::Numeric(None)), false)),
+            ("q".into(), column(Type::Builtin(BuiltinType::Numeric(None)), false)),
         ])
     };
     let guarantees = restrict(numbers(), "p < q", Outcomes::TRUE);
@@ -610,10 +615,10 @@ fn every_pair_of_comparisons_takes_the_outcomes_of_every_row() {
 fn texts() -> Ctx {
     let named = TextRules { collation: Collation::Named(1), ..TextRules::DEFAULT };
     Ctx::with_columns(vec![
-        ("a".into(), column(ScalarType::Text(TextRules::DEFAULT), false)),
-        ("b".into(), column(ScalarType::Text(TextRules::DEFAULT), false)),
-        ("c".into(), column(ScalarType::Text(TextRules::DEFAULT), false)),
-        ("named".into(), column(ScalarType::Text(named), false)),
+        ("a".into(), column(Type::Builtin(BuiltinType::Text), false)),
+        ("b".into(), column(Type::Builtin(BuiltinType::Text), false)),
+        ("c".into(), column(Type::Builtin(BuiltinType::Text), false)),
+        ("named".into(), column(Type::Builtin(BuiltinType::Text), false).with_collation(named)),
     ])
 }
 
@@ -642,11 +647,14 @@ fn conflicting_texts() -> Ctx {
         explicit: false,
     };
     Ctx::with_columns(vec![
-        ("icu".into(), column(ScalarType::Text(icu), false)),
-        ("bytes".into(), column(ScalarType::Text(bytes), false)),
-        ("nullable".into(), column(ScalarType::Text(bytes), true)),
-        ("plain".into(), column(ScalarType::Text(TextRules::DEFAULT), false)),
-        ("unknown".into(), column(ScalarType::Text(TextRules::UNKNOWN), false)),
+        ("icu".into(), column(Type::Builtin(BuiltinType::Text), false).with_collation(icu)),
+        ("bytes".into(), column(Type::Builtin(BuiltinType::Text), false).with_collation(bytes)),
+        ("nullable".into(), column(Type::Builtin(BuiltinType::Text), true).with_collation(bytes)),
+        ("plain".into(), column(Type::Builtin(BuiltinType::Text), false)),
+        (
+            "unknown".into(),
+            column(Type::Builtin(BuiltinType::Text), false).with_collation(TextRules::UNKNOWN),
+        ),
     ])
     .with_collation("und-x-icu", icu)
     .with_collation("POSIX", bytes)
@@ -686,7 +694,9 @@ fn comparing_two_implicit_collations_raises() {
 
 #[test]
 fn sql_value_functions_take_their_type_and_never_raise() {
-    let name = || ScalarType::Text(TextRules::C);
+    let name = || Type::Builtin(BuiltinType::Name);
+    let three = Some(TimePrecision::new(3));
+    let six = Some(TimePrecision::new(6));
     for (sql, ty, null) in [
         ("current_user", name(), false),
         ("CURRENT_ROLE", name(), false),
@@ -694,19 +704,20 @@ fn sql_value_functions_take_their_type_and_never_raise() {
         ("user", name(), false),
         ("current_catalog", name(), false),
         ("current_schema", name(), true),
-        ("system_user", ScalarType::Text(TextRules::DEFAULT), true),
-        ("current_date", ScalarType::Date, false),
-        ("current_time", catalog("timetz"), false),
-        ("current_time(3)", catalog("timetz"), false),
-        ("current_timestamp", catalog("timestamptz"), false),
-        ("current_timestamp(3)", catalog("timestamptz"), false),
-        ("localtime", catalog("time"), false),
-        ("localtime(3)", catalog("time"), false),
-        ("localtimestamp", ScalarType::Timestamp, false),
-        ("localtimestamp(3)", ScalarType::Timestamp, false),
+        ("system_user", Type::Builtin(BuiltinType::Text), true),
+        ("current_date", Type::Builtin(BuiltinType::Date), false),
+        ("current_time", Type::Builtin(BuiltinType::TimeTz(None)), false),
+        ("current_time(3)", Type::Builtin(BuiltinType::TimeTz(three)), false),
+        ("current_timestamp", Type::Builtin(BuiltinType::TimestampTz(None)), false),
+        ("current_timestamp(3)", Type::Builtin(BuiltinType::TimestampTz(three)), false),
+        ("localtime", Type::Builtin(BuiltinType::Time(None)), false),
+        ("localtime(3)", Type::Builtin(BuiltinType::Time(three)), false),
+        ("localtime(7)", Type::Builtin(BuiltinType::Time(six)), false),
+        ("localtimestamp", Type::Builtin(BuiltinType::Timestamp(None)), false),
+        ("localtimestamp(3)", Type::Builtin(BuiltinType::Timestamp(three)), false),
     ] {
         let evaluation = read(context(), sql);
-        assert_eq!(*evaluation.ty(), ty, "{sql}");
+        assert_eq!(evaluation.ty(), Some(&ty), "{sql}");
         assert_eq!(evaluation.may_be_null(), null, "{sql}");
         assert!(!evaluation.may_raise(), "{sql}");
     }
@@ -760,7 +771,7 @@ fn an_explicit_collation_settles_the_comparison() {
 fn a_collation_applies_to_text_alone() {
     let null = read(conflicting_texts(), r#"NULL COLLATE "C""#);
     assert!(null.is_always_null());
-    assert!(matches!(null.ty(), ScalarType::Text(rules) if rules.explicit));
+    assert!(null.collation().explicit);
     let literal = read(conflicting_texts(), r#"'a' COLLATE "C""#);
     assert_eq!(literal.constant(), Some(&PgValue::Text("a".into())));
     assert!(!literal.may_raise());
@@ -793,14 +804,14 @@ fn a_deciding_constant_folds_the_chain_before_it_runs() {
 /// A catalog function the context declares to raise wherever it runs, such
 /// as `current_setting(text, boolean)`, which the planner may inline when
 /// `inlinable`.
-fn setting_callee(inlinable: bool) -> Callee {
+fn setting_callee(inlinable: bool) -> Callee<String> {
     Callee::new(
         None,
         NullInput::Strict,
         NullResult::AnyInput,
         Volatility::Stable,
         CalleeKind::Normal,
-        ScalarType::Text(TextRules::DEFAULT),
+        Type::Builtin(BuiltinType::Text),
         false,
         true,
         inlinable,
@@ -831,8 +842,8 @@ fn the_planner_folds_the_arguments_of_a_call_it_does_not_evaluate() {
 
 /// An enum type `name` declaring `project`, `note` and `folder` in that
 /// order.
-fn kind_type(name: &str) -> ScalarType {
-    ScalarType::Enum(Arc::new(EnumType::new(name, ["project", "note", "folder"])))
+fn kind_type(name: &str) -> Type<String> {
+    Type::Catalog(name.into())
 }
 
 /// A context typing `resource_kind` and `mirror_kind`, two enums declaring
@@ -855,6 +866,10 @@ fn kinds(labels: Option<&[&str]>) -> Ctx {
         ("resource_kind".into(), kind_type("resource_kind")),
         ("mirror_kind".into(), kind_type("mirror_kind")),
     ];
+    context.enums = ["resource_kind", "mirror_kind"]
+        .into_iter()
+        .map(|name| (name.into(), ["project", "note", "folder"].map(String::from).to_vec()))
+        .collect();
     context
 }
 
@@ -883,7 +898,7 @@ fn an_enum_check_narrows_the_column_to_its_labels() {
 fn an_enum_cast_reads_a_declared_label_and_raises_on_any_other() {
     let note = read(kinds(None), "'note'::resource_kind");
     assert_eq!(note.constant(), Some(&PgValue::Text("note".into())));
-    assert_eq!(*note.ty(), kind_type("resource_kind"));
+    assert_eq!(note.ty(), Some(&kind_type("resource_kind")));
     assert!(read(kinds(None), "'bogus'::resource_kind").always_raises());
     assert!(read(kinds(None), "kind = 'bogus'").always_raises());
     let printed = read(kinds(Some(&["folder"])), "kind::text");
@@ -964,7 +979,7 @@ fn an_enum_compares_with_no_other_type() {
 #[test]
 fn an_enum_cast_raises_only_on_text_that_may_hold_no_label() {
     let mut context = kinds(None);
-    context.columns.push(("name".into(), column(ScalarType::Text(TextRules::DEFAULT), false)));
+    context.columns.push(("name".into(), column(Type::Builtin(BuiltinType::Text), false)));
     let label = read(context, "name::resource_kind");
     assert!(label.may_raise() && !label.always_raises());
     // Any type the evaluator does not model may declare a cast with an enum.
@@ -975,23 +990,17 @@ fn an_enum_cast_raises_only_on_text_that_may_hold_no_label() {
 
 #[test]
 fn an_enum_too_large_to_list_stays_undecided() {
-    let wide = ScalarType::Enum(Arc::new(EnumType::new(
-        "wide_kind",
-        (0..65).map(|label| format!("label_{label}")),
-    )));
+    let wide = Type::Catalog("wide_kind".to_string());
     let wide_context = || {
         let mut context = Ctx::with_columns(vec![("kind".into(), column(wide.clone(), false))]);
         context.types = vec![("wide_kind".into(), wide.clone())];
+        context.enums =
+            vec![("wide_kind".into(), (0..65).map(|label| format!("label_{label}")).collect())];
         context
     };
     let equality = read(wide_context(), "kind = 'label_0'");
     assert_eq!(equality.outcomes(), Outcomes { null: false, ..Outcomes::ANY });
     assert!(!read(wide_context(), "kind::wide_kind").may_raise());
-}
-
-/// The unmodelled built-in type `name`.
-fn catalog(name: &'static str) -> ScalarType {
-    ScalarType::Other(Some(OtherType::catalog(name)))
 }
 
 /// A context with two non-null `uuid` columns, `id` and `other_id`, a
@@ -1000,44 +1009,53 @@ fn catalog(name: &'static str) -> ScalarType {
 /// `interval` columns named after their types.
 fn identified() -> Ctx {
     Ctx::with_columns(vec![
-        ("id".into(), column(catalog("uuid"), false)),
-        ("other_id".into(), column(catalog("uuid"), false)),
-        ("doc".into(), column(catalog("jsonb"), false)),
-        ("flag".into(), column(ScalarType::Boolean, true)),
-        ("shape".into(), column(ScalarType::Other(Some(OtherType::new("geometry"))), false)),
-        ("pad".into(), column(catalog("bpchar"), false)),
-        ("bits".into(), column(catalog("bit"), false)),
-        ("moment".into(), column(catalog("timestamptz"), false)),
-        ("span".into(), column(catalog("interval"), false)),
+        ("id".into(), column(Type::Builtin(BuiltinType::Uuid), false)),
+        ("other_id".into(), column(Type::Builtin(BuiltinType::Uuid), false)),
+        ("doc".into(), column(Type::Builtin(BuiltinType::Jsonb), false)),
+        ("flag".into(), column(Type::Builtin(BuiltinType::Boolean), true)),
+        ("shape".into(), column(Type::Catalog("geometry".into()), false)),
+        ("pad".into(), column(Type::Builtin(BuiltinType::Bpchar(None)), false)),
+        ("bits".into(), column(Type::Builtin(BuiltinType::Bit(None)), false)),
+        ("moment".into(), column(Type::Builtin(BuiltinType::TimestampTz(None)), false)),
+        (
+            "span".into(),
+            column(Type::Builtin(BuiltinType::Interval(IntervalTypmod::UNMODIFIED)), false),
+        ),
     ])
 }
 
 #[test]
-fn one_unmodelled_type_hashes_alike_however_built() {
-    let types: HashSet<ScalarType> = [
-        catalog("uuid"),
-        ScalarType::Other(Some(OtherType::new(String::from("uuid")))),
-        catalog("jsonb"),
-    ]
-    .into_iter()
-    .collect();
-    assert_eq!(types.len(), 2);
+fn one_builtin_type_resolves_alike_however_spelled() {
+    let resolve = |spelling| {
+        let parsed = sqlparser::parser::Parser::new(&PostgreSqlDialect {})
+            .try_with_sql(spelling)
+            .unwrap()
+            .parse_data_type()
+            .unwrap();
+        sqlparser_expr_eval::builtin_type(&parsed)
+    };
+    assert_eq!(resolve("uuid"), Some(BuiltinType::Uuid));
+    assert_eq!(resolve("pg_catalog.UUID"), resolve("uuid"));
+    assert_ne!(resolve("jsonb"), resolve("uuid"));
 }
 
 #[test]
 fn an_unmodelled_type_keeps_its_identity_where_values_meet() {
     for sql in ["COALESCE(id, other_id)", "CASE WHEN flag THEN id ELSE other_id END"] {
         let met = read(identified(), sql);
-        assert_eq!(*met.ty(), catalog("uuid"), "{sql}");
+        assert_eq!(met.ty(), Some(&Type::Builtin(BuiltinType::Uuid)), "{sql}");
         assert!(!met.may_raise(), "{sql}");
     }
     // PostgreSQL matches no `uuid` with a `jsonb`.
     for sql in ["COALESCE(id, doc)", "CASE WHEN flag THEN id ELSE doc END"] {
         let met = read(identified(), sql);
-        assert_eq!(*met.ty(), ScalarType::Other(None), "{sql}");
+        assert_eq!(met.ty(), None, "{sql}");
         assert!(met.may_raise(), "{sql}");
     }
-    assert_eq!(*read(identified(), "'10.0.0.1'::INET").ty(), catalog("inet"));
+    assert_eq!(
+        read(identified(), "'10.0.0.1'::INET").ty(),
+        Some(&Type::Builtin(BuiltinType::Inet))
+    );
 }
 
 #[test]
@@ -1048,7 +1066,7 @@ fn a_cast_of_an_unmodelled_value_to_its_own_type_never_raises() {
         "CAST(shape AS geometry)",
         "pad::bpchar",
         "moment::timestamptz(3)",
-        "span::interval(0)",
+        "span::interval",
     ] {
         assert!(!read(identified(), sql).may_raise(), "{sql}");
     }
@@ -1060,6 +1078,7 @@ fn a_cast_of_an_unmodelled_value_to_its_own_type_never_raises() {
         "pad::char(0)",
         "bits::bit(0)",
         "bits::varbit(0)",
+        "span::interval(0)",
     ] {
         assert!(read(identified(), sql).may_raise(), "{sql}");
     }
@@ -1120,13 +1139,13 @@ fn an_operator_beside_a_parameter_planned_as_a_constant_folds_to_null() {
 }
 
 /// `VALUE IS NOT NULL`, which refuses `NULL`.
-fn refuse_null(converted: Evaluation) -> Evaluation {
+fn refuse_null(converted: Evaluation<String>) -> Evaluation<String> {
     let error = converted.may_raise() || converted.may_be_null();
     converted.with_null(false).with_error(error)
 }
 
 /// `VALUE > 0`, which refuses any value but `NULL` or a known positive one.
-fn refuse_non_positive(converted: Evaluation) -> Evaluation {
+fn refuse_non_positive(converted: Evaluation<String>) -> Evaluation<String> {
     let positive = matches!(converted.constant(), Some(PgValue::Integer(value)) if *value > 0);
     if positive || converted.is_always_null() { converted } else { converted.with_error(true) }
 }
@@ -1137,6 +1156,10 @@ fn refuse_non_positive(converted: Evaluation) -> Evaluation {
 fn domains() -> Ctx {
     let mut context = integers();
     context.types = ["present", "positive", "vacuous", "loose"]
+        .into_iter()
+        .map(|name| (name.into(), Type::Catalog(name.into())))
+        .collect();
+    context.domains = ["present", "positive", "vacuous", "loose"]
         .into_iter()
         .map(|name| (name.into(), INTEGER))
         .collect();

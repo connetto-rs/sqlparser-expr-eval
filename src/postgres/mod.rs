@@ -7,7 +7,9 @@ mod comparison;
 
 use alloc::{collections::BTreeSet, format};
 
-use sql_values::postgres::PgValue;
+pub(crate) use calls::extremum;
+pub(crate) use cast::{cast_raises, numeric_typmod_raises};
+use sql_values::postgres::{BuiltinType, PgValue};
 use sqlparser::{
     ast::{
         BinaryOperator, CastKind, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
@@ -17,7 +19,7 @@ use sqlparser::{
 };
 
 use crate::{
-    Comparison, Order,
+    Comparison, Context, Order, Type,
     context::{Builtin, Callee},
     dialect::EvalDialect,
     domain::{Evaluation, Values},
@@ -39,24 +41,27 @@ pub struct PostgreSqlOptions {
 impl EvalDialect for PostgreSqlDialect {
     type Options = PostgreSqlOptions;
 
-    fn comparison(
+    fn comparison<C: Context>(
         &self,
-        left: Evaluation,
+        left: Evaluation<C::Type>,
         op: &BinaryOperator,
-        right: Evaluation,
+        right: Evaluation<C::Type>,
         options: &PostgreSqlOptions,
+        context: &C,
     ) -> Comparison {
         let _ = options;
-        comparison::comparison(left, op, right)
+        comparison::comparison(left, op, right, context)
     }
 
-    fn comparison_order(
+    fn comparison_order<C: Context>(
         &self,
-        left: &ScalarType,
-        right: &ScalarType,
+        left: &Evaluation<C::Type>,
+        right: &Evaluation<C::Type>,
         options: &PostgreSqlOptions,
+        context: &C,
     ) -> Option<Order> {
         let _ = options;
+        let (left, right) = (left.scalar(context), right.scalar(context));
         match (left, right) {
             _ if left.is_number() && right.is_number() => Some(Order::Number),
             (ScalarType::Boolean, ScalarType::Boolean) => Some(Order::Boolean),
@@ -65,7 +70,7 @@ impl EvalDialect for PostgreSqlDialect {
                 ScalarType::Date | ScalarType::Timestamp,
             ) => Some(Order::Time),
             (ScalarType::Text(left), ScalarType::Text(right)) => {
-                TextRules::resolved(*left, *right)
+                TextRules::resolved(left, right)
                     .filter(|rules| rules.identity_equality)
                     .map(|rules| Order::Text(rules.collation))
             }
@@ -73,13 +78,14 @@ impl EvalDialect for PostgreSqlDialect {
         }
     }
 
-    fn concat(
+    fn concat<C: Context>(
         &self,
-        left: &Evaluation,
-        right: &Evaluation,
+        left: &Evaluation<C::Type>,
+        right: &Evaluation<C::Type>,
         options: &PostgreSqlOptions,
-    ) -> Option<Evaluation> {
-        let _ = options;
+        context: &C,
+    ) -> Option<Evaluation<C::Type>> {
+        let _ = (options, context);
         // Fold when both sides list values whose output is known.
         let (Values::Listed(left_values), Values::Listed(right_values)) =
             (left.values(), right.values())
@@ -104,49 +110,56 @@ impl EvalDialect for PostgreSqlDialect {
         known.then(|| {
             let null = left.may_be_null() || right.may_be_null();
             let error = left.may_raise() || right.may_raise();
-            Evaluation::new(ScalarType::Text(TextRules::DEFAULT), null, error, Values::Listed(out))
+            Evaluation::new(Type::Builtin(BuiltinType::Text), null, error, Values::Listed(out))
         })
     }
 
-    fn arithmetic(
+    fn arithmetic<C: Context>(
         &self,
-        left: &Evaluation,
+        left: &Evaluation<C::Type>,
         op: &BinaryOperator,
-        right: &Evaluation,
+        right: &Evaluation<C::Type>,
         options: &PostgreSqlOptions,
-    ) -> Evaluation {
+        context: &C,
+    ) -> Evaluation<C::Type> {
         let _ = options;
-        arithmetic::arithmetic(left, op, right)
+        arithmetic::arithmetic(left, op, right, context)
     }
 
-    fn unary_plus_preserves(&self, inner: &Evaluation, options: &PostgreSqlOptions) -> bool {
-        let _ = options;
-        inner.ty().is_number()
-    }
-
-    fn cast(
+    fn unary_plus_preserves<C: Context>(
         &self,
-        source: Evaluation,
+        inner: &Evaluation<C::Type>,
+        options: &PostgreSqlOptions,
+        context: &C,
+    ) -> bool {
+        let _ = options;
+        inner.scalar(context).is_number()
+    }
+
+    fn cast<C: Context>(
+        &self,
+        source: Evaluation<C::Type>,
         kind: &CastKind,
         data_type: &DataType,
-        to: ScalarType,
-        element_type: impl Fn(&DataType) -> ScalarType,
+        to: Option<Type<C::Type>>,
         options: &PostgreSqlOptions,
-    ) -> Evaluation {
+        context: &C,
+    ) -> Evaluation<C::Type> {
         let _ = options;
-        cast::cast(&source, kind, data_type, to, element_type)
+        cast::cast(&source, kind, data_type, to, context)
     }
 
-    fn named_call(
+    fn named_call<C: Context>(
         &self,
         name: &str,
-        arguments: &[Evaluation],
+        arguments: &[Evaluation<C::Type>],
         options: &PostgreSqlOptions,
-    ) -> Option<Evaluation> {
+        context: &C,
+    ) -> Option<Evaluation<C::Type>> {
         let _ = options;
-        calls::value_function(name, arguments).or_else(|| {
+        calls::value_function(name, arguments, context).or_else(|| {
             let error = arguments.iter().any(Evaluation::may_raise);
-            calls::name_recognised(name, arguments, error)
+            calls::name_recognised(name, arguments, error, context)
         })
     }
 
@@ -179,10 +192,10 @@ impl EvalDialect for PostgreSqlDialect {
         }
     }
 
-    fn counted_length_argument(
+    fn counted_length_argument<H>(
         &self,
         call: &Function,
-        callees: &[Callee],
+        callees: &[Callee<H>],
         options: &PostgreSqlOptions,
     ) -> Option<usize> {
         let _ = options;
@@ -231,20 +244,21 @@ fn concat_text(value: &PgValue) -> Option<alloc::string::String> {
 
 #[cfg(test)]
 mod tests {
+    use sql_values::postgres::BuiltinType;
     use sqlparser::dialect::PostgreSqlDialect;
 
     use super::PostgreSqlOptions;
     use crate::{
+        Type,
         domain::{Evaluation, Outcomes, Unlisted, Values},
         evaluate, implied,
-        scalar::{ScalarType, TextRules},
         test_context::{ColumnContext, parse},
     };
 
     /// A nullable, non-raising text column.
     fn nullable_text() -> Evaluation {
         Evaluation::new(
-            ScalarType::Text(TextRules::DEFAULT),
+            Type::Builtin(BuiltinType::Text),
             true,
             false,
             Values::Unlisted(Unlisted::any()),
@@ -334,7 +348,7 @@ mod tests {
     fn concat_folds_the_listed_outputs() {
         // `'a' || 'b'` is the single value `'ab'`
         let evaluation = read("'a' || 'b'", false);
-        assert_eq!(*evaluation.ty(), ScalarType::Text(TextRules::DEFAULT));
+        assert_eq!(evaluation.ty(), Some(&Type::Builtin(BuiltinType::Text)));
         assert!(!evaluation.may_be_null());
         assert!(!evaluation.may_raise());
         assert_eq!(
@@ -389,5 +403,44 @@ mod tests {
             ]))
         );
         assert!(!evaluation.may_raise());
+    }
+    #[test]
+    fn comparison_order_uses_expression_collation_without_changing_identity() {
+        use crate::{EvalDialect, Order, TextRules};
+        let left =
+            Evaluation::unknown(Type::Builtin(BuiltinType::Text)).with_collation(TextRules::C);
+        let right = Evaluation::unknown(Type::Builtin(BuiltinType::Varchar(None)))
+            .with_collation(TextRules::C);
+        let order = PostgreSqlDialect {}.comparison_order(
+            &left,
+            &right,
+            &PostgreSqlOptions::default(),
+            &ColumnContext::new(),
+        );
+        assert_eq!(order, Some(Order::Text(crate::Collation::C)));
+        assert_eq!(left.ty(), Some(&Type::Builtin(BuiltinType::Text)));
+        assert_eq!(right.ty(), Some(&Type::Builtin(BuiltinType::Varchar(None))));
+    }
+
+    #[test]
+    fn conservative_cast_distinguishes_types_with_one_category() {
+        use sqlparser::{
+            ast::{CastKind, DataType},
+            dialect::GenericDialect,
+        };
+
+        use crate::EvalDialect;
+        let source = Evaluation::null(Type::Builtin(BuiltinType::Text));
+        let target = Type::Builtin(BuiltinType::Varchar(None));
+        let result = GenericDialect.cast(
+            source,
+            &CastKind::Cast,
+            &DataType::Varchar(None),
+            Some(target.clone()),
+            &(),
+            &ColumnContext::new(),
+        );
+        assert!(result.may_raise());
+        assert_eq!(result.ty(), Some(&target));
     }
 }

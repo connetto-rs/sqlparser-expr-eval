@@ -2,23 +2,21 @@
 //! literal typing it folds [`PgValue`]s with.
 
 use alloc::{
+    borrow::Cow,
     collections::BTreeSet,
     string::{String, ToString},
-    sync::Arc,
-    vec::Vec,
 };
-use core::{
-    cmp::Ordering,
-    hash::{Hash, Hasher},
-};
+use core::{cmp::Ordering, convert::Infallible, fmt::Debug};
 
 use sql_values::postgres::{
-    CastError, CastTarget, CastValue, IntegerType, PgArray, PgNumeric, PgValue, cast_value,
+    BuiltinType, CastError, CastValue, IntegerType, PgArray, PgNumeric, PgValue, cast_value,
     number_constant,
 };
-use sqlparser::ast::{
-    ArrayElemTypeDef, DataType, GeometricTypeKind, ObjectName, ObjectNamePart, TimezoneInfo,
-};
+use sqlparser::ast::{ArrayElemTypeDef, DataType};
+#[cfg(test)]
+use sqlparser::ast::{GeometricTypeKind, TimezoneInfo};
+
+use crate::Context;
 
 /// What a text collation lets the evaluator decide about text values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -125,256 +123,146 @@ pub enum Collation {
     Unknown,
 }
 
-/// A PostgreSQL enum type, its name and its labels in declaration order.
-///
-/// Two enum types are the same type only when both name and labels agree,
-/// so two enums declaring the same labels stay distinct.
-///
-/// ```
-/// use sqlparser_expr_eval::EnumType;
-///
-/// let kinds = EnumType::new("resource_kind", ["project", "note", "folder"]);
-/// assert_eq!(kinds.name(), "resource_kind");
-/// assert_eq!(kinds.position("folder"), Some(2));
-/// assert_eq!(kinds.position("bogus"), None);
-/// ```
+/// An exact built-in identity or a catalog-owned type handle.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct EnumType {
-    name: String,
-    labels: Vec<String>,
+pub enum Type<Handle = Infallible> {
+    /// A fixed PostgreSQL built-in type.
+    Builtin(BuiltinType),
+    /// A type identified by the context.
+    Catalog(Handle),
 }
 
-impl EnumType {
-    /// The enum type `name` with `labels` in declaration order.
-    #[must_use]
-    pub fn new(
-        name: impl Into<String>,
-        labels: impl IntoIterator<Item = impl Into<String>>,
-    ) -> Self {
-        Self { name: name.into(), labels: labels.into_iter().map(Into::into).collect() }
-    }
-
-    /// The name the context identifies the type by.
-    #[must_use]
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// The labels in declaration order.
-    #[must_use]
-    pub fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    /// The declaration position of `label`, which orders the type's values,
-    /// `None` when the type has no such label.
-    #[must_use]
-    pub fn position(&self, label: &str) -> Option<usize> {
-        self.labels.iter().position(|declared| declared == label)
+impl<Handle> From<BuiltinType> for Type<Handle> {
+    fn from(builtin: BuiltinType) -> Self {
+        Self::Builtin(builtin)
     }
 }
 
-/// A type the evaluator does not model, by the name that identifies it.
-///
-/// Two values of one such type share it, so assigning one to the other
-/// converts nothing, while a `uuid` and a `jsonb` stay distinct. A
-/// built-in type goes by its name in PostgreSQL's catalog, as `uuid` or
-/// `timestamptz`, and any other by the name the context identifies it by.
-///
-/// ```
-/// use sqlparser::ast::DataType;
-/// use sqlparser_expr_eval::{OtherType, ScalarType};
-///
-/// let uuid = ScalarType::Other(Some(OtherType::catalog("uuid")));
-/// assert_eq!(ScalarType::of(&DataType::Uuid), uuid);
-/// assert_ne!(ScalarType::of(&DataType::JSONB), uuid);
-/// assert_eq!(OtherType::new(String::from("uuid")), OtherType::catalog("uuid"));
-/// ```
-#[derive(Debug, Clone)]
-pub struct OtherType(OtherName);
-
-/// The name of an [`OtherType`], borrowed for a catalog type.
-#[derive(Debug, Clone)]
-enum OtherName {
-    Catalog(&'static str),
-    Named(Arc<str>),
-}
-
-impl OtherType {
-    /// The built-in type `name` names in PostgreSQL's catalog.
+impl<Handle: Clone + Ord + Debug> Type<Handle> {
+    /// The built-in identity, when this is not a catalog handle.
     #[must_use]
-    pub const fn catalog(name: &'static str) -> Self {
-        Self(OtherName::Catalog(name))
-    }
-
-    /// The type the context identifies by `name`.
-    #[must_use]
-    pub fn new(name: impl Into<Arc<str>>) -> Self {
-        Self(OtherName::Named(name.into()))
-    }
-
-    /// The name that identifies the type.
-    #[must_use]
-    pub fn name(&self) -> &str {
-        match &self.0 {
-            OtherName::Catalog(name) => name,
-            OtherName::Named(name) => name,
+    pub const fn builtin(&self) -> Option<BuiltinType> {
+        match self {
+            Self::Builtin(builtin) => Some(*builtin),
+            Self::Catalog(_) => None,
         }
     }
 
-    /// The type a custom type name spells bare or in `pg_catalog`, folding
-    /// an unquoted name to lower case as PostgreSQL does. A name in another
-    /// schema, or holding a dot that would read as one, is `None`, since
-    /// only the context resolves it.
-    fn spelled(name: &ObjectName) -> Option<Self> {
-        let names = |ident: &sqlparser::ast::Ident, name: &str| {
-            if ident.quote_style.is_some() {
-                ident.value == name
-            } else {
-                ident.value.eq_ignore_ascii_case(name)
-            }
-        };
-        let ident = match name.0.as_slice() {
-            [ObjectNamePart::Identifier(ident)] => ident,
-            [ObjectNamePart::Identifier(schema), ObjectNamePart::Identifier(ident)]
-                if names(schema, "pg_catalog") =>
-            {
-                ident
-            }
-            _ => return None,
-        };
-        if ident.value.contains('.') {
-            return None;
+    /// The underlying non-domain identity, borrowing ordinary types.
+    #[must_use]
+    pub fn base<C: Context<Type = Handle>>(&self, context: &C) -> Cow<'_, Self> {
+        let Self::Catalog(handle) = self else { return Cow::Borrowed(self) };
+        let Some(mut base) = context.domain_base(handle) else { return Cow::Borrowed(self) };
+        while let Self::Catalog(handle) = &base
+            && let Some(inner) = context.domain_base(handle)
+        {
+            base = inner;
         }
-        Some(
-            if ident.quote_style.is_none() && ident.value.bytes().any(|b| b.is_ascii_uppercase()) {
-                Self::new(ident.value.to_ascii_lowercase())
-            } else {
-                Self::new(ident.value.as_str())
-            },
-        )
+        Cow::Owned(base)
+    }
+
+    /// The composite's fields in declaration order, including through domains.
+    #[must_use]
+    pub fn composite_fields<'catalog, C: Context<Type = Handle>>(
+        &self,
+        context: &'catalog C,
+    ) -> Option<&'catalog [(String, Self)]> {
+        let Self::Catalog(handle) = self else { return None };
+        match context.domain_base(handle) {
+            Some(base) => base.composite_fields(context),
+            None => context.composite_fields(handle),
+        }
+    }
+
+    /// The value category supplied by the built-in or catalog definition.
+    #[must_use]
+    pub fn scalar<C: Context<Type = Handle>>(&self, context: &C) -> ScalarType {
+        match self {
+            Self::Builtin(builtin) => ScalarType::from(*builtin),
+            Self::Catalog(handle) => {
+                if let Some(base) = context.domain_base(handle) {
+                    base.scalar(context)
+                } else if context.enum_labels(handle).is_some() {
+                    ScalarType::Enum
+                } else if context.array_element(handle).is_some() {
+                    ScalarType::Array
+                } else {
+                    ScalarType::Other
+                }
+            }
+        }
+    }
+
+    /// The enum labels in declaration order, including through a domain.
+    #[must_use]
+    pub fn enum_labels<'catalog, C: Context<Type = Handle>>(
+        &self,
+        context: &'catalog C,
+    ) -> Option<&'catalog [String]> {
+        let Self::Catalog(handle) = self else { return None };
+        match context.domain_base(handle) {
+            Some(base) => base.enum_labels(context),
+            None => context.enum_labels(handle),
+        }
+    }
+
+    /// The exact element identity of an array.
+    #[must_use]
+    pub fn element<C: Context<Type = Handle>>(&self, context: &C) -> Option<Self> {
+        match self {
+            Self::Builtin(builtin) => builtin_element(*builtin).map(Self::Builtin),
+            Self::Catalog(handle) => {
+                match context.domain_base(handle) {
+                    Some(base) => base.element(context),
+                    None => context.array_element(handle),
+                }
+            }
+        }
+    }
+
+    /// The array identity for this element, preserving an existing array.
+    #[must_use]
+    pub fn array<C: Context<Type = Handle>>(&self, context: &C) -> Option<Self> {
+        if self.element(context).is_some() {
+            return Some(self.clone());
+        }
+        match self {
+            Self::Builtin(BuiltinType::Unknown) => {
+                crate::data_type::array_type(BuiltinType::Text).map(Self::Builtin)
+            }
+            Self::Builtin(builtin) => crate::data_type::array_type(*builtin).map(Self::Builtin),
+            Self::Catalog(_) => context.array_type(self),
+        }
     }
 }
 
-impl PartialEq for OtherType {
-    fn eq(&self, other: &Self) -> bool {
-        self.name() == other.name()
-    }
-}
-
-impl Eq for OtherType {}
-
-impl Hash for OtherType {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.name().hash(state);
-    }
-}
-
-/// The scalar type a value or an expression's result carries.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// The value category of an exact type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ScalarType {
-    /// The type is not known, as for an untyped `NULL`.
+    /// No type is known.
     Unknown,
-    /// A quoted string literal whose type PostgreSQL resolves from its use.
+    /// An untyped quoted literal.
     UnknownLiteral,
     /// `boolean`.
     Boolean,
-    /// An integer type.
+    /// An integer of the specified width.
     Integer(IntegerType),
     /// `numeric`.
     Numeric,
-    /// `real` or `double precision`, whose output depends on
-    /// `extra_float_digits` and whose values are never folded.
+    /// A floating-point type.
     Float,
-    /// A text type, with the collation it carries.
+    /// Text under the expression's collation.
     Text(TextRules),
     /// `date`.
     Date,
     /// `timestamp` without time zone.
     Timestamp,
-    /// A PostgreSQL enum type, whose values are its labels held as
-    /// [`PgValue::Text`] and ordered by declaration.
-    Enum(Arc<EnumType>),
-    /// Any other known type whose values are not modelled, with the type it
-    /// stands for, `None` when the reading cannot name one type, as for a
-    /// join of two unrelated types.
-    Other(Option<OtherType>),
-    /// An array of the element type, of any number of dimensions.
-    Array(ArrayElement),
-}
-
-/// The element type of an array, any scalar type that is not itself an
-/// array, since PostgreSQL types an array by its element alone.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum ArrayElement {
-    /// The element type is not known.
-    Unknown,
-    /// `boolean`.
-    Boolean,
-    /// An integer type.
-    Integer(IntegerType),
-    /// `numeric`.
-    Numeric,
-    /// `real` or `double precision`.
-    Float,
-    /// A text type, with the collation it carries.
-    Text(TextRules),
-    /// `date`.
-    Date,
-    /// `timestamp` without time zone.
-    Timestamp,
-    /// A PostgreSQL enum type.
-    Enum(Arc<EnumType>),
-    /// Any other known type whose values are not modelled, with the type it
-    /// stands for, `None` when the reading cannot name one type.
-    Other(Option<OtherType>),
-}
-
-impl ArrayElement {
-    /// The element type of an array of `ty`, the element of an array being
-    /// its own element and an untyped literal being `text`.
-    #[must_use]
-    pub fn of(ty: &ScalarType) -> Self {
-        match ty {
-            ScalarType::Unknown => ArrayElement::Unknown,
-            ScalarType::UnknownLiteral => ArrayElement::Text(TextRules::DEFAULT),
-            ScalarType::Boolean => ArrayElement::Boolean,
-            ScalarType::Integer(integer) => ArrayElement::Integer(*integer),
-            ScalarType::Numeric => ArrayElement::Numeric,
-            ScalarType::Float => ArrayElement::Float,
-            ScalarType::Text(rules) => ArrayElement::Text(*rules),
-            ScalarType::Date => ArrayElement::Date,
-            ScalarType::Timestamp => ArrayElement::Timestamp,
-            ScalarType::Enum(enumeration) => ArrayElement::Enum(Arc::clone(enumeration)),
-            ScalarType::Other(other) => ArrayElement::Other(other.clone()),
-            ScalarType::Array(element) => element.clone(),
-        }
-    }
-
-    /// The element type as a scalar type.
-    #[must_use]
-    pub fn scalar(&self) -> ScalarType {
-        match self {
-            ArrayElement::Unknown => ScalarType::Unknown,
-            ArrayElement::Boolean => ScalarType::Boolean,
-            ArrayElement::Integer(integer) => ScalarType::Integer(*integer),
-            ArrayElement::Numeric => ScalarType::Numeric,
-            ArrayElement::Float => ScalarType::Float,
-            ArrayElement::Text(rules) => ScalarType::Text(*rules),
-            ArrayElement::Date => ScalarType::Date,
-            ArrayElement::Timestamp => ScalarType::Timestamp,
-            ArrayElement::Enum(enumeration) => ScalarType::Enum(Arc::clone(enumeration)),
-            ArrayElement::Other(other) => ScalarType::Other(other.clone()),
-        }
-    }
-
-    /// Whether the element is a text type, which PostgreSQL may spell as
-    /// `varchar`, and whose arrays it compares between one `text` spelling
-    /// only.
-    #[must_use]
-    pub fn is_text(&self) -> bool {
-        matches!(self, ArrayElement::Text(_))
-    }
+    /// A catalog enum.
+    Enum,
+    /// A known type whose values are not modelled.
+    Other,
+    /// An array.
+    Array,
 }
 
 /// How PostgreSQL's comparison operators order the non-`NULL` values of a
@@ -385,7 +273,7 @@ pub(crate) enum ValueOrder<'a> {
     Values,
     /// The labels of an enum and the arrays of them, labels ordered by
     /// declaration.
-    Labels(&'a EnumType),
+    Labels(&'a [String]),
 }
 
 impl<'a> ValueOrder<'a> {
@@ -393,24 +281,31 @@ impl<'a> ValueOrder<'a> {
     /// never folded, for text under a collation that does not order by byte,
     /// for a type the evaluator does not model, and for an array of any of
     /// these.
-    pub(crate) fn of(ty: &'a ScalarType) -> Option<Self> {
-        match ty {
+    pub(crate) fn of<C: Context>(
+        evaluation: &crate::Evaluation<C::Type>,
+        context: &'a C,
+    ) -> Option<Self> {
+        Self::for_type(evaluation.ty()?, evaluation.collation(), context)
+    }
+
+    fn for_type<C: Context>(
+        ty: &Type<C::Type>,
+        collation: TextRules,
+        context: &'a C,
+    ) -> Option<Self> {
+        match ty.scalar(context) {
             ScalarType::Boolean
             | ScalarType::Integer(_)
             | ScalarType::Numeric
             | ScalarType::Date
             | ScalarType::Timestamp => Some(Self::Values),
-            ScalarType::Text(rules) => rules.byte_order.then_some(Self::Values),
-            ScalarType::Enum(enumeration) | ScalarType::Array(ArrayElement::Enum(enumeration)) => {
-                Some(Self::Labels(enumeration))
-            }
-            // `array_cmp` orders arrays element by element in the elements'
-            // order.
-            ScalarType::Array(element) => ValueOrder::of(&element.scalar()).and(Some(Self::Values)),
+            ScalarType::Text(_) => collation.byte_order.then_some(Self::Values),
+            ScalarType::Enum => ty.enum_labels(context).map(Self::Labels),
+            ScalarType::Array => Self::for_type(&ty.element(context)?, collation, context),
             ScalarType::Float
             | ScalarType::Unknown
             | ScalarType::UnknownLiteral
-            | ScalarType::Other(_) => None,
+            | ScalarType::Other => None,
         }
     }
 
@@ -418,7 +313,10 @@ impl<'a> ValueOrder<'a> {
     pub(crate) fn compare(self, left: &PgValue, right: &PgValue) -> Ordering {
         match (self, left, right) {
             (Self::Labels(enumeration), PgValue::Text(left_label), PgValue::Text(right_label)) => {
-                enumeration.position(left_label).cmp(&enumeration.position(right_label))
+                enumeration
+                    .iter()
+                    .position(|label| label == left_label)
+                    .cmp(&enumeration.iter().position(|label| label == right_label))
             }
             // `array_cmp` orders the elements first, a `NULL` after every
             // label, and two arrays of the same labels in the value order.
@@ -476,138 +374,84 @@ impl Ord for Ordered<'_> {
     }
 }
 
+impl From<BuiltinType> for ScalarType {
+    fn from(builtin: BuiltinType) -> Self {
+        match builtin {
+            BuiltinType::Unknown => Self::UnknownLiteral,
+            BuiltinType::Smallint => Self::Integer(IntegerType::Smallint),
+            BuiltinType::Integer => Self::Integer(IntegerType::Integer),
+            BuiltinType::Bigint => Self::Integer(IntegerType::Bigint),
+            BuiltinType::Numeric(_) => Self::Numeric,
+            BuiltinType::Real | BuiltinType::DoublePrecision => Self::Float,
+            BuiltinType::Text | BuiltinType::Varchar(_) => Self::Text(TextRules::DEFAULT),
+            BuiltinType::Name => Self::Text(TextRules::C),
+            BuiltinType::Boolean => Self::Boolean,
+            BuiltinType::Date => Self::Date,
+            BuiltinType::Timestamp(_) => Self::Timestamp,
+            builtin if builtin.catalog_name().starts_with('_') => Self::Array,
+            _ => Self::Other,
+        }
+    }
+}
+
 impl ScalarType {
-    /// The scalar type a PostgreSQL `DataType` spells.
-    #[must_use]
-    pub fn of(data_type: &DataType) -> Self {
-        match data_type {
-            DataType::Int2(_) | DataType::SmallInt(_) => ScalarType::Integer(IntegerType::Smallint),
-            DataType::Int(_) | DataType::Int4(_) | DataType::Integer(_) => {
-                ScalarType::Integer(IntegerType::Integer)
-            }
-            DataType::Int8(_) | DataType::BigInt(_) => ScalarType::Integer(IntegerType::Bigint),
-            DataType::Numeric(_) | DataType::Decimal(_) | DataType::Dec(_) => ScalarType::Numeric,
-            DataType::Float(_)
-            | DataType::Float4
-            | DataType::Float8
-            | DataType::Real
-            | DataType::Double(_)
-            | DataType::DoublePrecision => ScalarType::Float,
-            DataType::Text
-            | DataType::Varchar(_)
-            | DataType::CharacterVarying(_)
-            | DataType::CharVarying(_) => ScalarType::Text(TextRules::DEFAULT),
-            DataType::Boolean | DataType::Bool => ScalarType::Boolean,
-            DataType::Date => ScalarType::Date,
-            DataType::Timestamp(_, TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => {
-                ScalarType::Timestamp
-            }
-            DataType::Array(definition) => {
-                match array_element(definition) {
-                    Some(element) => ScalarType::Array(ArrayElement::of(&ScalarType::of(element))),
-                    None => ScalarType::Other(None),
-                }
-            }
-            DataType::Custom(name, _) => ScalarType::Other(OtherType::spelled(name)),
-            _ => ScalarType::Other(catalog_name(data_type).map(OtherType::catalog)),
-        }
-    }
-
-    /// The unmodelled built-in type PostgreSQL's catalog names `name`.
-    pub(crate) const fn catalog(name: &'static str) -> Self {
-        ScalarType::Other(Some(OtherType::catalog(name)))
-    }
-
-    /// The element type of an array type.
-    #[must_use]
-    pub fn element(&self) -> Option<ScalarType> {
-        match self {
-            ScalarType::Array(element) => Some(element.scalar()),
-            _ => None,
-        }
-    }
-
-    /// Whether the type is an array type.
+    /// Whether the category is an array.
     #[must_use]
     pub fn is_array(&self) -> bool {
-        matches!(self, ScalarType::Array(_))
+        matches!(self, Self::Array)
     }
 
-    /// Whether the type is an array of text, which PostgreSQL may have typed
-    /// as a `varchar` array it compares with no `text` array.
-    #[must_use]
-    pub fn is_text_array(&self) -> bool {
-        matches!(self, ScalarType::Array(ArrayElement::Text(_)))
-    }
-
-    /// Whether the type carries no modelled values: the untyped `Unknown` or
-    /// a known type the evaluator does not model.
+    /// Whether values in the category are unmodelled.
     #[must_use]
     pub fn is_unmodelled(&self) -> bool {
-        matches!(self, ScalarType::Unknown | ScalarType::Other(_))
+        matches!(self, Self::Unknown | Self::Other)
     }
 
-    /// Whether the type is a number, an integer or `numeric`.
+    /// Whether the category is an integer or `numeric`.
     #[must_use]
     pub fn is_number(&self) -> bool {
-        matches!(self, ScalarType::Integer(_) | ScalarType::Numeric)
+        matches!(self, Self::Integer(_) | Self::Numeric)
     }
 
-    /// Whether the type is a text type.
+    /// Whether the category is text.
     #[must_use]
     pub fn is_text(&self) -> bool {
-        matches!(self, ScalarType::Text(_))
+        matches!(self, Self::Text(_))
     }
 
-    /// Whether the type is `Unknown` or `UnknownLiteral`, either of which
-    /// reads as the type of its context.
+    /// Whether the expression has no resolved type.
     #[must_use]
     pub fn is_untyped(&self) -> bool {
-        matches!(self, ScalarType::Unknown | ScalarType::UnknownLiteral)
+        matches!(self, Self::Unknown | Self::UnknownLiteral)
     }
 
-    /// The inclusive `i64` bounds the type admits, when it is an integer type.
+    /// The inclusive bounds of an integer category.
     #[must_use]
     pub fn integer_bounds(&self) -> Option<(i64, i64)> {
         match self {
-            ScalarType::Integer(integer) => Some(integer.range().into_inner()),
+            Self::Integer(integer) => Some(integer.range().into_inner()),
             _ => None,
         }
     }
 }
 
-/// The name in PostgreSQL's catalog of a type sqlparser spells by a variant
-/// of its own and the evaluator does not model, `None` for a type
-/// PostgreSQL does not have. The name carries no modifier, so `char(3)` and
-/// `char` both name `bpchar`.
-fn catalog_name(data_type: &DataType) -> Option<&'static str> {
-    Some(match data_type {
-        DataType::Uuid => "uuid",
-        DataType::JSON => "json",
-        DataType::JSONB => "jsonb",
-        DataType::Bytea => "bytea",
-        DataType::Regclass => "regclass",
-        DataType::TsVector => "tsvector",
-        DataType::TsQuery => "tsquery",
-        DataType::Interval { .. } => "interval",
-        DataType::Time(_, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz) => "timetz",
-        DataType::Time(_, TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => "time",
-        DataType::Timestamp(_, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz) => "timestamptz",
-        DataType::Character(_) | DataType::Char(_) => "bpchar",
-        DataType::Bit(_) => "bit",
-        DataType::BitVarying(_) | DataType::VarBit(_) => "varbit",
-        DataType::GeometricType(kind) => {
-            match kind {
-                GeometricTypeKind::Point => "point",
-                GeometricTypeKind::Line => "line",
-                GeometricTypeKind::LineSegment => "lseg",
-                GeometricTypeKind::GeometricBox => "box",
-                GeometricTypeKind::GeometricPath => "path",
-                GeometricTypeKind::Polygon => "polygon",
-                GeometricTypeKind::Circle => "circle",
-            }
+/// The built-in element of an array, with its modifier.
+fn builtin_element(array: BuiltinType) -> Option<BuiltinType> {
+    Some(match array {
+        BuiltinType::BpcharArray(modifier) => BuiltinType::Bpchar(modifier),
+        BuiltinType::VarcharArray(modifier) => BuiltinType::Varchar(modifier),
+        BuiltinType::NumericArray(modifier) => BuiltinType::Numeric(modifier),
+        BuiltinType::TimestampArray(modifier) => BuiltinType::Timestamp(modifier),
+        BuiltinType::TimestampTzArray(modifier) => BuiltinType::TimestampTz(modifier),
+        BuiltinType::TimeArray(modifier) => BuiltinType::Time(modifier),
+        BuiltinType::TimeTzArray(modifier) => BuiltinType::TimeTz(modifier),
+        BuiltinType::IntervalArray(modifier) => BuiltinType::Interval(modifier),
+        BuiltinType::BitArray(modifier) => BuiltinType::Bit(modifier),
+        BuiltinType::VarbitArray(modifier) => BuiltinType::Varbit(modifier),
+        array => {
+            let name = array.catalog_name().strip_prefix('_')?;
+            *BuiltinType::ALL.iter().find(|builtin| builtin.catalog_name() == name)?
         }
-        _ => return None,
     })
 }
 
@@ -634,14 +478,14 @@ pub(crate) fn text_length(value: &PgValue) -> Option<u64> {
 /// leading minus when `negated`: a digits-only literal is `int4` when it
 /// fits, `int8` when it fits, and `numeric` otherwise, while a literal with a
 /// point or an exponent is `numeric`.
-pub(crate) fn number_literal(text: &str, negated: bool) -> Option<(PgValue, ScalarType)> {
+pub(crate) fn number_literal(text: &str, negated: bool) -> Option<(PgValue, BuiltinType)> {
     let constant =
         if negated { number_constant(&alloc::format!("-{text}")) } else { number_constant(text) };
     let constant = constant.ok()?;
     let ty = match constant {
-        CastValue::Integer(_) => ScalarType::Integer(IntegerType::Integer),
-        CastValue::Bigint(_) => ScalarType::Integer(IntegerType::Bigint),
-        _ => ScalarType::Numeric,
+        CastValue::Integer(_) => BuiltinType::Integer,
+        CastValue::Bigint(_) => BuiltinType::Bigint,
+        _ => BuiltinType::Numeric(None),
     };
     let Cast::Folded(datum) = folded(constant) else { return None };
     Some((datum, ty))
@@ -693,15 +537,32 @@ pub(crate) fn cast_datums(datums: &BTreeSet<PgValue>, cast: impl Fn(&PgValue) ->
 /// Casts `datum` of type `from` to type `to`, following PostgreSQL's casts.
 /// A date or a timestamp prints through `DateStyle`, so its cast to text is
 /// left undecided, as is a cast to a type the evaluator does not model.
-pub(crate) fn cast(datum: &PgValue, from: &ScalarType, to: &ScalarType) -> Cast {
-    if from == to {
+pub(crate) fn cast<C: Context>(
+    datum: &PgValue,
+    from: Option<&Type<C::Type>>,
+    to: Option<&Type<C::Type>>,
+    context: &C,
+) -> Cast {
+    if from.is_some() && from == to {
         return Cast::Folded(datum.clone());
     }
-    if let Some(cast) = enum_cast(datum, from, to) {
+    if let Some(Type::Catalog(handle)) = from
+        && let Some(base) = context.domain_base(handle)
+    {
+        return cast(datum, Some(&base), to, context);
+    }
+    if let Some(Type::Catalog(handle)) = to
+        && let Some(base) = context.domain_base(handle)
+    {
+        return cast(datum, from, Some(&base), context);
+    }
+    let from_scalar = from.map_or(ScalarType::Unknown, |ty| ty.scalar(context));
+    let to_scalar = to.map_or(ScalarType::Unknown, |ty| ty.scalar(context));
+    if let Some(cast) = enum_cast(datum, from_scalar, to_scalar, to, context) {
         return cast;
     }
-    if let ScalarType::Array(element) = to {
-        return match cast_target(&element.scalar()) {
+    if let Some(element) = to.and_then(|ty| ty.element(context)) {
+        return match cast_target(Some(&element), context) {
             Some(target) => array_cast(datum, target),
             None => Cast::Unknown,
         };
@@ -709,25 +570,39 @@ pub(crate) fn cast(datum: &PgValue, from: &ScalarType, to: &ScalarType) -> Cast 
     if matches!(datum, PgValue::Array(_)) {
         // An array casts to text through its output function, which prints a
         // date or a timestamp through `DateStyle`, and to no other type.
-        return match (to, datum.output()) {
+        return match (to_scalar, datum.output()) {
             (ScalarType::Text(_), Some(output)) => Cast::Folded(PgValue::Text(output.to_string())),
-            (ScalarType::Text(_) | ScalarType::Unknown | ScalarType::Other(_), _) => Cast::Unknown,
+            (ScalarType::Text(_) | ScalarType::Unknown | ScalarType::Other, _) => Cast::Unknown,
             _ => Cast::Raises,
         };
     }
-    let target = match to {
-        // A date or a timestamp prints through `DateStyle`.
-        ScalarType::Text(_) if matches!(datum, PgValue::Date(_) | PgValue::Timestamp(_)) => {
+    let target = match to_scalar {
+        // Session-dependent output stays undecided.
+        ScalarType::Text(_) if datum.output().is_none() => {
             return Cast::Unknown;
         }
         _ => {
-            match cast_target(to) {
+            match cast_target(to, context) {
                 Some(target) => target,
                 None => return Cast::Unknown,
             }
         }
     };
-    let Some(source) = cast_source(datum, from) else { return Cast::Unknown };
+    // The input function of an untyped literal reads the target's modifier,
+    // so the fields of an interval type pick the unit of a bare number.
+    if from_scalar == ScalarType::UnknownLiteral
+        && let PgValue::Text(text) = datum
+    {
+        return match sql_values::postgres::cast_literal(
+            sql_values::postgres::Literal::Quoted(text),
+            target,
+        ) {
+            Ok(value) => folded(value),
+            Err(CastError::Unsupported) => Cast::Unknown,
+            Err(_) => Cast::Raises,
+        };
+    }
+    let Some(source) = cast_source(datum, &from_scalar) else { return Cast::Unknown };
     match cast_value(source, target) {
         Ok(Some(value)) => folded(value),
         Ok(None) => Cast::Null,
@@ -740,55 +615,51 @@ pub(crate) fn cast(datum: &PgValue, from: &ScalarType, to: &ScalarType) -> Cast 
 /// one. A label reads from text, an untyped literal or an untyped text
 /// constant and prints to text, while PostgreSQL has no cast between an enum
 /// and any other type, another enum included.
-fn enum_cast(datum: &PgValue, from: &ScalarType, to: &ScalarType) -> Option<Cast> {
+fn enum_cast<C: Context>(
+    datum: &PgValue,
+    from: ScalarType,
+    to: ScalarType,
+    target: Option<&Type<C::Type>>,
+    context: &C,
+) -> Option<Cast> {
     Some(match (from, to) {
         (
             ScalarType::Unknown | ScalarType::UnknownLiteral | ScalarType::Text(_),
-            ScalarType::Enum(enumeration),
+            ScalarType::Enum,
         ) => {
             match datum {
-                PgValue::Text(label) if enumeration.position(label).is_some() => {
-                    Cast::Folded(datum.clone())
+                PgValue::Text(label) => {
+                    let labels = target.and_then(|ty| ty.enum_labels(context))?;
+                    if labels.contains(label) { Cast::Folded(datum.clone()) } else { Cast::Raises }
                 }
-                PgValue::Text(_) => Cast::Raises,
                 _ => Cast::Unknown,
             }
         }
-        (ScalarType::Enum(_), ScalarType::Text(_)) => Cast::Folded(datum.clone()),
-        (ScalarType::Other(_), ScalarType::Enum(_))
+        (ScalarType::Enum, ScalarType::Text(_)) => Cast::Folded(datum.clone()),
+        (ScalarType::Other, ScalarType::Enum)
         | (
-            ScalarType::Enum(_),
-            ScalarType::Unknown | ScalarType::UnknownLiteral | ScalarType::Other(_),
+            ScalarType::Enum,
+            ScalarType::Unknown | ScalarType::UnknownLiteral | ScalarType::Other,
         ) => Cast::Unknown,
-        (_, ScalarType::Enum(_)) | (ScalarType::Enum(_), _) => Cast::Raises,
+        (_, ScalarType::Enum) | (ScalarType::Enum, _) => Cast::Raises,
         _ => return None,
     })
 }
 
-/// The cast target of a type without a modifier, `None` for a type the
-/// casts do not model.
-pub(crate) fn cast_target(ty: &ScalarType) -> Option<CastTarget> {
-    Some(match ty {
-        ScalarType::Boolean => CastTarget::Boolean,
-        ScalarType::Integer(IntegerType::Smallint) => CastTarget::Smallint,
-        ScalarType::Integer(IntegerType::Integer) => CastTarget::Integer,
-        ScalarType::Integer(IntegerType::Bigint) => CastTarget::Bigint,
-        ScalarType::Numeric => CastTarget::Numeric(None),
-        ScalarType::Text(_) => CastTarget::Text,
-        ScalarType::Date => CastTarget::Date,
-        ScalarType::Timestamp => CastTarget::Timestamp(None),
-        ScalarType::Unknown
-        | ScalarType::UnknownLiteral
-        | ScalarType::Float
-        | ScalarType::Enum(_)
-        | ScalarType::Other(_)
-        | ScalarType::Array(_) => return None,
-    })
+/// The exact built-in cast target, unwrapping domain bases.
+pub(crate) fn cast_target<C: Context>(
+    ty: Option<&Type<C::Type>>,
+    context: &C,
+) -> Option<BuiltinType> {
+    match ty? {
+        Type::Builtin(builtin) => Some(*builtin),
+        Type::Catalog(handle) => cast_target(context.domain_base(handle).as_ref(), context),
+    }
 }
 
 /// The cast of `datum` to an array of `element`, text read by `array_in` and
 /// an array cast element by element, and refused for any other value.
-pub(crate) fn array_cast(datum: &PgValue, element: CastTarget) -> Cast {
+pub(crate) fn array_cast(datum: &PgValue, element: BuiltinType) -> Cast {
     let cast = match datum {
         PgValue::Text(text) => PgArray::parse(text, element),
         PgValue::Array(array) => array.cast(element),
@@ -815,28 +686,14 @@ fn cast_source(datum: &PgValue, from: &ScalarType) -> Option<CastValue> {
     datum.clone().into_cast_value(width).ok()
 }
 
-/// The value a cast produced, a `char(n)` as the `text` it casts to, and
-/// undecided for a `timestamptz`, whose value the evaluator does not model.
+/// Preserves a cast result's PostgreSQL value.
 fn folded(value: CastValue) -> Cast {
-    match PgValue::try_from(value) {
-        Ok(value) => Cast::Folded(value),
-        Err(CastValue::Bpchar(text)) => Cast::Folded(PgValue::Text(text.as_text().into())),
-        Err(_) => Cast::Unknown,
-    }
-}
-
-/// The value rounded half away from zero, as `numeric::bigint` rounds it,
-/// `None` for `NaN`, an infinity or a value past `bigint`.
-pub(crate) fn rounded_i64(value: &PgNumeric) -> Option<i64> {
-    match cast_value(CastValue::Numeric(value.clone()), CastTarget::Bigint) {
-        Ok(Some(CastValue::Bigint(rounded))) => Some(rounded),
-        _ => None,
-    }
+    Cast::Folded(value.into())
 }
 
 /// The value as an `i64` when it is a whole number within `bigint`.
 pub(crate) fn exact_i64(value: &PgNumeric) -> Option<i64> {
-    if value.is_integral() { rounded_i64(value) } else { None }
+    if value.is_integral() { value.to_i64_rounded() } else { None }
 }
 
 #[cfg(test)]
@@ -846,6 +703,83 @@ mod tests {
     use sql_values::postgres::{PgBpchar, PgDate, PgJsonb, PgTimestamp, PgTimestampTz};
 
     use super::*;
+
+    struct Catalog {
+        labels: alloc::vec::Vec<String>,
+    }
+
+    impl Catalog {
+        fn new() -> Self {
+            Self { labels: vec!["note".into(), "task".into()] }
+        }
+    }
+
+    impl Context for Catalog {
+        type Reference = String;
+        type Type = String;
+        type Operator = Infallible;
+        type Function = Infallible;
+        type Cast = Infallible;
+        type OperatorFamily = Infallible;
+        type Error = Infallible;
+
+        fn reference(
+            &mut self,
+            _: &sqlparser::ast::Expr,
+        ) -> Result<Option<crate::Resolved<String, String>>, Infallible> {
+            Ok(None)
+        }
+
+        fn callees(
+            &mut self,
+            _: &sqlparser::ast::Function,
+        ) -> Result<alloc::vec::Vec<crate::Callee<String>>, Infallible> {
+            Ok(vec![])
+        }
+
+        fn data_type(&self, data_type: &DataType) -> Option<Type<String>> {
+            if let Some(builtin) = crate::builtin_type(data_type) {
+                return Some(Type::Builtin(builtin));
+            }
+            match data_type {
+                DataType::Custom(sqlparser::ast::ObjectName(parts), _) if parts.len() == 1 => {
+                    let identifier = parts[0].as_ident()?;
+                    if identifier.value.contains('.') {
+                        return None;
+                    }
+                    Some(Type::Catalog(if identifier.quote_style.is_some() {
+                        identifier.value.clone()
+                    } else {
+                        identifier.value.to_ascii_lowercase()
+                    }))
+                }
+                _ => None,
+            }
+        }
+
+        fn enum_labels(&self, handle: &String) -> Option<&[String]> {
+            (handle == "kinds").then_some(self.labels.as_slice())
+        }
+
+        fn array_element(&self, handle: &String) -> Option<Type<String>> {
+            handle.strip_suffix("[]").map(|name| Type::Catalog(name.into()))
+        }
+
+        fn array_type(&self, element: &Type<String>) -> Option<Type<String>> {
+            match element {
+                Type::Catalog(name) => Some(Type::Catalog(format!("{name}[]"))),
+                Type::Builtin(_) => None,
+            }
+        }
+    }
+
+    fn cast(datum: &PgValue, from: &Type<String>, to: &Type<String>) -> Cast {
+        super::cast(datum, Some(from), Some(to), &Catalog::new())
+    }
+
+    fn category(data_type: &DataType) -> ScalarType {
+        crate::builtin_type(data_type).map_or(ScalarType::Other, ScalarType::from)
+    }
 
     fn text(value: &str) -> PgValue {
         PgValue::Text(String::from(value))
@@ -865,11 +799,11 @@ mod tests {
 
     #[test]
     fn number_literals_are_typed_as_make_const_types_them() {
-        let int4 = ScalarType::Integer(IntegerType::Integer);
-        let int8 = ScalarType::Integer(IntegerType::Bigint);
+        let int4 = BuiltinType::Integer;
+        let int8 = BuiltinType::Bigint;
         assert_eq!(
             number_literal("2147483647", false),
-            Some((PgValue::Integer(2_147_483_647), int4.clone()))
+            Some((PgValue::Integer(2_147_483_647), int4))
         );
         assert_eq!(
             number_literal("2147483648", false),
@@ -878,15 +812,15 @@ mod tests {
         // The negation folds into the constant before it is typed.
         assert_eq!(
             number_literal("2147483648", true),
-            Some((PgValue::Integer(-2_147_483_648), int4.clone()))
+            Some((PgValue::Integer(-2_147_483_648), int4))
         );
         assert_eq!(number_literal("0xff", false), Some((PgValue::Integer(255), int4)));
         let (datum, ty) = number_literal("9223372036854775808", false).unwrap();
         assert!(matches!(datum, PgValue::Numeric(_)));
-        assert_eq!(ty, ScalarType::Numeric);
+        assert_eq!(ty, BuiltinType::Numeric(None));
         assert_eq!(
             number_literal("1e3", false),
-            Some((PgValue::Numeric(numeric("1000")), ScalarType::Numeric))
+            Some((PgValue::Numeric(numeric("1000")), BuiltinType::Numeric(None)))
         );
         assert_eq!(number_literal("1.5.3", false), None);
         assert_eq!(number_literal("0x", false), None);
@@ -894,101 +828,139 @@ mod tests {
 
     #[test]
     fn casts_read_the_source_at_its_declared_type() {
-        let int2 = ScalarType::Integer(IntegerType::Smallint);
-        let int4 = ScalarType::Integer(IntegerType::Integer);
-        let int8 = ScalarType::Integer(IntegerType::Bigint);
-        let text_type = ScalarType::Text(TextRules::DEFAULT);
+        let int2 = Type::Builtin(BuiltinType::Smallint);
+        let int4 = Type::Builtin(BuiltinType::Integer);
+        let int8 = Type::Builtin(BuiltinType::Bigint);
+        let text_type = Type::Builtin(BuiltinType::Text);
         // An identity cast keeps the value, and a narrowing cast checks it.
         assert_eq!(cast(&PgValue::Integer(5), &int4, &int4), Cast::Folded(PgValue::Integer(5)));
         assert_eq!(cast(&PgValue::Integer(5), &int4, &int2), Cast::Folded(PgValue::Integer(5)));
         // `int4` alone casts to boolean.
         assert_eq!(
-            cast(&PgValue::Integer(1), &int4, &ScalarType::Boolean),
+            cast(&PgValue::Integer(1), &int4, &Type::Builtin(BuiltinType::Boolean)),
             Cast::Folded(PgValue::Boolean(true))
         );
-        assert_eq!(cast(&PgValue::Integer(1), &int2, &ScalarType::Boolean), Cast::Raises);
-        assert_eq!(cast(&PgValue::Integer(1), &int8, &ScalarType::Boolean), Cast::Raises);
         assert_eq!(
-            cast(&PgValue::Boolean(true), &ScalarType::Boolean, &int4),
+            cast(&PgValue::Integer(1), &int2, &Type::Builtin(BuiltinType::Boolean)),
+            Cast::Raises
+        );
+        assert_eq!(
+            cast(&PgValue::Integer(1), &int8, &Type::Builtin(BuiltinType::Boolean)),
+            Cast::Raises
+        );
+        assert_eq!(
+            cast(&PgValue::Boolean(true), &Type::Builtin(BuiltinType::Boolean), &int4),
             Cast::Folded(PgValue::Integer(1))
         );
-        assert_eq!(cast(&PgValue::Boolean(true), &ScalarType::Boolean, &int2), Cast::Raises);
+        assert_eq!(
+            cast(&PgValue::Boolean(true), &Type::Builtin(BuiltinType::Boolean), &int2),
+            Cast::Raises
+        );
         assert_eq!(cast(&PgValue::Integer(32768), &int4, &int2), Cast::Raises);
         // An integer under a `numeric` type is a `numeric`, which no boolean
         // cast takes.
         assert_eq!(
-            cast(&PgValue::Integer(1), &ScalarType::Numeric, &ScalarType::Boolean),
+            cast(
+                &PgValue::Integer(1),
+                &Type::Builtin(BuiltinType::Numeric(None)),
+                &Type::Builtin(BuiltinType::Boolean)
+            ),
             Cast::Raises
         );
         assert_eq!(
-            cast(&PgValue::Numeric(numeric("2.5")), &ScalarType::Numeric, &int4),
+            cast(
+                &PgValue::Numeric(numeric("2.5")),
+                &Type::Builtin(BuiltinType::Numeric(None)),
+                &int4
+            ),
             Cast::Folded(PgValue::Integer(3))
         );
         assert_eq!(
-            cast(&PgValue::Integer(42), &int4, &ScalarType::Numeric),
+            cast(&PgValue::Integer(42), &int4, &Type::Builtin(BuiltinType::Numeric(None))),
             Cast::Folded(PgValue::Numeric(numeric("42")))
         );
         assert_eq!(
-            cast(&PgValue::Numeric(PgNumeric::NAN), &ScalarType::Numeric, &int4),
+            cast(
+                &PgValue::Numeric(PgNumeric::NAN),
+                &Type::Builtin(BuiltinType::Numeric(None)),
+                &int4
+            ),
             Cast::Raises
         );
         assert_eq!(cast(&text(" 42 "), &text_type, &int4), Cast::Folded(PgValue::Integer(42)));
         assert_eq!(cast(&text("4.2"), &text_type, &int4), Cast::Raises);
         assert_eq!(
-            cast(&text("of"), &text_type, &ScalarType::Boolean),
+            cast(&text("of"), &text_type, &Type::Builtin(BuiltinType::Boolean)),
             Cast::Folded(PgValue::Boolean(false))
         );
         assert_eq!(
-            cast(&text("-inf"), &text_type, &ScalarType::Numeric),
+            cast(&text("-inf"), &text_type, &Type::Builtin(BuiltinType::Numeric(None))),
             Cast::Folded(PgValue::Numeric(PgNumeric::NEG_INFINITY))
         );
     }
 
     #[test]
     fn temporal_casts_fold_unless_a_setting_decides_them() {
-        let text_type = ScalarType::Text(TextRules::DEFAULT);
+        let text_type = Type::Builtin(BuiltinType::Text);
         assert_eq!(
-            cast(&text("Jan 29 2024"), &text_type, &ScalarType::Date),
+            cast(&text("Jan 29 2024"), &text_type, &Type::Builtin(BuiltinType::Date)),
             Cast::Folded(PgValue::Date(date(2024, 1, 29)))
         );
-        assert_eq!(cast(&text("2023-02-29"), &text_type, &ScalarType::Date), Cast::Raises);
-        // The `DateStyle` field order decides `01/02/2024`, and the current
-        // time decides `today`.
-        assert_eq!(cast(&text("01/02/2024"), &text_type, &ScalarType::Date), Cast::Unknown);
-        assert_eq!(cast(&text("today"), &text_type, &ScalarType::Date), Cast::Unknown);
         assert_eq!(
-            cast(&PgValue::Date(date(2026, 1, 1)), &ScalarType::Date, &ScalarType::Timestamp),
-            Cast::Folded(PgValue::Timestamp(midnight(2026, 1, 1)))
-        );
-        assert_eq!(
-            cast(&PgValue::Date(date(294_277, 1, 1)), &ScalarType::Date, &ScalarType::Timestamp),
+            cast(&text("2023-02-29"), &text_type, &Type::Builtin(BuiltinType::Date)),
             Cast::Raises
         );
+        // The `DateStyle` field order decides `01/02/2024`, and the current
+        // time decides `today`.
         assert_eq!(
-            cast(
-                &PgValue::Timestamp(midnight(2026, 1, 1)),
-                &ScalarType::Timestamp,
-                &ScalarType::Date
-            ),
-            Cast::Folded(PgValue::Date(date(2026, 1, 1)))
+            cast(&text("01/02/2024"), &text_type, &Type::Builtin(BuiltinType::Date)),
+            Cast::Unknown
         );
         assert_eq!(
-            cast(&PgValue::Date(date(2026, 1, 1)), &ScalarType::Date, &text_type),
+            cast(&text("today"), &text_type, &Type::Builtin(BuiltinType::Date)),
             Cast::Unknown
         );
         assert_eq!(
             cast(
                 &PgValue::Date(date(2026, 1, 1)),
-                &ScalarType::Date,
-                &ScalarType::Integer(IntegerType::Integer)
+                &Type::Builtin(BuiltinType::Date),
+                &Type::Builtin(BuiltinType::Timestamp(None))
+            ),
+            Cast::Folded(PgValue::Timestamp(midnight(2026, 1, 1)))
+        );
+        assert_eq!(
+            cast(
+                &PgValue::Date(date(294_277, 1, 1)),
+                &Type::Builtin(BuiltinType::Date),
+                &Type::Builtin(BuiltinType::Timestamp(None))
+            ),
+            Cast::Raises
+        );
+        assert_eq!(
+            cast(
+                &PgValue::Timestamp(midnight(2026, 1, 1)),
+                &Type::Builtin(BuiltinType::Timestamp(None)),
+                &Type::Builtin(BuiltinType::Date)
+            ),
+            Cast::Folded(PgValue::Date(date(2026, 1, 1)))
+        );
+        assert_eq!(
+            cast(&PgValue::Date(date(2026, 1, 1)), &Type::Builtin(BuiltinType::Date), &text_type),
+            Cast::Unknown
+        );
+        assert_eq!(
+            cast(
+                &PgValue::Date(date(2026, 1, 1)),
+                &Type::Builtin(BuiltinType::Date),
+                &Type::Builtin(BuiltinType::Integer)
             ),
             Cast::Raises
         );
         assert_eq!(
             cast(
                 &PgValue::Integer(1),
-                &ScalarType::Integer(IntegerType::Integer),
-                &ScalarType::Float
+                &Type::Builtin(BuiltinType::Integer),
+                &Type::Builtin(BuiltinType::DoublePrecision)
             ),
             Cast::Unknown
         );
@@ -996,15 +968,19 @@ mod tests {
 
     #[test]
     fn casts_to_text_print_through_the_output_function() {
-        let text_type = ScalarType::Text(TextRules::DEFAULT);
-        let int8 = ScalarType::Integer(IntegerType::Bigint);
+        let text_type = Type::Builtin(BuiltinType::Text);
+        let int8 = Type::Builtin(BuiltinType::Bigint);
         assert_eq!(
-            cast(&PgValue::Boolean(true), &ScalarType::Boolean, &text_type),
+            cast(&PgValue::Boolean(true), &Type::Builtin(BuiltinType::Boolean), &text_type),
             Cast::Folded(text("true"))
         );
         assert_eq!(cast(&PgValue::Integer(42), &int8, &text_type), Cast::Folded(text("42")));
         assert_eq!(
-            cast(&PgValue::Numeric(numeric("1.50")), &ScalarType::Numeric, &text_type),
+            cast(
+                &PgValue::Numeric(numeric("1.50")),
+                &Type::Builtin(BuiltinType::Numeric(None)),
+                &text_type
+            ),
             Cast::Folded(text("1.50"))
         );
         assert_eq!(cast(&text("42"), &text_type, &int8), Cast::Folded(PgValue::Integer(42)));
@@ -1015,22 +991,22 @@ mod tests {
     #[test]
     fn jsonb_casts_fold_null_to_null() {
         let jsonb = |text: &str| PgValue::Jsonb(PgJsonb::parse(text).unwrap());
-        let int4 = ScalarType::Integer(IntegerType::Integer);
-        let from = ScalarType::catalog("jsonb");
+        let int4 = Type::Builtin(BuiltinType::Integer);
+        let from = Type::Builtin(BuiltinType::Jsonb);
         assert_eq!(cast(&jsonb("null"), &from, &int4), Cast::Null);
-        assert_eq!(cast(&jsonb("null"), &from, &ScalarType::Boolean), Cast::Null);
+        assert_eq!(cast(&jsonb("null"), &from, &Type::Builtin(BuiltinType::Boolean)), Cast::Null);
         assert_eq!(cast(&jsonb("42"), &from, &int4), Cast::Folded(PgValue::Integer(42)));
         assert_eq!(cast(&jsonb("true"), &from, &int4), Cast::Raises);
-        let text_type = ScalarType::Text(TextRules::DEFAULT);
+        let text_type = Type::Builtin(BuiltinType::Text);
         assert_eq!(cast(&jsonb("null"), &from, &text_type), Cast::Folded(text("null")));
     }
 
     #[test]
     fn numerics_convert_to_i64_as_bigint_does() {
-        assert_eq!(rounded_i64(&numeric("2.5")), Some(3));
-        assert_eq!(rounded_i64(&numeric("-2.5")), Some(-3));
-        assert_eq!(rounded_i64(&PgNumeric::NAN), None);
-        assert_eq!(rounded_i64(&numeric("9223372036854775808")), None);
+        assert_eq!(numeric("2.5").to_i64_rounded(), Some(3));
+        assert_eq!(numeric("-2.5").to_i64_rounded(), Some(-3));
+        assert_eq!(PgNumeric::NAN.to_i64_rounded(), None);
+        assert_eq!(numeric("9223372036854775808").to_i64_rounded(), None);
         assert_eq!(exact_i64(&numeric("4.00")), Some(4));
         assert_eq!(exact_i64(&numeric("2.5")), None);
     }
@@ -1039,76 +1015,61 @@ mod tests {
     fn scalar_type_of_maps_every_datatype() {
         use sqlparser::ast::ExactNumberInfo;
 
+        assert_eq!(category(&DataType::SmallInt(None)), ScalarType::Integer(IntegerType::Smallint));
+        assert_eq!(category(&DataType::Int2(None)), ScalarType::Integer(IntegerType::Smallint));
+        assert_eq!(category(&DataType::Int(None)), ScalarType::Integer(IntegerType::Integer));
+        assert_eq!(category(&DataType::Integer(None)), ScalarType::Integer(IntegerType::Integer));
+        assert_eq!(category(&DataType::Int8(None)), ScalarType::Integer(IntegerType::Bigint));
+        assert_eq!(category(&DataType::BigInt(None)), ScalarType::Integer(IntegerType::Bigint));
+        assert_eq!(category(&DataType::Numeric(ExactNumberInfo::None)), ScalarType::Numeric);
         assert_eq!(
-            ScalarType::of(&DataType::SmallInt(None)),
-            ScalarType::Integer(IntegerType::Smallint)
-        );
-        assert_eq!(
-            ScalarType::of(&DataType::Int2(None)),
-            ScalarType::Integer(IntegerType::Smallint)
-        );
-        assert_eq!(ScalarType::of(&DataType::Int(None)), ScalarType::Integer(IntegerType::Integer));
-        assert_eq!(
-            ScalarType::of(&DataType::Integer(None)),
-            ScalarType::Integer(IntegerType::Integer)
-        );
-        assert_eq!(ScalarType::of(&DataType::Int8(None)), ScalarType::Integer(IntegerType::Bigint));
-        assert_eq!(
-            ScalarType::of(&DataType::BigInt(None)),
-            ScalarType::Integer(IntegerType::Bigint)
-        );
-        assert_eq!(ScalarType::of(&DataType::Numeric(ExactNumberInfo::None)), ScalarType::Numeric);
-        assert_eq!(
-            ScalarType::of(&DataType::Decimal(ExactNumberInfo::Precision(10))),
+            category(&DataType::Decimal(ExactNumberInfo::Precision(10))),
             ScalarType::Numeric
         );
         assert_eq!(
-            ScalarType::of(&DataType::Dec(ExactNumberInfo::PrecisionAndScale(10, 2))),
+            category(&DataType::Dec(ExactNumberInfo::PrecisionAndScale(10, 2))),
             ScalarType::Numeric
         );
-        assert_eq!(ScalarType::of(&DataType::Float(ExactNumberInfo::None)), ScalarType::Float);
-        assert_eq!(ScalarType::of(&DataType::Float4), ScalarType::Float);
-        assert_eq!(ScalarType::of(&DataType::Float8), ScalarType::Float);
-        assert_eq!(ScalarType::of(&DataType::Real), ScalarType::Float);
-        assert_eq!(ScalarType::of(&DataType::Double(ExactNumberInfo::None)), ScalarType::Float);
-        assert_eq!(ScalarType::of(&DataType::DoublePrecision), ScalarType::Float);
+        assert_eq!(category(&DataType::Float(ExactNumberInfo::None)), ScalarType::Float);
+        assert_eq!(category(&DataType::Float4), ScalarType::Float);
+        assert_eq!(category(&DataType::Float8), ScalarType::Float);
+        assert_eq!(category(&DataType::Real), ScalarType::Float);
+        assert_eq!(category(&DataType::Double(ExactNumberInfo::None)), ScalarType::Other);
+        assert_eq!(category(&DataType::DoublePrecision), ScalarType::Float);
+        assert_eq!(category(&DataType::CharVarying(None)), ScalarType::Text(TextRules::DEFAULT));
+        assert_eq!(category(&DataType::Boolean), ScalarType::Boolean);
+        assert_eq!(category(&DataType::Bool), ScalarType::Boolean);
+        assert_eq!(category(&DataType::Date), ScalarType::Date);
+        assert_eq!(category(&DataType::Timestamp(None, TimezoneInfo::None)), ScalarType::Timestamp);
         assert_eq!(
-            ScalarType::of(&DataType::CharVarying(None)),
-            ScalarType::Text(TextRules::DEFAULT)
-        );
-        assert_eq!(ScalarType::of(&DataType::Boolean), ScalarType::Boolean);
-        assert_eq!(ScalarType::of(&DataType::Bool), ScalarType::Boolean);
-        assert_eq!(ScalarType::of(&DataType::Date), ScalarType::Date);
-        assert_eq!(
-            ScalarType::of(&DataType::Timestamp(None, TimezoneInfo::None)),
-            ScalarType::Timestamp
-        );
-        assert_eq!(
-            ScalarType::of(&DataType::Timestamp(None, TimezoneInfo::WithoutTimeZone)),
+            category(&DataType::Timestamp(None, TimezoneInfo::WithoutTimeZone)),
             ScalarType::Timestamp
         );
         // A type the evaluator does not model stays `Other`, under its name
-        assert_eq!(
-            ScalarType::of(&DataType::Time(None, TimezoneInfo::None)),
-            ScalarType::Other(Some(OtherType::catalog("time")))
-        );
+        assert_eq!(category(&DataType::Time(None, TimezoneInfo::None)), ScalarType::Other);
         // PostgreSQL has no `string` type
-        assert_eq!(ScalarType::of(&DataType::String(Some(3))), ScalarType::Other(None));
+        assert_eq!(category(&DataType::String(Some(3))), ScalarType::Other);
     }
 
     /// The type a PostgreSQL spelling names.
-    fn spelled(spelling: &str) -> ScalarType {
+    fn spelled(spelling: &str) -> Option<Type<String>> {
         let dialect = sqlparser::dialect::PostgreSqlDialect {};
         let data_type = sqlparser::parser::Parser::new(&dialect)
             .try_with_sql(spelling)
             .and_then(|mut parser| parser.parse_data_type())
             .unwrap();
-        ScalarType::of(&data_type)
+        Catalog::new().data_type(&data_type)
     }
 
     #[test]
     fn every_spelling_of_an_unmodelled_type_names_one_identity() {
-        let named = |name| ScalarType::Other(Some(OtherType::catalog(name)));
+        let named = |name: &str| {
+            BuiltinType::ALL
+                .iter()
+                .find(|builtin| builtin.catalog_name() == name)
+                .copied()
+                .map(Type::Builtin)
+        };
         for (spellings, name) in [
             (&["uuid", "UUID", "pg_catalog.uuid", "\"uuid\""][..], "uuid"),
             (&["inet", "INET", "PG_CATALOG.Inet", "pg_catalog.\"inet\""], "inet"),
@@ -1130,16 +1091,22 @@ mod tests {
             (&["\"char\""], "char"),
         ] {
             for spelling in spellings {
-                assert_eq!(spelled(spelling), named(name), "{spelling}");
+                assert_eq!(
+                    spelled(spelling)
+                        .and_then(|identity| identity.builtin())
+                        .map(|builtin| Type::Builtin(builtin.pg_type())),
+                    named(name),
+                    "{spelling}"
+                );
             }
         }
         // A quoted name keeps its case, naming no catalog type.
-        assert_eq!(spelled("\"UUID\""), ScalarType::Other(Some(OtherType::new("UUID"))));
+        assert_eq!(spelled("\"UUID\""), Some(Type::Catalog("UUID".into())));
         // Only the context resolves a type in another schema.
-        assert_eq!(spelled("app.uuid"), ScalarType::Other(None));
-        assert_eq!(spelled("\"app.uuid\""), ScalarType::Other(None));
+        assert_eq!(spelled("app.uuid"), None);
+        assert_eq!(spelled("\"app.uuid\""), None);
         assert_eq!(spelled("\"pg_catalog\".inet"), named("inet"));
-        assert_eq!(spelled("\"PG_CATALOG\".inet"), ScalarType::Other(None));
+        assert_eq!(spelled("\"PG_CATALOG\".inet"), None);
         for (data_type, name) in [
             (DataType::Regclass, "regclass"),
             (DataType::TsVector, "tsvector"),
@@ -1152,7 +1119,11 @@ mod tests {
             (DataType::GeometricType(GeometricTypeKind::Polygon), "polygon"),
             (DataType::GeometricType(GeometricTypeKind::Circle), "circle"),
         ] {
-            assert_eq!(ScalarType::of(&data_type), named(name), "{data_type}");
+            assert_eq!(
+                crate::builtin_type(&data_type).map(Type::Builtin),
+                named(name),
+                "{data_type}"
+            );
         }
     }
 
@@ -1174,10 +1145,47 @@ mod tests {
     fn every_cast_value_maps_to_a_value() {
         assert_eq!(
             folded(CastValue::Bpchar(PgBpchar::new(String::from("ab  ")))),
-            Cast::Folded(text("ab"))
+            Cast::Folded(PgValue::Bpchar(PgBpchar::new(String::from("ab  "))))
         );
         let instant = PgTimestampTz::from_pg_micros(0).unwrap();
-        assert_eq!(folded(CastValue::TimestampTz(instant)), Cast::Unknown);
+        assert_eq!(
+            folded(CastValue::TimestampTz(instant)),
+            Cast::Folded(PgValue::TimestampTz(instant))
+        );
+    }
+
+    #[test]
+    fn untyped_literals_read_bare_numbers_in_the_interval_fields() {
+        use sql_values::postgres::{IntervalFields, IntervalTypmod, Literal, cast_literal};
+
+        for (fields, input, stored) in
+            [(IntervalFields::Year, "2", "2 years"), (IntervalFields::Minute, "90", "01:30:00")]
+        {
+            let target = BuiltinType::Interval(IntervalTypmod::new(Some(fields), None).unwrap());
+            let expected = folded(cast_literal(Literal::Quoted(stored), target).unwrap());
+            let read =
+                cast(&text(input), &Type::Builtin(BuiltinType::Unknown), &Type::Builtin(target));
+            assert_eq!(read, expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn builtin_constants_cast_to_text_only_with_stable_output() {
+        use sql_values::postgres::{IntervalTypmod, Literal, cast_literal};
+
+        for (target, input, output) in [
+            (BuiltinType::Bpchar(None), "ab  ", Some("ab")),
+            (BuiltinType::TimestampTz(None), "2000-01-01 00:00+00", None),
+            (BuiltinType::Time(None), "12:34:56", Some("12:34:56")),
+            (BuiltinType::TimeTz(None), "12:34:56+02", Some("12:34:56+02")),
+            (BuiltinType::Interval(IntervalTypmod::UNMODIFIED), "1 month", None),
+        ] {
+            let value = cast_literal(Literal::Quoted(input), target).unwrap();
+            let Cast::Folded(value) = folded(value) else { panic!("constant must fold") };
+            let source = Type::Builtin(target);
+            let result = cast(&value, &source, &Type::Builtin(BuiltinType::Text));
+            assert_eq!(result, output.map_or(Cast::Unknown, |output| Cast::Folded(text(output))));
+        }
     }
 
     #[test]
@@ -1234,52 +1242,80 @@ mod tests {
     /// literal's element is `text`, and an array of an array is the array.
     #[test]
     fn an_array_element_is_a_scalar_type() {
+        let context = Catalog::new();
         for ty in [
-            ScalarType::Unknown,
-            ScalarType::Boolean,
-            ScalarType::Integer(IntegerType::Smallint),
-            ScalarType::Numeric,
-            ScalarType::Float,
-            ScalarType::Text(TextRules::C),
-            ScalarType::Date,
-            ScalarType::Timestamp,
-            ScalarType::Other(None),
-            ScalarType::Other(Some(OtherType::catalog("uuid"))),
-            ScalarType::Other(Some(OtherType::new("money_amount"))),
-            ScalarType::Enum(Arc::new(EnumType::new("kinds", ["note", "task"]))),
+            Type::Builtin(BuiltinType::Boolean),
+            Type::Builtin(BuiltinType::Smallint),
+            Type::Builtin(BuiltinType::Numeric(None)),
+            Type::Builtin(BuiltinType::DoublePrecision),
+            Type::Builtin(BuiltinType::Text),
+            Type::Builtin(BuiltinType::Date),
+            Type::Builtin(BuiltinType::Timestamp(None)),
+            Type::Builtin(BuiltinType::Uuid),
+            Type::Catalog("money_amount".into()),
+            Type::Catalog("kinds".into()),
         ] {
-            let array = ScalarType::Array(ArrayElement::of(&ty));
-            assert_eq!(ArrayElement::of(&array), ArrayElement::of(&ty));
-            assert_eq!(ty.element(), None);
-            assert_eq!(array.element(), Some(ty));
+            let array = ty.array(&context).unwrap();
+            assert_eq!(array.array(&context), Some(array.clone()));
+            assert_eq!(ty.element(&context), None);
+            assert_eq!(array.element(&context), Some(ty));
         }
+        let literal = Type::Builtin(BuiltinType::Unknown);
         assert_eq!(
-            ArrayElement::of(&ScalarType::UnknownLiteral).scalar(),
-            ScalarType::Text(TextRules::DEFAULT)
+            literal.array(&context).unwrap().element(&context),
+            Some(Type::Builtin(BuiltinType::Text))
         );
         let int_array =
             DataType::Array(ArrayElemTypeDef::SquareBracket(Box::new(DataType::Int(None)), None));
         assert_eq!(
-            ScalarType::of(&int_array).element(),
-            Some(ScalarType::Integer(IntegerType::Integer))
+            context.data_type(&int_array).unwrap().element(&context),
+            Some(Type::Builtin(BuiltinType::Integer))
         );
-        assert_eq!(
-            ScalarType::of(&DataType::Array(ArrayElemTypeDef::None)),
-            ScalarType::Other(None)
-        );
+        assert_eq!(context.data_type(&DataType::Array(ArrayElemTypeDef::None)), None);
     }
-
     /// Only text and arrays cast to an array.
     #[test]
     fn only_text_and_arrays_cast_to_an_array() {
-        assert_eq!(array_cast(&PgValue::Integer(1), CastTarget::Integer), Cast::Raises);
-        assert!(matches!(array_cast(&text("{1}"), CastTarget::Integer), Cast::Folded(_)));
+        assert_eq!(array_cast(&PgValue::Integer(1), BuiltinType::Integer), Cast::Raises);
+        assert!(matches!(array_cast(&text("{1}"), BuiltinType::Integer), Cast::Folded(_)));
     }
 
     /// A context's untyped non-text value casts to an enum undecided.
     #[test]
     fn an_untyped_non_text_value_casts_to_an_enum_undecided() {
-        let kinds = ScalarType::Enum(Arc::new(EnumType::new("kinds", ["note"])));
-        assert_eq!(cast(&PgValue::Integer(1), &ScalarType::Unknown, &kinds), Cast::Unknown);
+        let kinds = Type::Catalog("kinds".into());
+        assert_eq!(
+            super::cast(&PgValue::Integer(1), None, Some(&kinds), &Catalog::new()),
+            Cast::Unknown
+        );
+    }
+
+    #[test]
+    fn catalog_fallbacks_leave_unresolved_expressions_unknown() {
+        use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+        let dialect = PostgreSqlDialect {};
+        let mut catalog = Catalog::new();
+        for text in ["missing", "missing()"] {
+            let expression =
+                Parser::new(&dialect).try_with_sql(text).unwrap().parse_expr().unwrap();
+            let result = crate::evaluate(
+                &expression,
+                &dialect,
+                &crate::PostgreSqlOptions::default(),
+                &mut catalog,
+                &crate::Guarantees::new(),
+            )
+            .unwrap();
+            assert!(result.constant().is_none());
+            assert!(result.may_be_null());
+        }
+        assert_eq!(
+            catalog.data_type(&DataType::Custom(
+                sqlparser::ast::ObjectName::from(vec![sqlparser::ast::Ident::new("KINDS")]),
+                vec![]
+            )),
+            Some(Type::Catalog("kinds".into()))
+        );
+        assert_eq!(catalog.array_type(&Type::Builtin(BuiltinType::Integer)), None);
     }
 }

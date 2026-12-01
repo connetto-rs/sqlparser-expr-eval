@@ -6,9 +6,9 @@ extern crate alloc;
 use alloc::collections::BTreeSet;
 
 use sqlparser_expr_eval::{
-    Builtin, Callee, CalleeKind, Evaluation, Guarantees, NullInput, NullResult, Outcomes,
-    ScalarType, Values, Volatility, evaluate, implied,
-    sql_values::postgres::{IntegerType, PgValue},
+    Builtin, Callee, CalleeKind, Evaluation, Guarantees, NullInput, NullResult, Outcomes, Type,
+    Values, Volatility, evaluate, implied,
+    sql_values::postgres::{BuiltinType, PgValue},
 };
 
 mod common;
@@ -16,7 +16,7 @@ mod common;
 use common::{Ctx, builtin_callee, column, parse};
 
 /// Reads `sql` under the conservative generic dialect, with no settings.
-fn read(mut context: Ctx, sql: &str) -> Evaluation {
+fn read(mut context: Ctx, sql: &str) -> Evaluation<String> {
     evaluate(
         &parse(sql),
         &sqlparser::dialect::GenericDialect,
@@ -29,12 +29,12 @@ fn read(mut context: Ctx, sql: &str) -> Evaluation {
 
 /// A context with a nullable integer `x`.
 fn context() -> Ctx {
-    Ctx::with_columns(vec![("x".into(), column(ScalarType::Integer(IntegerType::Integer), true))])
+    Ctx::with_columns(vec![("x".into(), column(Type::Builtin(BuiltinType::Integer), true))])
 }
 
 /// Reads `sql`'s guarantee under the given outcomes, in the conservative
 /// dialect.
-fn imply(mut context: Ctx, sql: &str, outcomes: Outcomes) -> Guarantees<String> {
+fn imply(mut context: Ctx, sql: &str, outcomes: Outcomes) -> Guarantees<String, String> {
     implied(
         &parse(sql),
         outcomes,
@@ -48,7 +48,7 @@ fn imply(mut context: Ctx, sql: &str, outcomes: Outcomes) -> Guarantees<String> 
 
 /// A strict callee returning `returns` with `NULL` results from `null_result`,
 /// which may raise.
-fn strict_callee(returns: ScalarType, null_result: NullResult) -> Callee {
+fn strict_callee(returns: Type<String>, null_result: NullResult) -> Callee<String> {
     Callee::new(
         None,
         NullInput::Strict,
@@ -156,7 +156,10 @@ fn a_strict_boolean_call_nulls_for_no_input_reason() {
     // `f` may return `NULL` on any input, so a `NULL` result says nothing
     // about `x`
     let guarantees = imply(
-        context().with_callee("f", strict_callee(ScalarType::Boolean, NullResult::AnyInput)),
+        context().with_callee(
+            "f",
+            strict_callee(Type::Builtin(BuiltinType::Boolean), NullResult::AnyInput),
+        ),
         "f(x)",
         Outcomes::NULL,
     );
@@ -166,7 +169,10 @@ fn a_strict_boolean_call_nulls_for_no_input_reason() {
 #[test]
 fn a_null_only_on_null_input_call_nulls_for_a_null_argument_under_any_dialect() {
     let guarantees = imply(
-        context().with_callee("f", strict_callee(ScalarType::Boolean, NullResult::OnlyOnNullInput)),
+        context().with_callee(
+            "f",
+            strict_callee(Type::Builtin(BuiltinType::Boolean), NullResult::OnlyOnNullInput),
+        ),
         "f(x)",
         Outcomes::NULL,
     );
@@ -181,7 +187,7 @@ fn a_length_comparison_counts_nothing() {
     let guarantees = imply(
         context().with_callee(
             "length",
-            builtin_callee(Builtin::Length, ScalarType::Integer(IntegerType::Integer)),
+            builtin_callee(Builtin::Length, Type::Builtin(BuiltinType::Integer)),
         ),
         "length(x) = 3",
         Outcomes::TRUE,
@@ -195,7 +201,7 @@ fn a_length_comparison_counts_nothing() {
 fn an_all_over_a_null_member_reads_null_when_it_equals_the_rest() {
     let listed = |value: i64| {
         Evaluation::new(
-            ScalarType::Integer(IntegerType::Integer),
+            Type::Builtin(BuiltinType::Integer),
             false,
             false,
             Values::Listed(BTreeSet::from([PgValue::Integer(value)])),
@@ -212,7 +218,7 @@ fn an_all_over_a_null_member_reads_null_when_it_equals_the_rest() {
 fn an_any_over_a_null_member_reads_null_when_it_is_apart() {
     let listed = |value: i64| {
         Evaluation::new(
-            ScalarType::Integer(IntegerType::Integer),
+            Type::Builtin(BuiltinType::Integer),
             false,
             false,
             Values::Listed(BTreeSet::from([PgValue::Integer(value)])),

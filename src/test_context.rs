@@ -2,6 +2,7 @@
 
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 
+use sql_values::postgres::BuiltinType;
 use sqlparser::{
     ast::{Expr, Function, Query, SelectItem, SetExpr, Statement},
     dialect::PostgreSqlDialect,
@@ -12,7 +13,7 @@ use super::{
     context::{Builtin, Callee, Context, QueryEvaluation, Resolved, Rows, Volatility},
     domain::Evaluation,
     guarantees::Guarantees,
-    scalar::ScalarType,
+    scalar::Type,
 };
 
 /// The columns and callees a test resolves.
@@ -83,6 +84,11 @@ impl ColumnContext {
 
 impl Context for ColumnContext {
     type Reference = String;
+    type Type = core::convert::Infallible;
+    type Operator = core::convert::Infallible;
+    type Function = core::convert::Infallible;
+    type Cast = core::convert::Infallible;
+    type OperatorFamily = core::convert::Infallible;
     type Error = ParserError;
 
     fn reference(
@@ -184,14 +190,14 @@ pub fn read_default(mut context: ColumnContext, sql: &str) -> Evaluation {
 
 /// A callee that returns `returns`, is strict, may return `NULL` on any
 /// input and may raise.
-pub fn strict_callee(returns: ScalarType) -> Callee {
+pub fn strict_callee(returns: impl Into<Option<Type>>) -> Callee {
     Callee {
         builtin: None,
         null_input: super::context::NullInput::Strict,
         null_result: super::context::NullResult::AnyInput,
         volatility: Volatility::Immutable,
         kind: super::context::CalleeKind::Normal,
-        returns,
+        returns: returns.into(),
         returns_set: false,
         error: true,
         inlinable: false,
@@ -201,14 +207,14 @@ pub fn strict_callee(returns: ScalarType) -> Callee {
 
 /// A callee that folds the built-in `builtin`, returns `returns`, is strict,
 /// returns `NULL` only on `NULL` input and raises where its fold does.
-pub fn builtin_callee(builtin: Builtin, returns: ScalarType) -> Callee {
+pub fn builtin_callee(builtin: Builtin, returns: impl Into<Option<Type>>) -> Callee {
     Callee {
         builtin: Some(builtin),
         null_input: super::context::NullInput::Strict,
         null_result: super::context::NullResult::OnlyOnNullInput,
         volatility: Volatility::Immutable,
         kind: super::context::CalleeKind::Normal,
-        returns,
+        returns: returns.into(),
         returns_set: false,
         error: true,
         inlinable: false,
@@ -258,7 +264,7 @@ mod tests {
             "x",
             Evaluation::known(
                 sql_values::postgres::PgValue::Integer(1),
-                ScalarType::Integer(sql_values::postgres::IntegerType::Integer),
+                Type::Builtin(BuiltinType::Integer),
             ),
         );
         let evaluation = crate::forward::evaluate(
@@ -291,7 +297,7 @@ mod tests {
             &Guarantees::new(),
         )
         .unwrap();
-        assert!(matches!(evaluation.ty(), ScalarType::Unknown | ScalarType::UnknownLiteral));
+        assert!(evaluation.ty().is_none());
     }
 
     #[test]
@@ -323,14 +329,14 @@ mod tests {
             &Guarantees::new(),
         )
         .unwrap();
-        assert!(matches!(evaluation.ty(), ScalarType::Unknown | ScalarType::UnknownLiteral));
+        assert!(evaluation.ty().is_none());
     }
 
     #[test]
     fn the_callee_helpers_build_strict_callees() {
-        assert_eq!(strict_callee(ScalarType::Boolean).builtin, None);
+        assert_eq!(strict_callee(Type::Builtin(BuiltinType::Boolean)).builtin, None);
         assert_eq!(
-            builtin_callee(Builtin::Upper, ScalarType::Text(crate::TextRules::DEFAULT)).builtin,
+            builtin_callee(Builtin::Upper, Type::Builtin(BuiltinType::Text)).builtin,
             Some(Builtin::Upper)
         );
     }

@@ -1,7 +1,7 @@
 //! What is known about the subjects an expression reads.
 
 use alloc::vec::Vec;
-use core::fmt;
+use core::{convert::Infallible, fmt};
 
 use rpds::RedBlackTreeMapSync;
 use sqlparser::ast::Expr;
@@ -62,11 +62,11 @@ impl<R: Ord> PartialOrd for Subject<R> {
 ///
 /// A subject without an entry is unconstrained, and so is a pair without a
 /// relation. The guarantees are impossible when no row satisfies them.
-pub struct Guarantees<R> {
+pub struct Guarantees<R, H = Infallible> {
     impossible: bool,
-    references: Map<R, Evaluation>,
+    references: Map<R, Evaluation<H>>,
     /// Per expression, the guarantee about each resolution of its names.
-    expressions: Map<Expr, Map<Vec<R>, Evaluation>>,
+    expressions: Map<Expr, Map<Vec<R>, Evaluation<H>>>,
     /// Per order, the relation of each subject to each other one, kept in
     /// both directions so the neighbours of a subject read in one lookup.
     /// Each network is closed under composition through every subject that
@@ -89,7 +89,7 @@ type Network<R> = Map<Subject<R>, Row<R>>;
 /// Pairs whose every triangle still has to narrow through them.
 type Pending<'s, R> = Vec<(&'s Subject<R>, &'s Subject<R>)>;
 
-impl<R: Ord> Clone for Guarantees<R> {
+impl<R: Ord, H: Clone + Ord + fmt::Debug> Clone for Guarantees<R, H> {
     fn clone(&self) -> Self {
         Self {
             impossible: self.impossible,
@@ -101,7 +101,7 @@ impl<R: Ord> Clone for Guarantees<R> {
     }
 }
 
-impl<R: Ord> PartialEq for Guarantees<R> {
+impl<R: Ord, H: Clone + Ord + fmt::Debug> PartialEq for Guarantees<R, H> {
     fn eq(&self, other: &Self) -> bool {
         self.impossible == other.impossible
             && self.references == other.references
@@ -111,9 +111,9 @@ impl<R: Ord> PartialEq for Guarantees<R> {
     }
 }
 
-impl<R: Ord> Eq for Guarantees<R> {}
+impl<R: Ord, H: Clone + Ord + fmt::Debug> Eq for Guarantees<R, H> {}
 
-impl<R: Ord + fmt::Debug> fmt::Debug for Guarantees<R> {
+impl<R: Ord + fmt::Debug, H: Clone + Ord + fmt::Debug> fmt::Debug for Guarantees<R, H> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Guarantees")
@@ -141,7 +141,7 @@ where
     }
 }
 
-impl fmt::Debug for Entries<'_, Evaluation> {
+impl<H: fmt::Debug> fmt::Debug for Entries<'_, Evaluation<H>> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(formatter)
     }
@@ -159,13 +159,13 @@ impl fmt::Debug for Entries<'_, Relation> {
     }
 }
 
-impl<R: Ord + Clone> Default for Guarantees<R> {
+impl<R: Ord + Clone, H: Clone + Ord + fmt::Debug> Default for Guarantees<R, H> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<R: Ord + Clone> Guarantees<R> {
+impl<R: Ord + Clone, H: Clone + Ord + fmt::Debug> Guarantees<R, H> {
     /// No guarantee at all.
     #[must_use]
     pub fn new() -> Self {
@@ -486,7 +486,7 @@ impl<R: Ord + Clone> Guarantees<R> {
 
     /// The guarantee about `subject`, `None` when it is unconstrained.
     #[must_use]
-    pub fn get(&self, subject: &Subject<R>) -> Option<&Evaluation> {
+    pub fn get(&self, subject: &Subject<R>) -> Option<&Evaluation<H>> {
         match subject {
             Subject::Reference(reference) => self.references.get(reference),
             Subject::Expression { expression, references } => {
@@ -497,14 +497,14 @@ impl<R: Ord + Clone> Guarantees<R> {
 
     /// The guarantee about the reference `reference`.
     #[must_use]
-    pub fn reference(&self, reference: &R) -> Option<&Evaluation> {
+    pub fn reference(&self, reference: &R) -> Option<&Evaluation<H>> {
         self.references.get(reference)
     }
 
     /// The guarantee about the expression `expression`, matched as written,
     /// whose names resolve to `references`.
     #[must_use]
-    pub fn expression(&self, expression: &Expr, references: &[R]) -> Option<&Evaluation> {
+    pub fn expression(&self, expression: &Expr, references: &[R]) -> Option<&Evaluation<H>> {
         self.expressions.get(expression)?.get(references)
     }
 
@@ -515,12 +515,12 @@ impl<R: Ord + Clone> Guarantees<R> {
     }
 
     /// Every guarantee about a reference.
-    pub fn references(&self) -> impl Iterator<Item = (&R, &Evaluation)> {
+    pub fn references(&self) -> impl Iterator<Item = (&R, &Evaluation<H>)> {
         self.references.iter()
     }
 
     /// Every guarantee about an expression, with what its names resolve to.
-    pub fn expressions(&self) -> impl Iterator<Item = (&Expr, &[R], &Evaluation)> {
+    pub fn expressions(&self) -> impl Iterator<Item = (&Expr, &[R], &Evaluation<H>)> {
         self.expressions.iter().flat_map(|(expression, keyed)| {
             keyed.iter().map(move |(references, evaluation)| {
                 (expression, references.as_slice(), evaluation)
@@ -533,7 +533,7 @@ impl<R: Ord + Clone> Guarantees<R> {
     /// The guarantees become impossible when the subject is left with no
     /// value and cannot be `NULL`. Whether it may raise is irrelevant to a
     /// guarantee, which states what it holds when it holds a value.
-    pub fn restrict(&mut self, subject: Subject<R>, evaluation: Evaluation) {
+    pub fn restrict(&mut self, subject: Subject<R>, evaluation: Evaluation<H>) {
         if self.impossible {
             return;
         }
@@ -584,6 +584,12 @@ impl<R: Ord + Clone> Guarantees<R> {
     pub fn meet(&self, other: &Self) -> Self {
         if self.impossible || other.impossible {
             return Self::impossible();
+        }
+        if self.is_empty() {
+            return other.clone();
+        }
+        if other.is_empty() {
+            return self.clone();
         }
         let mut met = self.clone();
         for (reference, evaluation) in &other.references {
@@ -899,11 +905,11 @@ fn isolate<R: Ord + Clone, V: Clone>(
 
 #[cfg(test)]
 mod tests {
-    use sql_values::postgres::{IntegerType, PgValue};
+    use sql_values::postgres::{BuiltinType, PgValue};
     use sqlparser::ast::{Expr, Ident};
 
     use super::*;
-    use crate::{ScalarType, TextRules, Values};
+    use crate::{Type, Values};
 
     fn ref_subject(name: &str) -> Subject<String> {
         Subject::Reference(name.to_string())
@@ -919,7 +925,10 @@ mod tests {
     }
 
     fn int4_known(value: i64) -> Evaluation {
-        Evaluation::known(PgValue::Integer(value), ScalarType::Integer(IntegerType::Integer))
+        Evaluation::<core::convert::Infallible>::known(
+            PgValue::Integer(value),
+            Some(Type::Builtin(BuiltinType::Integer)),
+        )
     }
 
     #[test]
@@ -953,8 +962,8 @@ mod tests {
 
     /// Any integer, `NULL` too when `null` holds.
     fn integer(null: bool) -> Evaluation {
-        Evaluation::new(
-            ScalarType::Integer(IntegerType::Integer),
+        Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Integer)),
             null,
             false,
             Values::Unlisted(crate::Unlisted::any()),
@@ -1472,9 +1481,9 @@ mod tests {
         guarantees.restrict(ref_subject("x"), int4_known(1));
         guarantees.restrict(
             written("f"),
-            Evaluation::known(
+            Evaluation::<core::convert::Infallible>::known(
                 PgValue::Text(alloc::string::String::from("a")),
-                ScalarType::Text(TextRules::DEFAULT),
+                Some(Type::Builtin(BuiltinType::Text)),
             ),
         );
         assert_eq!(guarantees.reference(&"x".to_string()), Some(&int4_known(1)));
@@ -1482,9 +1491,9 @@ mod tests {
         assert_eq!(guarantees.get(&Subject::Reference("x".to_string())), Some(&int4_known(1)));
         assert_eq!(
             guarantees.expression(&Expr::Identifier(Ident::new("f")), &[]),
-            Some(&Evaluation::known(
+            Some(&Evaluation::<core::convert::Infallible>::known(
                 PgValue::Text(alloc::string::String::from("a")),
-                ScalarType::Text(TextRules::DEFAULT)
+                Some(Type::Builtin(BuiltinType::Text))
             ))
         );
         assert_eq!(guarantees.expression(&Expr::Identifier(Ident::new("g")), &[]), None);
@@ -1510,14 +1519,14 @@ mod tests {
         assert!(guarantees.is_impossible());
         // A `NULL`-able subject survives the same meet, left with no value
         let mut guarantees = Guarantees::<String>::new();
-        let nullable = Evaluation::new(
-            ScalarType::Integer(IntegerType::Integer),
+        let nullable = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Integer)),
             true,
             false,
             Values::Listed(alloc::collections::BTreeSet::from([PgValue::Integer(1)])),
         );
-        let other = Evaluation::new(
-            ScalarType::Integer(IntegerType::Integer),
+        let other = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Integer)),
             true,
             false,
             Values::Listed(alloc::collections::BTreeSet::from([PgValue::Integer(2)])),
@@ -1549,6 +1558,8 @@ mod tests {
         // An impossible side meets to impossible
         assert!(left.meet(&Guarantees::impossible()).is_impossible());
         assert!(Guarantees::<String>::impossible().meet(&left).is_impossible());
+        assert_eq!(Guarantees::new().meet(&right), right);
+        assert_eq!(right.meet(&Guarantees::new()), right);
     }
 
     #[test]
@@ -1574,5 +1585,38 @@ mod tests {
         other.restrict(ref_subject("y"), int4_known(7));
         assert_eq!(Guarantees::<String>::impossible().join(&other), other);
         assert_eq!(left.join(&Guarantees::impossible()), left);
+    }
+    #[test]
+    fn restrictions_meets_and_joins_keep_catalog_identity() {
+        let subject = Subject::Reference("column");
+        let identity = Type::Catalog(41_u32);
+        let first = Evaluation::known(PgValue::Integer(1), identity.clone());
+        let second = Evaluation::known(PgValue::Integer(2), identity.clone());
+        let mut left = Guarantees::new();
+        left.restrict(subject.clone(), first.clone().join(&second));
+        let mut right = Guarantees::new();
+        right.restrict(subject.clone(), first);
+        for guarantees in [left.meet(&right), left.join(&right)] {
+            assert_eq!(guarantees.get(&subject).unwrap().ty(), Some(&identity));
+        }
+        left.restrict(subject.clone(), second);
+        assert_eq!(left.get(&subject).unwrap().ty(), Some(&identity));
+        assert_eq!(left.get(&subject).unwrap().constant(), Some(&PgValue::Integer(2)));
+    }
+
+    #[test]
+    fn joining_distinct_catalog_identities_does_not_conflate_them() {
+        let subject = Subject::Reference("column");
+        let mut left = Guarantees::new();
+        left.restrict(
+            subject.clone(),
+            Evaluation::known(PgValue::Integer(1), Type::Catalog(41_u32)),
+        );
+        let mut right = Guarantees::new();
+        right.restrict(
+            subject.clone(),
+            Evaluation::known(PgValue::Integer(1), Type::Catalog(42_u32)),
+        );
+        assert_eq!(left.join(&right).get(&subject).unwrap().ty(), None);
     }
 }

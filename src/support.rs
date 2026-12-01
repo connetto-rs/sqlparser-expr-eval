@@ -3,7 +3,7 @@
 use alloc::{collections::BTreeSet, string::String, vec::Vec};
 use core::ops::{Bound, ControlFlow};
 
-use sql_values::postgres::{PgArray, PgNumeric, PgValue};
+use sql_values::postgres::{BuiltinType, PgArray, PgNumeric, PgValue};
 use sqlparser::ast::{
     BinaryOperator, CastKind, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList,
     FunctionArguments, InTarget, ObjectName, Query, SetExpr, Statement, TableFactor,
@@ -16,8 +16,23 @@ use super::{
     domain::{Evaluation, Interval, Outcomes, Values},
     forward::DEPTH_LIMIT,
     guarantees::Subject,
-    scalar::ScalarType,
+    scalar::{ScalarType, Type},
 };
+
+/// The numeric literal and sign under a chain of minuses.
+pub(crate) fn signed_number(expression: &Expr, mut negated: bool) -> Option<(&str, bool)> {
+    let mut node = unnest(expression);
+    while let Expr::UnaryOp { op: sqlparser::ast::UnaryOperator::Minus, expr } = node {
+        negated = !negated;
+        node = unnest(expr);
+    }
+    match node {
+        Expr::Value(ValueWithSpan { value: Value::Number(number, _), .. }) => {
+            Some((number, negated))
+        }
+        _ => None,
+    }
+}
 
 /// Whether the expression is one the context could resolve: an identifier, a
 /// compound identifier or a positional parameter.
@@ -33,10 +48,10 @@ pub(crate) fn is_reference(expression: &Expr) -> bool {
 
 /// Resolves `expression` through the context when it is a reference,
 /// `None` otherwise.
-pub(crate) fn resolve_reference<C: Context>(
-    context: &mut C,
+pub(crate) fn resolve_reference<Reference, Handle, Error>(
+    context: &mut impl Context<Reference = Reference, Type = Handle, Error = Error>,
     expression: &Expr,
-) -> Result<Option<Resolved<C::Reference>>, C::Error> {
+) -> Result<Option<Resolved<Reference, Handle>>, Error> {
     if is_reference(expression) { context.reference(expression) } else { Ok(None) }
 }
 
@@ -99,6 +114,9 @@ fn stable_node<'a, D: EvalDialect, C: Context>(
     depth: Option<u32>,
     operands: &mut impl Extend<&'a Expr>,
 ) -> Result<bool, C::Error> {
+    if crate::resolution_effects::volatility(walk.context, node)? > Volatility::Stable {
+        return Ok(false);
+    }
     if is_reference(node) {
         // A positional parameter is no column, so a subquery never hides
         // one, and one the context leaves unbound holds one value per
@@ -119,6 +137,11 @@ fn stable_node<'a, D: EvalDialect, C: Context>(
         depth.map_or(Ok(true), |depth| stable_query(walk, subquery, depth))
     };
     Ok(match node {
+        Expr::Function(call) if walk.context.has_catalog() => {
+            let arguments = plain_arguments(call);
+            operands.extend(arguments.into_iter().flatten().filter_map(argument_expression));
+            arguments.is_some()
+        }
         Expr::Function(call)
             if simple_name(&call.name)
                 .is_some_and(|name| walk.dialect.named_call_is_immutable(&name, walk.options)) =>
@@ -312,10 +335,18 @@ pub(crate) fn fixed<C: Context>(
     // recursion.
     let mut stack = vec![expression];
     while let Some(node) = stack.pop() {
+        if crate::resolution_effects::volatility(context, node)? > most_volatile {
+            return Ok(false);
+        }
         if excluded(context, node)? {
             return Ok(false);
         }
         let fixed = match node {
+            Expr::Function(call) if context.has_catalog() => {
+                let arguments = plain_arguments(call);
+                stack.extend(arguments.into_iter().flatten().filter_map(argument_expression));
+                arguments.is_some()
+            }
             Expr::Function(call) => {
                 push_call_arguments(context, &mut stack, call, |callee| {
                     callee.volatility <= most_volatile
@@ -389,7 +420,7 @@ fn push_call_arguments<'a, C: Context>(
     context: &mut C,
     stack: &mut impl Extend<&'a Expr>,
     call: &'a Function,
-    admits: impl Fn(&Callee) -> bool,
+    admits: impl Fn(&Callee<C::Type>) -> bool,
 ) -> Result<bool, C::Error> {
     let Some(arguments) = plain_arguments(call) else {
         return Ok(false);
@@ -406,7 +437,7 @@ fn push_call_arguments<'a, C: Context>(
 /// The arguments of `call` when it is a plain call, one with no window,
 /// filter, ordered set, parameters, `DISTINCT` or argument clause, whose
 /// every argument is an expression.
-fn plain_arguments(call: &Function) -> Option<&[FunctionArg]> {
+pub(crate) fn plain_arguments(call: &Function) -> Option<&[FunctionArg]> {
     let arguments = match &call.args {
         FunctionArguments::None => &[][..],
         FunctionArguments::List(list)
@@ -559,7 +590,11 @@ pub(crate) fn and_or_terms<'a>(
 /// The evaluation narrowed to the values and the `NULL` possibility that
 /// `outcomes` allow, as a condition restricted to them.
 #[must_use]
-pub(crate) fn prune(evaluation: &Evaluation, outcomes: Outcomes) -> Evaluation {
+pub(crate) fn prune<C: Context>(
+    evaluation: &Evaluation<C::Type>,
+    outcomes: Outcomes,
+    context: &C,
+) -> Evaluation<C::Type> {
     let values = match evaluation.values() {
         Values::Listed(listed) => {
             let kept: BTreeSet<PgValue> = listed
@@ -579,12 +614,15 @@ pub(crate) fn prune(evaluation: &Evaluation, outcomes: Outcomes) -> Evaluation {
         // keeps its exclusions.
         Values::Unlisted(_) => evaluation.values().clone(),
     };
-    Evaluation::new(
-        evaluation.ty().clone(),
+    let mut pruned = Evaluation::new(
+        evaluation.ty().cloned(),
         evaluation.may_be_null() && outcomes.null,
         evaluation.may_raise(),
         values,
     )
+    .with_collation(evaluation.collation());
+    pruned.normalise(context);
+    pruned
 }
 
 /// The outcomes of `left AND right`, three-valued.
@@ -764,7 +802,11 @@ pub(crate) fn filter_listed_by_interval(
 
 /// Whether two value sets could hold a common value on one row.
 #[must_use]
-pub(crate) fn values_share(left: &Evaluation, right: &Evaluation) -> bool {
+pub(crate) fn values_share<C: Context>(
+    left: &Evaluation<C::Type>,
+    right: &Evaluation<C::Type>,
+    context: &C,
+) -> bool {
     match (left.values(), right.values()) {
         (Values::Listed(l), Values::Listed(r)) => {
             if l.is_empty() || r.is_empty() {
@@ -779,9 +821,9 @@ pub(crate) fn values_share(left: &Evaluation, right: &Evaluation) -> bool {
             l.iter().any(|value| u.admits(value))
         }
         (Values::Unlisted(l), Values::Unlisted(r)) => {
-            if left.ty().is_number() && right.ty().is_number() {
+            if left.scalar(context).is_number() && right.scalar(context).is_number() {
                 !intervals_disjoint(&l.numbers, &r.numbers)
-            } else if left.ty().is_text() && right.ty().is_text() {
+            } else if left.scalar(context).is_text() && right.scalar(context).is_text() {
                 !l.length.is_empty() && !r.length.is_empty()
             } else {
                 !left.values().is_empty() && !right.values().is_empty()
@@ -800,18 +842,27 @@ pub(crate) fn could_be_boolean(ty: &ScalarType) -> bool {
 /// `boolean` input, and a value of another type as any `boolean` an engine
 /// may coerce it to, or a raise.
 #[must_use]
-pub(crate) fn as_condition(evaluation: Evaluation) -> Evaluation {
-    match evaluation.ty() {
+pub(crate) fn as_condition<C: Context>(
+    evaluation: Evaluation<C::Type>,
+    context: &C,
+) -> Evaluation<C::Type> {
+    match evaluation.scalar(context) {
         ScalarType::Boolean | ScalarType::Unknown => evaluation,
-        _ if evaluation.is_impossible() => Evaluation::impossible(ScalarType::Boolean),
+        _ if evaluation.is_impossible() => {
+            Evaluation::impossible(Type::Builtin(BuiltinType::Boolean))
+        }
         ScalarType::UnknownLiteral => {
-            crate::forward::fold::reinterpret_unknown(evaluation, &ScalarType::Boolean)
+            crate::forward::fold::reinterpret_unknown(
+                evaluation,
+                Some(&Type::Builtin(BuiltinType::Boolean)),
+                context,
+            )
         }
         // No engine reads an array as a condition.
-        ScalarType::Array(_) => Evaluation::raising(ScalarType::Boolean),
+        ScalarType::Array => Evaluation::raising(Type::Builtin(BuiltinType::Boolean)),
         _ => {
             Evaluation::new(
-                ScalarType::Boolean,
+                Type::Builtin(BuiltinType::Boolean),
                 evaluation.may_be_null(),
                 true,
                 Values::Unlisted(crate::domain::Unlisted::any()),
@@ -823,8 +874,8 @@ pub(crate) fn as_condition(evaluation: Evaluation) -> Evaluation {
 /// Whether an engine may refuse a unary sign over `evaluation`, as over a
 /// non-number type or an untyped `NULL`.
 #[must_use]
-pub(crate) fn sign_may_raise(evaluation: &Evaluation) -> bool {
-    let ty = evaluation.ty();
+pub(crate) fn sign_may_raise<C: Context>(evaluation: &Evaluation<C::Type>, context: &C) -> bool {
+    let ty = evaluation.scalar(context);
     let untyped_null = evaluation.is_untyped_null();
     untyped_null || !(ty.is_number() || matches!(ty, ScalarType::Float | ScalarType::Unknown))
 }
@@ -847,7 +898,7 @@ mod tests {
     use alloc::collections::BTreeSet;
     use core::ops::Bound;
 
-    use sql_values::postgres::{IntegerType, PgNumeric, PgValue};
+    use sql_values::postgres::{BuiltinType, PgNumeric, PgValue};
     use sqlparser::{
         ast::{Expr, Function},
         dialect::{GenericDialect, PostgreSqlDialect},
@@ -855,14 +906,14 @@ mod tests {
 
     use super::{
         and_outcomes, intervals_disjoint, is_reference, not_outcomes, number_bounds, or_outcomes,
-        prune, unnest, values_share,
+        unnest,
     };
     use crate::{
         PostgreSqlOptions,
         context::{Callee, CalleeKind, Context, NullInput, NullResult, Resolved, Volatility},
         domain::{Evaluation, Interval, Outcomes, Unlisted, Values},
         guarantees::Subject,
-        scalar::{ScalarType, TextRules},
+        scalar::Type,
         test_context::{ColumnContext, parse, strict_callee},
     };
 
@@ -879,6 +930,11 @@ mod tests {
 
     impl Context for FailingCallees {
         type Reference = String;
+        type Type = core::convert::Infallible;
+        type Operator = core::convert::Infallible;
+        type Function = core::convert::Infallible;
+        type Cast = core::convert::Infallible;
+        type OperatorFamily = core::convert::Infallible;
         type Error = String;
 
         fn reference(
@@ -900,7 +956,7 @@ mod tests {
             null_result: NullResult::AnyInput,
             volatility: Volatility::Volatile,
             kind: CalleeKind::Normal,
-            returns: ScalarType::Float,
+            returns: Some(Type::Builtin(BuiltinType::DoublePrecision)),
             returns_set: false,
             error: false,
             inlinable: false,
@@ -908,7 +964,15 @@ mod tests {
         }
     }
 
-    fn listed(ty: ScalarType, values: &[PgValue]) -> Evaluation {
+    fn prune(evaluation: &Evaluation, outcomes: Outcomes) -> Evaluation {
+        super::prune(evaluation, outcomes, &ColumnContext::new())
+    }
+
+    fn values_share(left: &Evaluation, right: &Evaluation) -> bool {
+        super::values_share(left, right, &ColumnContext::new())
+    }
+
+    fn listed(ty: Type, values: &[PgValue]) -> Evaluation {
         Evaluation::new(ty, false, false, Values::Listed(values.iter().cloned().collect()))
     }
 
@@ -918,7 +982,7 @@ mod tests {
 
     #[test]
     fn a_reference_subject_comes_from_the_context() {
-        let int4 = ScalarType::Integer(IntegerType::Integer);
+        let int4 = Type::Builtin(BuiltinType::Integer);
         let mut context =
             ColumnContext::new().with_column("x", Evaluation::known(PgValue::Integer(1), int4));
         assert!(matches!(
@@ -936,7 +1000,7 @@ mod tests {
 
     #[test]
     fn a_stable_expression_is_a_subject_holding_the_columns_it_reads() {
-        let text = ScalarType::Text(TextRules::DEFAULT);
+        let text = Type::Builtin(BuiltinType::Text);
         let mut context = ColumnContext::new().with_callee("upper", strict_callee(text.clone()));
         // a call of a stable function over constants reads no column
         assert!(matches!(
@@ -976,7 +1040,7 @@ mod tests {
 
     #[test]
     fn every_constant_form_is_a_subject_and_others_are_not() {
-        let text = ScalarType::Text(TextRules::DEFAULT);
+        let text = Type::Builtin(BuiltinType::Text);
         let mut context = ColumnContext::new()
             .with_callee("upper", strict_callee(text.clone()))
             .with_callee("now", strict_callee(text));
@@ -1034,7 +1098,7 @@ mod tests {
 
     #[test]
     fn a_call_the_dialect_folds_by_name_is_a_subject_over_stable_arguments() {
-        let text = ScalarType::Text(TextRules::DEFAULT);
+        let text = Type::Builtin(BuiltinType::Text);
         let mut context = ColumnContext::new().with_callee("upper", strict_callee(text));
         for sql in [
             "NULLIF(upper('a'), '')",
@@ -1079,7 +1143,7 @@ mod tests {
     #[test]
     fn prune_keeps_only_the_admitted_values() {
         let boolean = Evaluation::new(
-            ScalarType::Boolean,
+            Type::Builtin(BuiltinType::Boolean),
             true,
             false,
             Values::Listed(BTreeSet::from([PgValue::Boolean(false), PgValue::Boolean(true)])),
@@ -1092,7 +1156,7 @@ mod tests {
         assert!(!pruned.may_be_null());
         // a non-boolean listed set keeps its members and only the null
         // possibility is restricted
-        let int4 = ScalarType::Integer(IntegerType::Integer);
+        let int4 = Type::Builtin(BuiltinType::Integer);
         let numbers = Evaluation::new(
             int4,
             true,
@@ -1103,8 +1167,12 @@ mod tests {
         assert_eq!(pruned.values(), &Values::Listed(integers(&[1, 2]).into_iter().collect()));
         assert!(pruned.may_be_null());
         // an unlisted set keeps its exclusions
-        let unlisted =
-            Evaluation::new(ScalarType::Numeric, true, false, Values::Unlisted(Unlisted::any()));
+        let unlisted = Evaluation::new(
+            Type::Builtin(BuiltinType::Numeric(None)),
+            true,
+            false,
+            Values::Unlisted(Unlisted::any()),
+        );
         let pruned = prune(&unlisted, Outcomes::NULL);
         assert!(matches!(pruned.values(), Values::Unlisted(_)));
         assert!(pruned.may_be_null());
@@ -1180,7 +1248,7 @@ mod tests {
 
     #[test]
     fn values_share_matches_the_common_value() {
-        let int4 = ScalarType::Integer(IntegerType::Integer);
+        let int4 = Type::Builtin(BuiltinType::Integer);
         assert!(values_share(
             &listed(int4.clone(), &integers(&[1, 2])),
             &listed(int4.clone(), &integers(&[2, 3]))
@@ -1200,14 +1268,14 @@ mod tests {
             }
         };
         let unlisted = Evaluation::new(
-            ScalarType::Numeric,
+            Type::Builtin(BuiltinType::Numeric(None)),
             false,
             false,
             Values::Unlisted(Unlisted { numbers: interval(2, 3), ..Unlisted::any() }),
         );
         assert!(values_share(&listed(int4.clone(), &integers(&[1, 2])), &unlisted));
         let excluded = Evaluation::new(
-            ScalarType::Numeric,
+            Type::Builtin(BuiltinType::Numeric(None)),
             false,
             false,
             Values::Unlisted(Unlisted {
@@ -1222,7 +1290,7 @@ mod tests {
         // two unlisted number sets share a value when their intervals meet
         let number = |low: i64, high: i64| {
             Evaluation::new(
-                ScalarType::Numeric,
+                Type::Builtin(BuiltinType::Numeric(None)),
                 false,
                 false,
                 Values::Unlisted(Unlisted { numbers: interval(low, high), ..Unlisted::any() }),
@@ -1231,7 +1299,7 @@ mod tests {
         assert!(values_share(&number(1, 3), &number(3, 5)));
         assert!(!values_share(&number(1, 2), &number(3, 5)));
         // two unlisted text sets share a value when both may hold some text
-        let text = ScalarType::Text(TextRules::DEFAULT);
+        let text = Type::Builtin(BuiltinType::Text);
         let text_set =
             Evaluation::new(text.clone(), false, false, Values::Unlisted(Unlisted::any()));
         let empty_text = Evaluation::new(
@@ -1246,10 +1314,14 @@ mod tests {
         assert!(values_share(&text_set, &text_set));
         assert!(!values_share(&text_set, &empty_text));
         // two unlisted date sets share a value when neither is empty
-        let date =
-            Evaluation::new(ScalarType::Date, false, false, Values::Unlisted(Unlisted::any()));
+        let date = Evaluation::new(
+            Type::Builtin(BuiltinType::Date),
+            false,
+            false,
+            Values::Unlisted(Unlisted::any()),
+        );
         assert!(values_share(&date, &date));
-        let empty_date = Evaluation::impossible(ScalarType::Date);
+        let empty_date = Evaluation::impossible(Type::Builtin(BuiltinType::Date));
         assert!(!values_share(&date, &empty_date));
     }
 
@@ -1284,17 +1356,111 @@ mod tests {
     /// A literal reads through the `boolean` input and another type stays open.
     #[test]
     fn as_condition_reads_the_literals() {
-        use crate::{domain::Evaluation, scalar::ScalarType};
-        let literal =
-            |text: &str| Evaluation::known(PgValue::Text(text.into()), ScalarType::UnknownLiteral);
-        let truth = super::as_condition(literal("t"));
+        use crate::{domain::Evaluation, scalar::Type};
+        let literal = |text: &str| {
+            Evaluation::known(PgValue::Text(text.into()), Type::Builtin(BuiltinType::Unknown))
+        };
+        let truth = super::as_condition(literal("t"), &ColumnContext::new());
         assert!(truth.may_be_true() && !truth.may_be_false() && !truth.may_raise());
-        assert!(super::as_condition(literal("a")).always_raises());
+        assert!(super::as_condition(literal("a"), &ColumnContext::new()).always_raises());
         let any = Values::Unlisted(Unlisted::any());
-        let unlisted = Evaluation::new(ScalarType::UnknownLiteral, false, false, any);
-        assert!(super::as_condition(unlisted).may_raise());
-        let impossible =
-            Evaluation::impossible(ScalarType::Integer(sql_values::postgres::IntegerType::Integer));
-        assert!(super::as_condition(impossible).is_impossible());
+        let unlisted = Evaluation::new(Type::Builtin(BuiltinType::Unknown), false, false, any);
+        assert!(super::as_condition(unlisted, &ColumnContext::new()).may_raise());
+        let impossible = Evaluation::impossible(Type::Builtin(BuiltinType::Integer));
+        assert!(super::as_condition(impossible, &ColumnContext::new()).is_impossible());
+    }
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use core::convert::Infallible;
+
+    use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+
+    use super::*;
+    use crate::{CallResolution, Coercion, PostgreSqlOptions};
+
+    struct Catalog(bool);
+
+    impl Context for Catalog {
+        type Reference = String;
+        type Type = u32;
+        type Operator = u32;
+        type Function = u32;
+        type Cast = u32;
+        type OperatorFamily = u32;
+        type Error = Infallible;
+
+        fn has_catalog(&self) -> bool {
+            self.0
+        }
+
+        fn reference(
+            &mut self,
+            expression: &Expr,
+        ) -> Result<Option<Resolved<String, u32>>, Infallible> {
+            Ok(if let Expr::Identifier(identifier) = expression {
+                Some(Resolved {
+                    reference: identifier.value.clone(),
+                    evaluation: Evaluation::unknown(Type::Builtin(BuiltinType::Integer)),
+                })
+            } else {
+                None
+            })
+        }
+
+        fn callees(&mut self, _: &Function) -> Result<Vec<Callee<u32>>, Infallible> {
+            Ok(Vec::new())
+        }
+
+        fn call_resolution(
+            &mut self,
+            _: &Expr,
+        ) -> Result<Option<CallResolution<u32, u32, u32>>, Infallible> {
+            Ok(Some(CallResolution::Coercion(Coercion {
+                target: Type::Builtin(BuiltinType::Integer),
+                steps: Vec::new(),
+            })))
+        }
+    }
+
+    #[test]
+    fn immutable_catalog_call_tracks_references_and_constant_arguments() {
+        let dialect = PostgreSqlDialect {};
+        let options = PostgreSqlOptions::default();
+        let parse =
+            |source| Parser::new(&dialect).try_with_sql(source).unwrap().parse_expr().unwrap();
+        let expression = parse("catalog_cast(column_name)");
+        assert_eq!(
+            subject(&dialect, &options, &mut Catalog(true), &expression).unwrap(),
+            Some(Subject::Expression {
+                expression: expression.clone(),
+                references: vec!["column_name".to_owned()],
+            }),
+        );
+        assert!(
+            subject(&dialect, &options, &mut Catalog(true), &parse("other.column_name"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !fixed(&mut Catalog(true), &expression, Volatility::Immutable, |_, _| Ok(false))
+                .unwrap()
+        );
+        assert!(
+            fixed(&mut Catalog(true), &parse("catalog_cast(7)"), Volatility::Immutable, |_, _| {
+                Ok(false)
+            })
+            .unwrap()
+        );
+        assert!(
+            !fixed(
+                &mut Catalog(false),
+                &parse("catalog_cast(7)"),
+                Volatility::Immutable,
+                |_, _| Ok(false)
+            )
+            .unwrap()
+        );
     }
 }

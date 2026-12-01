@@ -1,0 +1,532 @@
+//! Evaluation with catalog plans and incomplete catalog metadata.
+#![cfg(test)]
+
+use core::convert::Infallible;
+
+use sql_values::postgres::{BuiltinType, PgValue};
+use sqlparser::{
+    ast::{BinaryOperator, Expr, Function, UnaryOperator},
+    dialect::PostgreSqlDialect,
+    parser::Parser,
+};
+use sqlparser_expr_eval::*;
+
+#[derive(Default)]
+struct Catalog {
+    operator: Option<OperatorDescription<u32, u32, Infallible, u32>>,
+    common: Option<CommonType<u32, u32>>,
+    call: Option<CallResolution<u32, u32, u32>>,
+    callee: Option<Callee<u32>>,
+    quantified: Option<QuantifiedCoercions<u32, u32, u32>>,
+    pattern: Option<PatternCoercions<u32, u32, u32, u32>>,
+    membership: Option<MembershipCoercions<u32, u32, u32>>,
+    override_root: bool,
+    convert_root: bool,
+}
+
+impl Context for Catalog {
+    type Reference = String;
+    type Type = u32;
+    type Operator = u32;
+    type Function = u32;
+    type Cast = u32;
+    type OperatorFamily = Infallible;
+    type Error = Infallible;
+
+    fn reference(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<Resolved<String, u32>>, Infallible> {
+        Ok(if let Expr::Identifier(identifier) = expression {
+            Some(Resolved {
+                reference: identifier.value.clone(),
+                evaluation: if identifier.value == "two" {
+                    Evaluation::known(PgValue::Integer(2), Type::Builtin(BuiltinType::Integer))
+                } else {
+                    Evaluation::unknown(Type::Builtin(BuiltinType::Integer)).with_error(false)
+                },
+            })
+        } else {
+            None
+        })
+    }
+
+    fn callees(&mut self, _: &Function) -> Result<Vec<Callee<u32>>, Infallible> {
+        Ok(Vec::new())
+    }
+    fn has_catalog(&self) -> bool {
+        true
+    }
+    fn expression(&mut self, expression: &Expr) -> Result<Option<Evaluation<u32>>, Infallible> {
+        Ok((self.override_root
+            && matches!(expression, Expr::BinaryOp { op: BinaryOperator::And, .. }))
+        .then(|| Evaluation::condition(Outcomes::FALSE, false)))
+    }
+    fn root_conversion(&mut self, _: &Expr) -> Result<Option<Coercion<u32, u32>>, Infallible> {
+        Ok(self.convert_root.then(|| conversion(BuiltinType::Boolean)))
+    }
+    fn operator_coercions(
+        &mut self,
+        _: &Expr,
+    ) -> Result<Option<OperatorCoercions<u32, u32, u32>>, Infallible> {
+        Ok(Some(comparison()))
+    }
+    fn operator(
+        &mut self,
+        _: &u32,
+    ) -> Result<Option<OperatorDescription<u32, u32, Infallible, u32>>, Infallible> {
+        Ok(self.operator.clone())
+    }
+    fn common_type(
+        &mut self,
+        _: CommonTypeKind,
+        _: &[&Expr],
+    ) -> Result<Option<CommonType<u32, u32>>, Infallible> {
+        Ok(self.common.clone())
+    }
+    fn call_resolution(
+        &mut self,
+        _: &Expr,
+    ) -> Result<Option<CallResolution<u32, u32, u32>>, Infallible> {
+        Ok(self.call.clone())
+    }
+    fn function(&mut self, _: &u32) -> Result<Option<Callee<u32>>, Infallible> {
+        Ok(self.callee.clone())
+    }
+    fn quantified_coercions(
+        &mut self,
+        _: &Expr,
+    ) -> Result<Option<QuantifiedCoercions<u32, u32, u32>>, Infallible> {
+        Ok(self.quantified.clone())
+    }
+    fn pattern_coercions(
+        &mut self,
+        _: &Expr,
+    ) -> Result<Option<PatternCoercions<u32, u32, u32, u32>>, Infallible> {
+        Ok(self.pattern.clone())
+    }
+    fn membership_coercions(
+        &mut self,
+        _: &Expr,
+    ) -> Result<Option<MembershipCoercions<u32, u32, u32>>, Infallible> {
+        Ok(self.membership.clone())
+    }
+}
+
+/// Parses one PostgreSQL expression.
+fn expression(source: &str) -> Expr {
+    Parser::new(&PostgreSqlDialect {})
+        .try_with_sql(source)
+        .expect("SQL tokenizes")
+        .parse_expr()
+        .expect("expression parses")
+}
+
+/// Evaluates an expression against the supplied catalog.
+fn reading(source: &str, catalog: &mut Catalog) -> Evaluation<u32> {
+    evaluate(
+        &expression(source),
+        &PostgreSqlDialect {},
+        &PostgreSqlOptions::default(),
+        catalog,
+        &Guarantees::new(),
+    )
+    .expect("infallible catalog")
+}
+
+/// Builds a literal conversion to a builtin type.
+fn conversion(target: BuiltinType) -> Coercion<u32, u32> {
+    Coercion {
+        target: Type::Builtin(target),
+        steps: vec![CoercionStep::LiteralInput { type_name: Type::Builtin(target) }],
+    }
+}
+
+/// Selects the catalog's comparison operator.
+fn comparison() -> OperatorCoercions<u32, u32, u32> {
+    OperatorCoercions { operator: 1, left: None, right: None }
+}
+
+/// Supplies a common type for a fixed number of inputs.
+fn common(target: BuiltinType, count: usize) -> CommonType<u32, u32> {
+    CommonType {
+        target: Type::Builtin(target),
+        inputs: (0..count).map(|_| conversion(target)).collect(),
+    }
+}
+
+/// Describes a strict catalog function.
+fn callee(builtin: Option<Builtin>, returns: BuiltinType) -> Callee<u32> {
+    Callee::new(
+        builtin,
+        NullInput::Strict,
+        NullResult::OnlyOnNullInput,
+        Volatility::Immutable,
+        CalleeKind::Normal,
+        Type::Builtin(returns),
+        false,
+        true,
+        false,
+        1,
+    )
+}
+
+/// Supplies a catalog operator description.
+fn operator(
+    builtin: BinaryOperator,
+    returns: BuiltinType,
+) -> OperatorDescription<u32, u32, Infallible, u32> {
+    OperatorDescription::builtin(builtin, Type::Builtin(returns))
+}
+
+#[test]
+fn unary_catalog_semantics() {
+    let mut catalog = Catalog::default();
+    assert!(reading("-two", &mut catalog).constant().is_none());
+    for (unary, expected) in [(UnaryOperator::Plus, 2), (UnaryOperator::Minus, -2)] {
+        let mut description = operator(BinaryOperator::Plus, BuiltinType::Integer);
+        description.unary = Some(unary);
+        catalog.operator = Some(description);
+        assert_eq!(reading("-two", &mut catalog).constant(), Some(&PgValue::Integer(expected)));
+    }
+    let mut description = operator(BinaryOperator::Plus, BuiltinType::Integer);
+    description.builtin = None;
+    description.function = Some(1);
+    catalog.operator = Some(description.clone());
+    catalog.callee = Some(callee(Some(Builtin::Length), BuiltinType::Integer));
+    assert_eq!(reading("-'abcd'", &mut catalog).constant(), Some(&PgValue::Integer(4)));
+    catalog.callee = None;
+    assert!(reading("-two", &mut catalog).may_raise());
+    description.function = None;
+    catalog.operator = Some(description);
+    assert_eq!(reading("-two", &mut catalog).ty(), Some(&Type::Builtin(BuiltinType::Integer)));
+}
+
+#[test]
+fn binary_catalog_semantics() {
+    let mut catalog = Catalog::default();
+    assert!(reading("1 + 2", &mut catalog).constant().is_none());
+    catalog.operator = Some(operator(BinaryOperator::StringConcat, BuiltinType::Text));
+    assert_eq!(
+        reading("'ab' || 'cd'", &mut catalog).constant(),
+        Some(&PgValue::Text("abcd".into()))
+    );
+    assert_eq!(reading("1 || 2", &mut catalog).constant(), Some(&PgValue::Text("12".into())));
+    catalog.operator = Some(operator(BinaryOperator::BitwiseAnd, BuiltinType::Integer));
+    assert!(reading("1 & 2", &mut catalog).constant().is_none());
+    let mut description = operator(BinaryOperator::Plus, BuiltinType::Integer);
+    description.builtin = None;
+    catalog.operator = Some(description);
+    assert!(reading("1 + 2", &mut catalog).may_raise());
+}
+
+#[test]
+fn common_plans_handle_nulls_unknowns_and_errors() {
+    let mut catalog =
+        Catalog { common: Some(common(BuiltinType::Integer, 2)), ..Catalog::default() };
+    assert!(reading("COALESCE(1)", &mut catalog).constant().is_none());
+    assert!(reading("COALESCE(DISTINCT 1, 2)", &mut catalog).constant().is_none());
+    assert_eq!(
+        reading("ARRAY[1, NULL]", &mut catalog).constant(),
+        Some(&PgValue::Array(sql_values::postgres::PgArray::new(vec![
+            Some(PgValue::Integer(1)),
+            None
+        ])))
+    );
+    assert!(reading("ARRAY[1, 'bad']", &mut catalog).always_raises());
+    let unknown = reading("ARRAY[1, unknown_value]", &mut catalog);
+    assert!(!unknown.may_be_null());
+    assert!(unknown.constant().is_none());
+    catalog.common = Some(common(BuiltinType::Text, 2));
+    let greatest = reading("GREATEST('a', 'z')", &mut catalog);
+    assert_eq!(greatest.ty(), Some(&Type::Builtin(BuiltinType::Text)));
+    assert!(greatest.constant().is_none());
+    catalog.common = Some(common(BuiltinType::Integer, 1));
+    assert!(reading("CASE WHEN false THEN 1 END", &mut catalog).is_always_null());
+    assert_eq!(
+        reading("CASE WHEN true THEN 1 END", &mut catalog).constant(),
+        Some(&PgValue::Integer(1))
+    );
+}
+
+#[test]
+fn malformed_calls_do_not_invent_values() {
+    let mut catalog = Catalog::default();
+    for source in ["NULLIF(1)", "NULLIF(*, 1)", "f(1) FILTER (WHERE true)"] {
+        assert!(reading(source, &mut catalog).constant().is_none(), "{source}");
+    }
+    catalog.call = Some(CallResolution::Coercion(conversion(BuiltinType::Integer)));
+    for source in ["f(1, 2)", "f(*)"] {
+        assert!(reading(source, &mut catalog).may_raise(), "{source}");
+    }
+    catalog.call = Some(CallResolution::Function(CallCoercions {
+        function: 1,
+        arguments: vec![None],
+        parameters: None,
+    }));
+    assert!(reading("f(1)", &mut catalog).constant().is_none());
+    catalog.callee = Some(callee(Some(Builtin::Length), BuiltinType::Integer));
+    for source in ["f(1, 2)", "f(*)"] {
+        assert!(reading(source, &mut catalog).may_raise(), "{source}");
+    }
+    catalog.call = Some(CallResolution::Function(CallCoercions {
+        function: 1,
+        arguments: vec![None],
+        parameters: Some(vec![CallArgument::Written(2)]),
+    }));
+    assert!(reading("f('text')", &mut catalog).constant().is_none());
+}
+
+#[test]
+fn subquery_function_arguments_are_not_treated_as_scalar_arguments() {
+    let mut call = expression("f()");
+    let Expr::Function(function) = &mut call else { panic!("function expression") };
+    let Expr::Subquery(query) = expression("(SELECT 1)") else { panic!("subquery expression") };
+    function.args = sqlparser::ast::FunctionArguments::Subquery(query);
+    let result = evaluate(
+        &call,
+        &PostgreSqlDialect {},
+        &PostgreSqlOptions::default(),
+        &mut Catalog::default(),
+        &Guarantees::new(),
+    )
+    .expect("infallible catalog");
+    assert!(result.constant().is_none());
+    assert!(result.may_be_null());
+    assert!(result.may_raise());
+}
+
+#[test]
+fn quantified_constructor_plans_apply_element_conversions() {
+    let mut catalog = Catalog {
+        operator: Some(operator(BinaryOperator::Eq, BuiltinType::Boolean)),
+        ..Catalog::default()
+    };
+    for (source, elements, expected) in [
+        (
+            "2 = ANY(ARRAY['2', NULL])",
+            QuantifiedElements::Constructor(vec![
+                Some(conversion(BuiltinType::Integer)),
+                Some(conversion(BuiltinType::Integer)),
+            ]),
+            Outcomes::TRUE,
+        ),
+        (
+            "2 = ALL(ARRAY['2', NULL]::integer[])",
+            QuantifiedElements::PushedCast(vec![
+                Some(conversion(BuiltinType::Integer)),
+                Some(conversion(BuiltinType::Integer)),
+            ]),
+            Outcomes::NULL,
+        ),
+    ] {
+        catalog.quantified =
+            Some(QuantifiedCoercions::Scalar { comparison: comparison(), elements, array: None });
+        assert_eq!(reading(source, &mut catalog).outcomes(), expected, "{source}");
+    }
+    for (source, elements) in [
+        ("2 = ANY(ARRAY[2])", QuantifiedElements::PushedCast(vec![None])),
+        ("2 = ANY(2)", QuantifiedElements::Constructor(vec![None])),
+        ("2 = ANY(ARRAY[2])", QuantifiedElements::Constructor(vec![])),
+        ("2 = ANY(ARRAY[unknown_value])", QuantifiedElements::Constructor(vec![None])),
+        ("2 = ANY(2)", QuantifiedElements::Whole),
+    ] {
+        catalog.quantified =
+            Some(QuantifiedCoercions::Scalar { comparison: comparison(), elements, array: None });
+        assert!(reading(source, &mut catalog).constant().is_none(), "{source}");
+    }
+}
+
+#[test]
+fn row_quantified_requires_matching_row_shape() {
+    let mut catalog = Catalog {
+        quantified: Some(QuantifiedCoercions::Row(vec![Some(comparison()), Some(comparison())])),
+        ..Catalog::default()
+    };
+    for source in ["1 = ANY(ARRAY[1])", "1 = ANY(SELECT 1, 2)", "ROW(1) = ANY(SELECT 1, 2)"] {
+        assert!(reading(source, &mut catalog).constant().is_none(), "{source}");
+    }
+    catalog.quantified = None;
+    assert!(reading("1 IN (SELECT 1)", &mut catalog).constant().is_none());
+}
+
+#[test]
+fn pattern_plans_preserve_null_and_function_results() {
+    let mut catalog = Catalog {
+        pattern: Some(PatternCoercions {
+            operator: 1,
+            subject: None,
+            pattern: None,
+            escape: None,
+            escape_function: None,
+        }),
+        operator: Some(operator(BinaryOperator::Eq, BuiltinType::Boolean)),
+        ..Catalog::default()
+    };
+    assert!(reading("NULL LIKE 'a'", &mut catalog).is_always_null());
+    assert!(!reading("'a' LIKE 'a'", &mut catalog).may_be_null());
+    for source in ["'a' LIKE 'a' ESCAPE '!'", "'a' SIMILAR TO 'a'"] {
+        assert!(reading(source, &mut catalog).constant().is_none());
+    }
+    catalog.operator = None;
+    assert!(reading("'a' LIKE 'a'", &mut catalog).ty().is_none());
+    let mut description = operator(BinaryOperator::Eq, BuiltinType::Boolean);
+    description.function = Some(1);
+    catalog.operator = Some(description);
+    catalog.callee = Some(callee(None, BuiltinType::Boolean));
+    assert!(reading("NULL LIKE 'a'", &mut catalog).is_always_null());
+    catalog.pattern.as_mut().expect("pattern plan").escape_function = Some(1);
+    for source in ["NULL LIKE 'a' ESCAPE '!'", "NULL LIKE 'a'"] {
+        assert_eq!(reading(source, &mut catalog).outcomes(), Outcomes::NULL, "{source}");
+    }
+}
+
+#[test]
+fn membership_plans_use_not_equal_for_negation() {
+    let mut catalog = Catalog {
+        operator: Some(operator(BinaryOperator::NotEq, BuiltinType::Boolean)),
+        membership: Some(MembershipCoercions {
+            elements: vec![
+                MembershipElement::Comparison(comparison()),
+                MembershipElement::Comparison(comparison()),
+            ],
+            array: None,
+        }),
+        ..Catalog::default()
+    };
+    assert_eq!(reading("1 NOT IN (2, 3)", &mut catalog).outcomes(), Outcomes::TRUE);
+    catalog.membership = Some(MembershipCoercions {
+        elements: vec![MembershipElement::Array(None), MembershipElement::Array(None)],
+        array: Some(ArrayCoercions { comparison: comparison(), array: None }),
+    });
+    assert_eq!(reading("1 NOT IN (1, 3)", &mut catalog).outcomes(), Outcomes::FALSE);
+    catalog.membership.as_mut().expect("membership plan").array = None;
+    assert!(reading("1 IN (1, 3)", &mut catalog).constant().is_none());
+    assert!(reading("1 IN (1)", &mut catalog).constant().is_none());
+}
+
+#[test]
+fn chain_collection_rejects_nonchains_overrides_and_deciding_constants() {
+    let dialect = PostgreSqlDialect {};
+    let options = PostgreSqlOptions::default();
+    let mut catalog = Catalog::default();
+    for (source, override_root, convert_root) in [
+        ("1 + 2", false, false),
+        ("left_value AND right_value", true, false),
+        ("left_value AND right_value", false, true),
+        ("false AND left_value", false, false),
+    ] {
+        catalog.override_root = override_root;
+        catalog.convert_root = convert_root;
+        assert!(
+            ChainReadings::collect(
+                &expression(source),
+                &dialect,
+                &options,
+                &mut catalog,
+                &Guarantees::new(),
+                EvaluationSettings::default()
+            )
+            .expect("infallible catalog")
+            .is_none()
+        );
+    }
+}
+
+#[test]
+fn retained_chains_have_boolean_identity_and_lazy_singletons() {
+    let dialect = PostgreSqlDialect {};
+    let options = PostgreSqlOptions::default();
+    let mut catalog = Catalog::default();
+    let separate = expression("true");
+    for (source, identity) in [
+        ("left_value AND right_value", Outcomes::TRUE),
+        ("left_value OR right_value", Outcomes::FALSE),
+    ] {
+        let root = expression(source);
+        let (facts, mut readings) = ChainReadings::collect(
+            &root,
+            &dialect,
+            &options,
+            &mut catalog,
+            &Guarantees::new(),
+            EvaluationSettings::default(),
+        )
+        .expect("infallible catalog")
+        .expect("chain");
+        let debug = format!("{readings:?}");
+        assert!(!debug.contains("left_value"));
+        assert!(debug.contains("terms: 2"));
+        readings.retain(&[]);
+        assert_eq!(
+            readings
+                .evaluate(&dialect, &options, &mut catalog)
+                .expect("infallible catalog")
+                .outcomes(),
+            identity
+        );
+        let mut singleton = ChainReadings::new(
+            &[&separate],
+            true,
+            &Guarantees::new(),
+            &facts,
+            EvaluationSettings::default(),
+        );
+        assert_eq!(
+            singleton
+                .evaluate(&dialect, &options, &mut catalog)
+                .expect("infallible catalog")
+                .outcomes(),
+            Outcomes::TRUE
+        );
+    }
+}
+
+#[test]
+fn repeated_peer_readings_reuse_the_same_guarantees() {
+    let dialect = PostgreSqlDialect {};
+    let options = PostgreSqlOptions::default();
+    let mut catalog = Catalog::default();
+    let root = expression("value IS NULL OR value IS NOT NULL");
+    let (_, mut readings) = ChainReadings::collect(
+        &root,
+        &dialect,
+        &options,
+        &mut catalog,
+        &Guarantees::new(),
+        EvaluationSettings::default(),
+    )
+    .expect("infallible catalog")
+    .expect("chain");
+    let Expr::BinaryOp { left, .. } = &root else { panic!("binary expression") };
+    for _ in 0..2 {
+        assert_eq!(
+            readings
+                .read(left, Outcomes::FALSE, &dialect, &options, &mut catalog)
+                .expect("infallible catalog")
+                .expect("retained occurrence")
+                .outcomes(),
+            Outcomes::TRUE
+        );
+    }
+}
+
+#[test]
+fn generic_catalog_concatenation_keeps_the_declared_type() {
+    let mut catalog = Catalog {
+        operator: Some(operator(BinaryOperator::StringConcat, BuiltinType::Text)),
+        ..Catalog::default()
+    };
+    let result = evaluate(
+        &expression("'ab' || 'cd'"),
+        &sqlparser::dialect::GenericDialect,
+        &(),
+        &mut catalog,
+        &Guarantees::new(),
+    )
+    .expect("infallible catalog");
+    assert_eq!(result.ty(), Some(&Type::Builtin(BuiltinType::Text)));
+    assert!(result.constant().is_none());
+    assert!(result.may_be_null());
+    assert!(result.may_raise());
+}
