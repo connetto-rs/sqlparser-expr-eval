@@ -2,6 +2,7 @@
 
 use sql_values::postgres::{
     BitLength, BuiltinType, CharLength, IntervalFields, IntervalTypmod, NumericTypmod,
+    TimePrecision,
 };
 use sqlparser::ast::{
     ArrayElemTypeDef, CharacterLength, DataType, ExactNumberInfo, GeometricTypeKind, Ident,
@@ -195,13 +196,18 @@ fn character_length(
     })
 }
 
+/// The precision written as `precision`, `None` beyond the `int4` range
+/// PostgreSQL reads, and `u8::MAX` for anything above it, which every precision
+/// constructor reduces to 6.
+fn written_precision(precision: u64) -> Option<u8> {
+    i32::try_from(precision).ok()?;
+    Some(u8::try_from(precision).unwrap_or(u8::MAX))
+}
+
 #[expect(clippy::option_option, reason = "Distinguishes invalid modifiers from omitted modifiers.")]
-fn time_precision(precision: Option<u64>) -> Option<Option<u8>> {
+fn time_precision(precision: Option<u64>) -> Option<Option<TimePrecision>> {
     Some(match precision {
-        Some(precision) => {
-            i32::try_from(precision).ok()?;
-            Some(u8::try_from(precision.min(6)).ok()?)
-        }
+        Some(precision) => Some(TimePrecision::new(written_precision(precision)?)),
         None => None,
     })
 }
@@ -380,7 +386,11 @@ fn interval_type(fields: Option<IntervalFields>, precision: Option<u64>) -> Opti
     {
         return None;
     }
-    Some(BuiltinType::Interval(IntervalTypmod::new(fields, time_precision(precision)?)?))
+    let precision = match precision {
+        Some(precision) => Some(written_precision(precision)?),
+        None => None,
+    };
+    Some(BuiltinType::Interval(IntervalTypmod::new(fields, precision)?))
 }
 
 fn interval_modifier(range: i64, precision: Option<i64>) -> Option<IntervalTypmod> {
@@ -402,7 +412,7 @@ fn interval_modifier(range: i64, precision: Option<i64>) -> Option<IntervalTypmo
         _ => return None,
     };
     let precision = match precision {
-        Some(precision) => time_precision(Some(u64::try_from(precision).ok()?))?,
+        Some(precision) => Some(written_precision(u64::try_from(precision).ok()?)?),
         None => None,
     };
     IntervalTypmod::new(fields, precision)

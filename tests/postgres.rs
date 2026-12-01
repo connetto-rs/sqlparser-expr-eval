@@ -7,7 +7,9 @@ use sqlparser_expr_eval::{
     Builtin, Callee, CalleeKind, Collation, Evaluation, Guarantees, Interval, NullInput,
     NullResult, Order, Outcomes, PostgreSqlOptions, QueryEvaluation, Relation, Rows, Subject,
     TextRules, Type, Values, Volatility, evaluate, implied,
-    sql_values::postgres::{BuiltinType, IntervalTypmod, PgArray, PgNumeric, PgValue},
+    sql_values::postgres::{
+        BuiltinType, IntervalTypmod, PgArray, PgNumeric, PgValue, TimePrecision,
+    },
 };
 
 mod common;
@@ -693,6 +695,8 @@ fn comparing_two_implicit_collations_raises() {
 #[test]
 fn sql_value_functions_take_their_type_and_never_raise() {
     let name = || Type::Builtin(BuiltinType::Name);
+    let three = Some(TimePrecision::new(3));
+    let six = Some(TimePrecision::new(6));
     for (sql, ty, null) in [
         ("current_user", name(), false),
         ("CURRENT_ROLE", name(), false),
@@ -703,13 +707,14 @@ fn sql_value_functions_take_their_type_and_never_raise() {
         ("system_user", Type::Builtin(BuiltinType::Text), true),
         ("current_date", Type::Builtin(BuiltinType::Date), false),
         ("current_time", Type::Builtin(BuiltinType::TimeTz(None)), false),
-        ("current_time(3)", Type::Builtin(BuiltinType::TimeTz(Some(3))), false),
+        ("current_time(3)", Type::Builtin(BuiltinType::TimeTz(three)), false),
         ("current_timestamp", Type::Builtin(BuiltinType::TimestampTz(None)), false),
-        ("current_timestamp(3)", Type::Builtin(BuiltinType::TimestampTz(Some(3))), false),
+        ("current_timestamp(3)", Type::Builtin(BuiltinType::TimestampTz(three)), false),
         ("localtime", Type::Builtin(BuiltinType::Time(None)), false),
-        ("localtime(3)", Type::Builtin(BuiltinType::Time(Some(3))), false),
+        ("localtime(3)", Type::Builtin(BuiltinType::Time(three)), false),
+        ("localtime(7)", Type::Builtin(BuiltinType::Time(six)), false),
         ("localtimestamp", Type::Builtin(BuiltinType::Timestamp(None)), false),
-        ("localtimestamp(3)", Type::Builtin(BuiltinType::Timestamp(Some(3))), false),
+        ("localtimestamp(3)", Type::Builtin(BuiltinType::Timestamp(three)), false),
     ] {
         let evaluation = read(context(), sql);
         assert_eq!(evaluation.ty(), Some(&ty), "{sql}");

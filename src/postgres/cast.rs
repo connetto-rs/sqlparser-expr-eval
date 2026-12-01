@@ -4,7 +4,8 @@ use alloc::collections::BTreeSet;
 use core::{fmt::Debug, ops::Bound};
 
 use sql_values::postgres::{
-    BuiltinType, CastValue, CharLength, IntegerType, NumericTypmod, PgNumeric, PgValue, cast_value,
+    BuiltinType, CastValue, CharLength, IntegerType, NumericTypmod, PgNumeric, PgValue,
+    TimePrecision, cast_value,
 };
 use sqlparser::ast::{CastKind, CharacterLength, DataType, ExactNumberInfo};
 
@@ -166,7 +167,7 @@ fn element_target<C: Context>(
             if let (Some(ScalarType::Timestamp), DataType::Timestamp(Some(precision), _)) =
                 (ty.map(|ty| ty.scalar(context)), element)
             {
-                let precision = u8::try_from((*precision).min(6)).unwrap_or(6);
+                let precision = TimePrecision::new(u8::try_from(*precision).unwrap_or(u8::MAX));
                 return ElementTarget::Cast(BuiltinType::Timestamp(Some(precision)));
             }
             match scalar::cast_target(ty, context) {

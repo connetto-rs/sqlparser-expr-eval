@@ -3,7 +3,7 @@
 use alloc::{collections::BTreeSet, vec::Vec};
 use core::cmp::Ordering;
 
-use sql_values::postgres::{BuiltinType, PgValue};
+use sql_values::postgres::{BuiltinType, PgValue, TimePrecision};
 
 use crate::{
     context::Context,
@@ -96,7 +96,8 @@ pub(super) fn value_function<C: Context>(
     let precision = arguments.first().and_then(Evaluation::constant).and_then(|value| {
         match value {
             PgValue::Integer(precision) => {
-                u8::try_from(*precision).ok().filter(|precision| *precision <= 6)
+                (*precision >= 0)
+                    .then(|| TimePrecision::new(u8::try_from(*precision).unwrap_or(u8::MAX)))
             }
             _ => None,
         }
