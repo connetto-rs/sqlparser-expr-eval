@@ -211,15 +211,21 @@ pub enum QuantifiedElements<Cast, Handle> {
     PushedCast(Vec<Option<Coercion<Cast, Handle>>>),
 }
 
-/// Resolution of an `ANY` or `ALL` comparison.
+/// Resolution of a quantified comparison or subquery membership.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct QuantifiedCoercions<Operator, Cast, Handle> {
-    /// The selected comparison and its scalar operand conversions.
-    pub comparison: OperatorCoercions<Operator, Cast, Handle>,
-    /// The element conversions before array conversion.
-    pub elements: QuantifiedElements<Cast, Handle>,
-    /// The conversion of the resulting array.
-    pub array: Option<Coercion<Cast, Handle>>,
+pub enum QuantifiedCoercions<Operator, Cast, Handle> {
+    /// A scalar operand compared with array elements or a subquery column.
+    Scalar {
+        /// The selected comparison and its operand conversions.
+        comparison: OperatorCoercions<Operator, Cast, Handle>,
+        /// The element conversions before array conversion.
+        elements: QuantifiedElements<Cast, Handle>,
+        /// The conversion of the resulting array.
+        array: Option<Coercion<Cast, Handle>>,
+    },
+    /// One comparison per row field in written order, with `None` for an
+    /// unproved field.
+    Row(Vec<Option<OperatorCoercions<Operator, Cast, Handle>>>),
 }
 
 /// The catalog's interpretation of call syntax.
@@ -323,15 +329,18 @@ fn quantified_operator<C: crate::Context>(
     let Some(resolution) = context.quantified_coercions(expression)? else {
         return Ok(None);
     };
-    if !optional_preserves(context, resolution.array.as_ref())? {
+    let QuantifiedCoercions::Scalar { comparison, elements, array } = resolution else {
+        return Ok(None);
+    };
+    if !optional_preserves(context, array.as_ref())? {
         return Ok(None);
     }
-    match &resolution.elements {
+    match &elements {
         QuantifiedElements::Whole => {}
         QuantifiedElements::Constructor(conversions)
         | QuantifiedElements::PushedCast(conversions) => {
             let mut constructor = crate::support::unnest(right);
-            if matches!(resolution.elements, QuantifiedElements::PushedCast(_)) {
+            if matches!(elements, QuantifiedElements::PushedCast(_)) {
                 let Expr::Cast { expr, .. } = constructor else { return Ok(None) };
                 constructor = crate::support::unnest(expr);
             }
@@ -346,7 +355,7 @@ fn quantified_operator<C: crate::Context>(
             }
         }
     }
-    preserving_operator(context, &resolution.comparison)
+    preserving_operator(context, &comparison)
 }
 
 fn structural_narrowing_safe<C: crate::Context>(

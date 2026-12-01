@@ -290,6 +290,23 @@ pub(super) fn evaluate<D: EvalDialect, C: Context>(
         Expr::In { expr, target: InTarget::List(list), negated, .. } => {
             membership(state, expression, expr, list, *negated)
         }
+        Expr::In { expr, target: InTarget::Subquery(query), negated, .. } => {
+            let Some(crate::QuantifiedCoercions::Row(comparisons)) =
+                state.context.quantified_coercions(expression)?
+            else {
+                return Ok(None);
+            };
+            let result =
+                row_quantified(state, expr, &BinaryOperator::Eq, query, true, &comparisons)?;
+            Ok(Some(if *negated {
+                Evaluation::condition(
+                    crate::support::not_outcomes(result.outcomes()),
+                    result.may_raise(),
+                )
+            } else {
+                result
+            }))
+        }
         Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } => {
             quantified(state, expression, left, right, matches!(expression, Expr::AnyOp { .. }))
         }
@@ -493,13 +510,28 @@ fn quantified<D: EvalDialect, C: Context>(
     let Some(resolution) = state.context.quantified_coercions(expression)? else {
         return unresolved_operands(state, [left, right]);
     };
+    let (comparison, elements, array) = match resolution {
+        crate::QuantifiedCoercions::Scalar { comparison, elements, array } => {
+            (comparison, elements, array)
+        }
+        crate::QuantifiedCoercions::Row(comparisons) => {
+            let Expr::Subquery(query) = crate::support::unnest(right) else {
+                return unresolved_operands(state, [left, right]);
+            };
+            let (Expr::AnyOp { compare_op, .. } | Expr::AllOp { compare_op, .. }) = expression
+            else {
+                return Ok(Some(Evaluation::unknown(Type::Builtin(BuiltinType::Boolean))));
+            };
+            return row_quantified(state, left, compare_op, query, any, &comparisons).map(Some);
+        }
+    };
     let left = forward(state, left)?;
-    let right = match &resolution.elements {
+    let right = match &elements {
         crate::QuantifiedElements::Whole => forward(state, right)?,
         crate::QuantifiedElements::Constructor(conversions)
         | crate::QuantifiedElements::PushedCast(conversions) => {
             let mut constructor = crate::support::unnest(right);
-            if matches!(resolution.elements, crate::QuantifiedElements::PushedCast(_)) {
+            if matches!(elements, crate::QuantifiedElements::PushedCast(_)) {
                 let Expr::Cast { expr, .. } = constructor else {
                     return Ok(Some(Evaluation::unknown(None)));
                 };
@@ -535,8 +567,26 @@ fn quantified<D: EvalDialect, C: Context>(
             .with_error(raises)
         }
     };
-    let right = operand(state.context, right, resolution.array.as_ref())?;
-    Ok(Some(compare_array(state, &resolution.comparison, &left, &right, any)?))
+    let right = operand(state.context, right, array.as_ref())?;
+    Ok(Some(compare_array(state, &comparison, &left, &right, any)?))
+}
+
+#[expect(clippy::type_complexity, reason = "field plans carry the context's catalog handles")]
+fn row_quantified<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    left: &Expr,
+    operator: &BinaryOperator,
+    query: &sqlparser::ast::Query,
+    any: bool,
+    comparisons: &[Option<OperatorCoercions<C::Operator, C::Cast, C::Type>>],
+) -> Result<Evaluation<C::Type>, C::Error> {
+    let Some(fields) = crate::support::row_fields(state.dialect, state.options, left) else {
+        return Ok(Evaluation::unknown(Type::Builtin(BuiltinType::Boolean)));
+    };
+    if fields.is_empty() || fields.len() != comparisons.len() {
+        return Ok(Evaluation::unknown(Type::Builtin(BuiltinType::Boolean)));
+    }
+    functions::row_subquery(state, &fields, operator, query, any, Some(comparisons))
 }
 
 fn pattern_match<D: EvalDialect, C: Context>(

@@ -74,7 +74,7 @@ pub(crate) fn volatility<C: Context>(
                 Ok(operator(context, &resolution.low)?.max(operator(context, &resolution.high)?))
             })?
         }
-        Expr::In { .. } => {
+        Expr::In { target: sqlparser::ast::InTarget::List(_), .. } => {
             context.membership_coercions(expression)?.map_or(
                 Ok(Volatility::Volatile),
                 |resolution| {
@@ -99,13 +99,30 @@ pub(crate) fn volatility<C: Context>(
                 },
             )?
         }
-        Expr::AnyOp { .. } | Expr::AllOp { .. } => {
+        Expr::AnyOp { .. }
+        | Expr::AllOp { .. }
+        | Expr::In { target: sqlparser::ast::InTarget::Subquery(_), .. } => {
             context.quantified_coercions(expression)?.map_or(
                 Ok(Volatility::Volatile),
                 |resolution| {
-                    let mut result = operator(context, &resolution.comparison)?
-                        .max(optional(context, resolution.array.as_ref())?);
-                    match &resolution.elements {
+                    let (comparison, elements, array) = match resolution {
+                        crate::QuantifiedCoercions::Scalar { comparison, elements, array } => {
+                            (comparison, elements, array)
+                        }
+                        crate::QuantifiedCoercions::Row(comparisons) => {
+                            let mut result = Volatility::Immutable;
+                            for comparison in comparisons {
+                                result = result.max(match comparison {
+                                    Some(comparison) => operator(context, &comparison)?,
+                                    None => Volatility::Volatile,
+                                });
+                            }
+                            return Ok(result);
+                        }
+                    };
+                    let mut result =
+                        operator(context, &comparison)?.max(optional(context, array.as_ref())?);
+                    match &elements {
                         crate::QuantifiedElements::Whole => {}
                         crate::QuantifiedElements::Constructor(elements)
                         | crate::QuantifiedElements::PushedCast(elements) => {

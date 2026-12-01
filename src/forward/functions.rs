@@ -612,7 +612,7 @@ pub(super) fn in_target<D: EvalDialect, C: Context>(
     {
         // `NOT IN` is `<> ALL`.
         let op = if negated { BinaryOperator::NotEq } else { BinaryOperator::Eq };
-        return row_subquery(state, &fields, &op, subquery, !negated);
+        return row_subquery(state, &fields, &op, subquery, !negated, None);
     }
     let value = forward(state, expr)?;
     if value.is_impossible() {
@@ -773,7 +773,7 @@ pub(super) fn any_all<D: EvalDialect, C: Context>(
     if let Expr::Subquery(subquery) = support::unnest(right)
         && let Some(fields) = support::row_fields(state.dialect, state.options, left)
     {
-        return row_subquery(state, &fields, op, subquery, is_any);
+        return row_subquery(state, &fields, op, subquery, is_any, None);
     }
     value_any_all(state, left, op, right, is_any)
 }
@@ -1141,12 +1141,14 @@ fn subquery_comparison<D: EvalDialect, C: Context>(
 
 /// `(field, ...) op ANY (subquery)`, or `op ALL` when `is_any` is unset,
 /// each field compared with the query's column in its position.
-fn row_subquery<D: EvalDialect, C: Context>(
+#[expect(clippy::type_complexity, reason = "field plans carry the context's catalog handles")]
+pub(super) fn row_subquery<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     fields: &[&Expr],
     op: &BinaryOperator,
     subquery: &Query,
     is_any: bool,
+    comparisons: Option<&[Option<crate::OperatorCoercions<C::Operator, C::Cast, C::Type>>]>,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let mut values = Vec::with_capacity(fields.len());
     for field in fields {
@@ -1180,9 +1182,19 @@ fn row_subquery<D: EvalDialect, C: Context>(
             | BinaryOperator::GtEq
     );
     let mut error = qe.error || !compares_rows;
-    for (value, column) in values.into_iter().zip(columns) {
-        let compared = comparison_evals(state, value, op, column);
-        error |= compared.error;
+    for (position, (value, column)) in values.into_iter().zip(columns).enumerate() {
+        let compared = if let Some(comparisons) = comparisons {
+            match &comparisons[position] {
+                Some(comparison) => {
+                    super::resolved::operator(state, comparison, value, column, None)?
+                }
+                None => Evaluation::unknown(Type::Builtin(BuiltinType::Boolean)),
+            }
+        } else {
+            let compared = comparison_evals(state, value, op, column);
+            Evaluation::condition(compared.outcomes(), compared.error)
+        };
+        error |= compared.may_raise();
         row = match op {
             BinaryOperator::Eq => support::and_outcomes_set(row, compared.outcomes()),
             BinaryOperator::NotEq => support::or_outcomes_set(row, compared.outcomes()),

@@ -296,7 +296,7 @@ impl Context for Catalog {
             }
             _ => comparison(),
         };
-        Ok(Some(sqlparser_expr_eval::QuantifiedCoercions {
+        Ok(Some(sqlparser_expr_eval::QuantifiedCoercions::Scalar {
             comparison,
             elements: sqlparser_expr_eval::QuantifiedElements::Whole,
             array: None,
@@ -831,5 +831,126 @@ fn qualified_operator_forward_uses_selected_builtin() {
         )
         .expect("resolution is infallible");
         assert_eq!(evaluation.constant(), expected.as_ref(), "{sql}");
+    }
+}
+
+struct RowCatalog {
+    missing: bool,
+}
+
+impl Context for RowCatalog {
+    type Reference = &'static str;
+    type Type = u32;
+    type Operator = u32;
+    type Function = u32;
+    type Cast = u32;
+    type OperatorFamily = Infallible;
+    type Error = Infallible;
+
+    fn reference(
+        &mut self,
+        _: &Expr,
+    ) -> Result<Option<Resolved<Self::Reference, Self::Type>>, Self::Error> {
+        Ok(None)
+    }
+
+    fn callees(&mut self, _: &Function) -> Result<Vec<Callee<Self::Type>>, Self::Error> {
+        Ok(Vec::new())
+    }
+
+    fn has_catalog(&self) -> bool {
+        true
+    }
+
+    fn operator(
+        &mut self,
+        handle: &Self::Operator,
+    ) -> Result<
+        Option<
+            OperatorDescription<Self::Operator, Self::Function, Self::OperatorFamily, Self::Type>,
+        >,
+        Self::Error,
+    > {
+        Catalog.operator(handle)
+    }
+
+    fn quantified_coercions(
+        &mut self,
+        _: &Expr,
+    ) -> Result<
+        Option<sqlparser_expr_eval::QuantifiedCoercions<Self::Operator, Self::Cast, Self::Type>>,
+        Self::Error,
+    > {
+        Ok(Some(sqlparser_expr_eval::QuantifiedCoercions::Row(vec![
+            Some(OperatorCoercions { operator: 1, left: Some(integer_input()), right: None }),
+            (!self.missing).then_some(OperatorCoercions {
+                operator: 1,
+                left: Some(integer_input()),
+                right: None,
+            }),
+        ])))
+    }
+
+    fn query(
+        &mut self,
+        _: &sqlparser::ast::Query,
+        _: &Guarantees<Self::Reference, Self::Type>,
+    ) -> Result<sqlparser_expr_eval::QueryEvaluation<Self::Type>, Self::Error> {
+        Ok(sqlparser_expr_eval::QueryEvaluation::new(
+            sqlparser_expr_eval::Rows::new(false, true, false),
+            Some(
+                [1, 2]
+                    .into_iter()
+                    .map(|value| {
+                        sqlparser_expr_eval::Evaluation::known(
+                            PgValue::Integer(value),
+                            Type::Builtin(BuiltinType::Integer),
+                        )
+                    })
+                    .collect(),
+            ),
+            false,
+        ))
+    }
+}
+
+#[test]
+fn row_subquery_plans_apply_each_field_conversion() {
+    for sql in [
+        "('1', '2') = ANY (SELECT 1, 2)",
+        "ROW('1', '2') = ALL (SELECT 1, 2)",
+        "('1', '2') IN (SELECT 1, 2)",
+        "('1', '2') NOT IN (SELECT 1, 2)",
+    ] {
+        let dialect = PostgreSqlDialect {};
+        let expression = Parser::new(&dialect)
+            .try_with_sql(sql)
+            .expect("SQL parses")
+            .parse_expr()
+            .expect("expression parses");
+        let evaluation = evaluate(
+            &expression,
+            &dialect,
+            &sqlparser_expr_eval::PostgreSqlOptions::default(),
+            &mut RowCatalog { missing: false },
+            &Guarantees::new(),
+        )
+        .expect("resolution is infallible");
+        assert_eq!(
+            evaluation.constant(),
+            Some(&PgValue::Boolean(!sql.contains("NOT IN"))),
+            "{sql}"
+        );
+        assert!(!evaluation.may_raise(), "{sql}");
+        let unresolved = evaluate(
+            &expression,
+            &dialect,
+            &sqlparser_expr_eval::PostgreSqlOptions::default(),
+            &mut RowCatalog { missing: true },
+            &Guarantees::new(),
+        )
+        .expect("resolution is infallible");
+        assert!(unresolved.constant().is_none(), "{sql}");
+        assert!(unresolved.may_raise(), "{sql}");
     }
 }
