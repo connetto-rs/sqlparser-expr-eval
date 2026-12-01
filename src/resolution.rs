@@ -495,3 +495,303 @@ pub(crate) fn builtin_preserves(source: BuiltinType, target: BuiltinType) -> boo
                 | (BuiltinType::Date, BuiltinType::Timestamp(None))
         )
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use sqlparser::{
+        ast::{Expr, Function},
+        dialect::PostgreSqlDialect,
+        parser::Parser,
+    };
+
+    use super::*;
+    use crate::{Callee, Context, Resolved, Volatility};
+
+    #[derive(Default)]
+    pub(crate) struct Catalog {
+        pub(crate) operator: Option<OperatorCoercions<u32, u32, u32>>,
+        pub(crate) quantified: Option<QuantifiedCoercions<u32, u32, u32>>,
+        pub(crate) membership: Option<MembershipCoercions<u32, u32, u32>>,
+        pub(crate) range: Option<RangeCoercions<u32, u32, u32>>,
+        pub(crate) pattern: Option<PatternCoercions<u32, u32, u32, u32>>,
+        pub(crate) call: Option<CallResolution<u32, u32, u32>>,
+        pub(crate) common: Option<CommonType<u32, u32>>,
+        pub(crate) legacy: bool,
+        pub(crate) callees: Vec<Callee<u32>>,
+    }
+
+    impl Context for Catalog {
+        type Reference = u32;
+        type Type = u32;
+        type Operator = u32;
+        type Function = u32;
+        type Cast = u32;
+        type OperatorFamily = u32;
+        type Error = &'static str;
+
+        fn reference(&mut self, _: &Expr) -> Result<Option<Resolved<u32, u32>>, Self::Error> {
+            Ok(None)
+        }
+
+        fn callees(&mut self, _: &Function) -> Result<Vec<Callee<u32>>, Self::Error> {
+            Ok(self.callees.clone())
+        }
+
+        fn has_catalog(&self) -> bool {
+            !self.legacy
+        }
+
+        fn operator_coercions(
+            &mut self,
+            _: &Expr,
+        ) -> Result<Option<OperatorCoercions<u32, u32, u32>>, Self::Error> {
+            Ok(self.operator.clone())
+        }
+
+        fn quantified_coercions(
+            &mut self,
+            _: &Expr,
+        ) -> Result<Option<QuantifiedCoercions<u32, u32, u32>>, Self::Error> {
+            Ok(self.quantified.clone())
+        }
+
+        fn membership_coercions(
+            &mut self,
+            _: &Expr,
+        ) -> Result<Option<MembershipCoercions<u32, u32, u32>>, Self::Error> {
+            Ok(self.membership.clone())
+        }
+
+        fn range_coercions(
+            &mut self,
+            _: &Expr,
+        ) -> Result<Option<RangeCoercions<u32, u32, u32>>, Self::Error> {
+            Ok(self.range.clone())
+        }
+
+        fn pattern_coercions(
+            &mut self,
+            _: &Expr,
+        ) -> Result<Option<PatternCoercions<u32, u32, u32, u32>>, Self::Error> {
+            Ok(self.pattern.clone())
+        }
+
+        fn case_comparison(
+            &mut self,
+            _: &Expr,
+            _: usize,
+        ) -> Result<Option<OperatorCoercions<u32, u32, u32>>, Self::Error> {
+            Ok(self.operator.clone())
+        }
+
+        fn call_resolution(
+            &mut self,
+            _: &Expr,
+        ) -> Result<Option<CallResolution<u32, u32, u32>>, Self::Error> {
+            Ok(self.call.clone())
+        }
+
+        fn common_type(
+            &mut self,
+            _: CommonTypeKind,
+            _: &[&Expr],
+        ) -> Result<Option<CommonType<u32, u32>>, Self::Error> {
+            Ok(self.common.clone())
+        }
+
+        fn operator(
+            &mut self,
+            handle: &u32,
+        ) -> Result<Option<OperatorDescription<u32, u32, u32, u32>>, Self::Error> {
+            if *handle == 5 {
+                return Err("operator metadata unavailable");
+            }
+            if *handle == 0 {
+                return Ok(None);
+            }
+            let mut description = OperatorDescription::builtin(
+                BinaryOperator::Eq,
+                Type::Builtin(BuiltinType::Boolean),
+            );
+            if *handle >= 2 {
+                description.builtin = None;
+            }
+            if *handle >= 3 {
+                description.function = Some(*handle);
+            }
+            Ok(Some(description))
+        }
+
+        fn function(&mut self, handle: &u32) -> Result<Option<Callee<u32>>, Self::Error> {
+            Ok(Some(callee(
+                if *handle == 3 { Volatility::Stable } else { Volatility::Immutable },
+                *handle == 4,
+            )))
+        }
+
+        fn cast(
+            &mut self,
+            handle: &u32,
+            _: Option<i32>,
+        ) -> Result<Option<CastDescription<u32>>, Self::Error> {
+            Ok((*handle != 0).then_some(CastDescription::Function {
+                function: *handle,
+                arity: CastFunctionArity::Value,
+            }))
+        }
+    }
+
+    /// Parses one PostgreSQL expression.
+    pub(crate) fn parse(text: &str) -> Expr {
+        Parser::new(&PostgreSqlDialect {})
+            .try_with_sql(text)
+            .expect("valid SQL")
+            .parse_expr()
+            .expect("expression")
+    }
+
+    /// Describes a function's effects.
+    pub(crate) fn callee(volatility: Volatility, returns_set: bool) -> Callee<u32> {
+        Callee::new(
+            None,
+            crate::NullInput::Strict,
+            crate::NullResult::OnlyOnNullInput,
+            volatility,
+            crate::CalleeKind::Normal,
+            Type::Builtin(BuiltinType::Boolean),
+            returns_set,
+            false,
+            false,
+            0,
+        )
+    }
+
+    /// Selects an equality comparison.
+    pub(crate) fn comparison() -> OperatorCoercions<u32, u32, u32> {
+        OperatorCoercions { operator: 1, left: None, right: None }
+    }
+
+    /// Converts through a catalog function.
+    pub(crate) fn conversion(handle: u32) -> Coercion<u32, u32> {
+        Coercion {
+            target: Type::Builtin(BuiltinType::Integer),
+            steps: vec![CoercionStep::Function(handle)],
+        }
+    }
+
+    /// Checks whether a predicate can narrow its inputs.
+    fn safe(context: &mut Catalog, text: &str) -> bool {
+        !matches!(narrowing(context, &parse(text)).expect("catalog"), Narrowing::Unsupported)
+    }
+
+    #[test]
+    fn unresolved_predicates_cannot_narrow() {
+        let mut context = Catalog::default();
+        for expression in ["1 = 2", "1 = ANY(ARRAY[2])", "1 BETWEEN 2 AND 3", "1 IN (2, 3)"] {
+            assert!(!safe(&mut context, expression), "{expression}");
+        }
+        assert!(safe(&mut context, "NOT TRUE"));
+        for handle in [0, 2] {
+            context.operator = Some(OperatorCoercions { operator: handle, ..comparison() });
+            assert!(!safe(&mut context, "1 = 2"));
+        }
+        context.operator = Some(OperatorCoercions { left: Some(conversion(3)), ..comparison() });
+        assert!(!safe(&mut context, "1 = 2"));
+    }
+
+    #[test]
+    fn quantified_narrowing_requires_preserving_element_placement() {
+        let mut context = Catalog {
+            quantified: Some(QuantifiedCoercions::Row(vec![Some(comparison())])),
+            ..Catalog::default()
+        };
+        assert!(!safe(&mut context, "1 = ANY(ARRAY[2])"));
+        for (expression, elements, array, expected) in [
+            ("1 = ANY(ARRAY[2])", QuantifiedElements::Whole, Some(conversion(3)), false),
+            ("1 = ANY(ARRAY[2])", QuantifiedElements::Constructor(vec![None]), None, true),
+            ("1 = ANY(ARRAY[2])", QuantifiedElements::Constructor(vec![]), None, false),
+            (
+                "1 = ANY(ARRAY[2])",
+                QuantifiedElements::Constructor(vec![Some(conversion(3))]),
+                None,
+                false,
+            ),
+            ("1 = ANY(items)", QuantifiedElements::Constructor(vec![None]), None, false),
+            ("1 = ANY(ARRAY[2])", QuantifiedElements::PushedCast(vec![None]), None, false),
+            (
+                "1 = ANY(CAST(ARRAY[2] AS INTEGER[]))",
+                QuantifiedElements::PushedCast(vec![None]),
+                None,
+                true,
+            ),
+            (
+                "1 = ANY(CAST(items AS INTEGER[]))",
+                QuantifiedElements::PushedCast(vec![None]),
+                None,
+                false,
+            ),
+        ] {
+            context.quantified =
+                Some(QuantifiedCoercions::Scalar { comparison: comparison(), elements, array });
+            assert_eq!(safe(&mut context, expression), expected, "{expression}");
+        }
+    }
+
+    #[test]
+    fn membership_narrowing_requires_matching_preserving_comparisons() {
+        let mut context = Catalog::default();
+        for (array, elements, expected) in [
+            (None, vec![], false),
+            (None, vec![MembershipElement::Array(None)], false),
+            (
+                Some(ArrayCoercions { comparison: comparison(), array: None }),
+                vec![MembershipElement::Array(None)],
+                true,
+            ),
+            (
+                Some(ArrayCoercions { comparison: comparison(), array: Some(conversion(3)) }),
+                vec![MembershipElement::Array(None)],
+                false,
+            ),
+            (
+                Some(ArrayCoercions {
+                    comparison: OperatorCoercions { operator: 2, ..comparison() },
+                    array: None,
+                }),
+                vec![MembershipElement::Array(None)],
+                false,
+            ),
+            (
+                Some(ArrayCoercions { comparison: comparison(), array: None }),
+                vec![MembershipElement::Array(Some(conversion(3)))],
+                false,
+            ),
+        ] {
+            context.membership = Some(MembershipCoercions { array, elements });
+            assert_eq!(safe(&mut context, "1 IN (2)"), expected);
+        }
+    }
+
+    #[test]
+    fn array_conversion_preserves_only_preserving_elements() {
+        let mut context = Catalog::default();
+        for (element, expected) in [
+            (
+                Coercion {
+                    target: Type::Builtin(BuiltinType::Text),
+                    steps: vec![CoercionStep::LiteralInput {
+                        type_name: Type::Builtin(BuiltinType::Text),
+                    }],
+                },
+                true,
+            ),
+            (conversion(3), false),
+        ] {
+            let conversion = Coercion {
+                target: Type::Builtin(BuiltinType::Text),
+                steps: vec![CoercionStep::Array { element }],
+            };
+            assert_eq!(preserving(&mut context, &conversion).expect("catalog"), expected);
+        }
+    }
+}

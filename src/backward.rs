@@ -128,9 +128,6 @@ pub fn implied_comparison<D: EvalDialect, C: Context>(
         None => None,
     };
     let Some(operator) = operator else { return Ok(guarantees.clone()) };
-    if evaluation.is_uninformative() {
-        return Ok(guarantees.clone());
-    }
     let budget = Cell::new(forward::PATH_BUDGET);
     let mut base = guarantees.clone();
     let mut state = State {
@@ -6415,10 +6412,51 @@ mod tests {
         fn callees(&mut self, _call: &Function) -> Result<Vec<Callee<u32>>, Self::Error> {
             Ok(Vec::new())
         }
-
         fn domain_base(&self, handle: &u32) -> Option<Type<u32>> {
             (*handle == 41).then_some(Type::Builtin(BuiltinType::Text))
         }
+    }
+
+    #[test]
+    fn unresolved_call_preserves_catalog_column_nullability() {
+        let guarantees = implied(
+            &parse("mystery(x) IS NULL"),
+            Outcomes::TRUE,
+            &PostgreSqlDialect {},
+            &PostgreSqlOptions::default(),
+            &mut CatalogColumn,
+            &Guarantees::new(),
+        )
+        .unwrap();
+        assert!(guarantees.reference(&"x").is_none());
+    }
+
+    #[test]
+    fn unlimited_text_cast_preserves_null_restriction() {
+        let guarantees = implied(
+            &parse("x::text"),
+            Outcomes::NULL,
+            &PostgreSqlDialect {},
+            &PostgreSqlOptions::default(),
+            &mut CatalogColumn,
+            &Guarantees::new(),
+        )
+        .unwrap();
+        assert!(guarantees.reference(&"x").unwrap().is_always_null());
+    }
+
+    #[test]
+    fn generic_text_cast_condition_requires_non_null_input() {
+        let guarantees = implied(
+            &parse("x::text"),
+            Outcomes::TRUE,
+            &sqlparser::dialect::GenericDialect,
+            &(),
+            &mut CatalogColumn,
+            &Guarantees::new(),
+        )
+        .unwrap();
+        assert!(!guarantees.reference(&"x").unwrap().may_be_null());
     }
 
     #[test]

@@ -91,11 +91,11 @@ fn nullif<D: EvalDialect, C: Context>(
     expression: &Expr,
     function: &sqlparser::ast::Function,
 ) -> Result<Option<Evaluation<C::Type>>, C::Error> {
-    let Some([left, right]) = crate::support::plain_arguments(function) else {
-        return Ok(Some(Evaluation::unknown(None)));
-    };
-    let (Some(left), Some(right)) =
-        (crate::support::argument_expression(left), crate::support::argument_expression(right))
+    let mut inputs = crate::support::plain_arguments(function)
+        .into_iter()
+        .flatten()
+        .map(crate::support::argument_expression);
+    let (Some(Some(left)), Some(Some(right)), None) = (inputs.next(), inputs.next(), inputs.next())
     else {
         return Ok(Some(Evaluation::unknown(None)));
     };
@@ -307,8 +307,15 @@ pub(super) fn evaluate<D: EvalDialect, C: Context>(
                 result
             }))
         }
-        Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } => {
-            quantified(state, expression, left, right, matches!(expression, Expr::AnyOp { .. }))
+        Expr::AnyOp { left, right, compare_op, .. }
+        | Expr::AllOp { left, right, compare_op, .. } => {
+            quantified(
+                state,
+                expression,
+                (left, right),
+                compare_op,
+                matches!(expression, Expr::AnyOp { .. }),
+            )
         }
         Expr::Case { operand, conditions, else_result, .. } => {
             conditional(state, expression, operand.as_deref(), conditions, else_result.as_deref())
@@ -503,8 +510,8 @@ fn conditional<D: EvalDialect, C: Context>(
 fn quantified<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     expression: &Expr,
-    left: &Expr,
-    right: &Expr,
+    (left, right): (&Expr, &Expr),
+    compare_op: &BinaryOperator,
     any: bool,
 ) -> Result<Option<Evaluation<C::Type>>, C::Error> {
     let Some(resolution) = state.context.quantified_coercions(expression)? else {
@@ -517,10 +524,6 @@ fn quantified<D: EvalDialect, C: Context>(
         crate::QuantifiedCoercions::Row(comparisons) => {
             let Expr::Subquery(query) = crate::support::unnest(right) else {
                 return unresolved_operands(state, [left, right]);
-            };
-            let (Expr::AnyOp { compare_op, .. } | Expr::AllOp { compare_op, .. }) = expression
-            else {
-                return Ok(Some(Evaluation::unknown(Type::Builtin(BuiltinType::Boolean))));
             };
             return row_quantified(state, left, compare_op, query, any, &comparisons).map(Some);
         }

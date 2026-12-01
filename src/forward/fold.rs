@@ -326,9 +326,6 @@ fn comparable<C: Context>(
             ScalarType::UnknownLiteral | ScalarType::Unknown | ScalarType::Text(_) => true,
             ScalarType::Float | ScalarType::Other => false,
             _ => {
-                if literal.may_raise() {
-                    return false;
-                }
                 let Values::Listed(values) = literal.values() else {
                     return false;
                 };
@@ -1801,6 +1798,9 @@ mod tests {
             "selected = selected",
             "selected = 'urgent'",
             "'urgent' = selected",
+            "unknown_name = priority",
+            "unknown_function() = priority",
+            "public.priority = priority",
         ] {
             let result = evaluate(
                 &parse(expression),
@@ -1837,6 +1837,24 @@ mod tests {
         scalar::{TextRules, Type},
         test_context::{ColumnContext, parse, read, read_default},
     };
+    #[test]
+    fn uncertain_unknown_literals_keep_comparison_errors() {
+        for literal in [
+            Evaluation::known(PgValue::Text("7".into()), Type::Builtin(BuiltinType::Unknown))
+                .with_error(true),
+            Evaluation::new(
+                Type::Builtin(BuiltinType::Unknown),
+                false,
+                false,
+                Values::Unlisted(Unlisted::any()),
+            ),
+        ] {
+            let context = ColumnContext::new().with_column("literal", literal);
+            let result = read_default(context, "literal = 7");
+            assert!(result.may_raise());
+            assert!(result.may_be_true() && result.may_be_false());
+        }
+    }
 
     fn read_guarantees(
         mut context: ColumnContext,

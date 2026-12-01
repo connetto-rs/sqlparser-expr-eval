@@ -1370,3 +1370,97 @@ mod tests {
         assert!(super::as_condition(impossible, &ColumnContext::new()).is_impossible());
     }
 }
+
+#[cfg(test)]
+mod catalog_tests {
+    use core::convert::Infallible;
+
+    use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+
+    use super::*;
+    use crate::{CallResolution, Coercion, PostgreSqlOptions};
+
+    struct Catalog(bool);
+
+    impl Context for Catalog {
+        type Reference = String;
+        type Type = u32;
+        type Operator = u32;
+        type Function = u32;
+        type Cast = u32;
+        type OperatorFamily = u32;
+        type Error = Infallible;
+
+        fn has_catalog(&self) -> bool {
+            self.0
+        }
+
+        fn reference(
+            &mut self,
+            expression: &Expr,
+        ) -> Result<Option<Resolved<String, u32>>, Infallible> {
+            Ok(if let Expr::Identifier(identifier) = expression {
+                Some(Resolved {
+                    reference: identifier.value.clone(),
+                    evaluation: Evaluation::unknown(Type::Builtin(BuiltinType::Integer)),
+                })
+            } else {
+                None
+            })
+        }
+
+        fn callees(&mut self, _: &Function) -> Result<Vec<Callee<u32>>, Infallible> {
+            Ok(Vec::new())
+        }
+
+        fn call_resolution(
+            &mut self,
+            _: &Expr,
+        ) -> Result<Option<CallResolution<u32, u32, u32>>, Infallible> {
+            Ok(Some(CallResolution::Coercion(Coercion {
+                target: Type::Builtin(BuiltinType::Integer),
+                steps: Vec::new(),
+            })))
+        }
+    }
+
+    #[test]
+    fn immutable_catalog_call_tracks_references_and_constant_arguments() {
+        let dialect = PostgreSqlDialect {};
+        let options = PostgreSqlOptions::default();
+        let parse =
+            |source| Parser::new(&dialect).try_with_sql(source).unwrap().parse_expr().unwrap();
+        let expression = parse("catalog_cast(column_name)");
+        assert_eq!(
+            subject(&dialect, &options, &mut Catalog(true), &expression).unwrap(),
+            Some(Subject::Expression {
+                expression: expression.clone(),
+                references: vec!["column_name".to_owned()],
+            }),
+        );
+        assert!(
+            subject(&dialect, &options, &mut Catalog(true), &parse("other.column_name"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !fixed(&mut Catalog(true), &expression, Volatility::Immutable, |_, _| Ok(false))
+                .unwrap()
+        );
+        assert!(
+            fixed(&mut Catalog(true), &parse("catalog_cast(7)"), Volatility::Immutable, |_, _| {
+                Ok(false)
+            })
+            .unwrap()
+        );
+        assert!(
+            !fixed(
+                &mut Catalog(false),
+                &parse("catalog_cast(7)"),
+                Volatility::Immutable,
+                |_, _| Ok(false)
+            )
+            .unwrap()
+        );
+    }
+}

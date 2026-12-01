@@ -17,13 +17,14 @@ use sqlparser::ast::{
 /// use sqlparser_expr_eval::builtin_type;
 ///
 /// let data_type = Parser::new(&PostgreSqlDialect {})
-///     .try_with_sql("timestamp(3) with time zone[]")?
-///     .parse_data_type()?;
+///     .try_with_sql("timestamp(3) with time zone[]")
+///     .expect("valid tokens")
+///     .parse_data_type()
+///     .expect("a PostgreSQL type");
 /// let builtin = builtin_type(&data_type).expect("a built-in type");
 /// assert_eq!(builtin.oid(), 1185);
 /// assert_eq!(builtin.typmod(), 3);
 /// assert_eq!(builtin.to_string(), "timestamp(3) with time zone[]");
-/// # Ok::<(), sqlparser::parser::ParserError>(())
 /// ```
 #[must_use]
 pub fn builtin_type(data_type: &DataType) -> Option<BuiltinType> {
@@ -235,76 +236,43 @@ fn with_modifiers(builtin: BuiltinType, modifiers: &[i64]) -> Option<BuiltinType
     if modifiers.is_empty() {
         return Some(builtin);
     }
-    Some(match (builtin, modifiers) {
+    let modified = match (builtin, modifiers) {
         (BuiltinType::Numeric(_) | BuiltinType::NumericArray(_), [precision] | [precision, _]) => {
-            let modifier = Some(numeric(
+            BuiltinType::Numeric(Some(numeric(
                 u64::try_from(*precision).ok()?,
                 modifiers.get(1).copied().unwrap_or(0),
-            )?);
-            if matches!(builtin, BuiltinType::NumericArray(_)) {
-                BuiltinType::NumericArray(modifier)
-            } else {
-                BuiltinType::Numeric(modifier)
-            }
+            )?))
         }
         (BuiltinType::Interval(_) | BuiltinType::IntervalArray(_), [range] | [range, _]) => {
-            let modifier = interval_modifier(*range, modifiers.get(1).copied())?;
-            if matches!(builtin, BuiltinType::IntervalArray(_)) {
-                BuiltinType::IntervalArray(modifier)
-            } else {
-                BuiltinType::Interval(modifier)
-            }
+            BuiltinType::Interval(interval_modifier(*range, modifiers.get(1).copied())?)
         }
-        (BuiltinType::Varchar(_), [length]) => {
+        (BuiltinType::Varchar(_) | BuiltinType::VarcharArray(_), [length]) => {
             BuiltinType::Varchar(Some(CharLength::new(usize::try_from(*length).ok()?)?))
         }
-        (BuiltinType::VarcharArray(_), [length]) => {
-            BuiltinType::VarcharArray(Some(CharLength::new(usize::try_from(*length).ok()?)?))
-        }
-        (BuiltinType::Bpchar(_), [length]) => {
+        (BuiltinType::Bpchar(_) | BuiltinType::BpcharArray(_), [length]) => {
             BuiltinType::Bpchar(Some(CharLength::new(usize::try_from(*length).ok()?)?))
         }
-        (BuiltinType::BpcharArray(_), [length]) => {
-            BuiltinType::BpcharArray(Some(CharLength::new(usize::try_from(*length).ok()?)?))
-        }
-        (BuiltinType::Bit(_), [length]) => {
+        (BuiltinType::Bit(_) | BuiltinType::BitArray(_), [length]) => {
             BuiltinType::Bit(Some(BitLength::new(u32::try_from(*length).ok()?)?))
         }
-        (BuiltinType::BitArray(_), [length]) => {
-            BuiltinType::BitArray(Some(BitLength::new(u32::try_from(*length).ok()?)?))
-        }
-        (BuiltinType::Varbit(_), [length]) => {
+        (BuiltinType::Varbit(_) | BuiltinType::VarbitArray(_), [length]) => {
             BuiltinType::Varbit(Some(BitLength::new(u32::try_from(*length).ok()?)?))
         }
-        (BuiltinType::VarbitArray(_), [length]) => {
-            BuiltinType::VarbitArray(Some(BitLength::new(u32::try_from(*length).ok()?)?))
-        }
-        (BuiltinType::Time(_), [precision]) => {
+        (BuiltinType::Time(_) | BuiltinType::TimeArray(_), [precision]) => {
             BuiltinType::Time(time_precision(Some(u64::try_from(*precision).ok()?))?)
         }
-        (BuiltinType::TimeArray(_), [precision]) => {
-            BuiltinType::TimeArray(time_precision(Some(u64::try_from(*precision).ok()?))?)
-        }
-        (BuiltinType::TimeTz(_), [precision]) => {
+        (BuiltinType::TimeTz(_) | BuiltinType::TimeTzArray(_), [precision]) => {
             BuiltinType::TimeTz(time_precision(Some(u64::try_from(*precision).ok()?))?)
         }
-        (BuiltinType::TimeTzArray(_), [precision]) => {
-            BuiltinType::TimeTzArray(time_precision(Some(u64::try_from(*precision).ok()?))?)
-        }
-        (BuiltinType::Timestamp(_), [precision]) => {
+        (BuiltinType::Timestamp(_) | BuiltinType::TimestampArray(_), [precision]) => {
             BuiltinType::Timestamp(time_precision(Some(u64::try_from(*precision).ok()?))?)
         }
-        (BuiltinType::TimestampArray(_), [precision]) => {
-            BuiltinType::TimestampArray(time_precision(Some(u64::try_from(*precision).ok()?))?)
-        }
-        (BuiltinType::TimestampTz(_), [precision]) => {
+        (BuiltinType::TimestampTz(_) | BuiltinType::TimestampTzArray(_), [precision]) => {
             BuiltinType::TimestampTz(time_precision(Some(u64::try_from(*precision).ok()?))?)
         }
-        (BuiltinType::TimestampTzArray(_), [precision]) => {
-            BuiltinType::TimestampTzArray(time_precision(Some(u64::try_from(*precision).ok()?))?)
-        }
         _ => return None,
-    })
+    };
+    if builtin.catalog_name().starts_with('_') { array_type(modified) } else { Some(modified) }
 }
 
 pub(crate) fn array_type(element: BuiltinType) -> Option<BuiltinType> {
@@ -416,4 +384,51 @@ fn interval_modifier(range: i64, precision: Option<i64>) -> Option<IntervalTypmo
         None => None,
     };
     IntervalTypmod::new(fields, precision)
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlparser::ast::{DateTimeField, Interval};
+
+    /// Builds an interval literal with field qualifiers.
+    fn literal(leading_field: DateTimeField, last_field: Option<DateTimeField>) -> Interval {
+        Interval {
+            value: Box::new(crate::test_context::parse("'1'")),
+            leading_field: Some(leading_field),
+            leading_precision: None,
+            last_field,
+            fractional_seconds_precision: None,
+        }
+    }
+
+    #[test]
+    fn interval_literal_qualifiers_preserve_their_field_masks() {
+        for (leading, last, mask) in [
+            (DateTimeField::Month, None, 2),
+            (DateTimeField::Day, None, 8),
+            (DateTimeField::Minute, None, 2048),
+            (DateTimeField::Year, Some(DateTimeField::Month), 6),
+            (DateTimeField::Day, Some(DateTimeField::Hour), 1032),
+            (DateTimeField::Day, Some(DateTimeField::Second), 7176),
+            (DateTimeField::Hour, Some(DateTimeField::Minute), 3072),
+            (DateTimeField::Hour, Some(DateTimeField::Second), 7168),
+        ] {
+            let interval = literal(leading, last);
+            let resolved = super::interval_literal_type(&interval).expect("valid qualifier");
+            assert_eq!(resolved.typmod(), (mask << 16) | 65535);
+        }
+    }
+
+    #[test]
+    fn invalid_interval_literal_qualifiers_are_rejected() {
+        let mut interval = literal(DateTimeField::Week(None), None);
+        assert_eq!(super::interval_literal_type(&interval), None);
+        interval.leading_field = Some(DateTimeField::Second);
+        interval.fractional_seconds_precision = Some(3);
+        assert_eq!(super::interval_literal_type(&interval), None);
+        interval.fractional_seconds_precision = None;
+        interval.leading_field = Some(DateTimeField::Day);
+        interval.leading_precision = Some(3);
+        assert_eq!(super::interval_literal_type(&interval), None);
+    }
 }

@@ -297,10 +297,7 @@ mod tests {
             &Guarantees::new(),
         )
         .unwrap();
-        assert!(
-            evaluation.ty().is_none()
-                || evaluation.ty() == Some(&Type::Builtin(BuiltinType::Unknown))
-        );
+        assert!(evaluation.ty().is_none());
     }
 
     #[test]
@@ -332,10 +329,7 @@ mod tests {
             &Guarantees::new(),
         )
         .unwrap();
-        assert!(
-            evaluation.ty().is_none()
-                || evaluation.ty() == Some(&Type::Builtin(BuiltinType::Unknown))
-        );
+        assert!(evaluation.ty().is_none());
     }
 
     #[test]

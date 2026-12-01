@@ -742,10 +742,8 @@ mod tests {
                 return Some(Type::Builtin(builtin));
             }
             match data_type {
-                DataType::Custom(name, _) if name.0.len() == 1 => {
-                    let sqlparser::ast::ObjectNamePart::Identifier(identifier) = &name.0[0] else {
-                        return None;
-                    };
+                DataType::Custom(sqlparser::ast::ObjectName(parts), _) if parts.len() == 1 => {
+                    let identifier = parts[0].as_ident()?;
                     if identifier.value.contains('.') {
                         return None;
                     }
@@ -1094,12 +1092,9 @@ mod tests {
         ] {
             for spelling in spellings {
                 assert_eq!(
-                    spelled(spelling).map(|ty| {
-                        match ty {
-                            Type::Builtin(builtin) => Type::Builtin(builtin.pg_type()),
-                            catalog @ Type::Catalog(_) => catalog,
-                        }
-                    }),
+                    spelled(spelling)
+                        .and_then(|identity| identity.builtin())
+                        .map(|builtin| Type::Builtin(builtin.pg_type())),
                     named(name),
                     "{spelling}"
                 );
@@ -1293,5 +1288,34 @@ mod tests {
             super::cast(&PgValue::Integer(1), None, Some(&kinds), &Catalog::new()),
             Cast::Unknown
         );
+    }
+
+    #[test]
+    fn catalog_fallbacks_leave_unresolved_expressions_unknown() {
+        use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+        let dialect = PostgreSqlDialect {};
+        let mut catalog = Catalog::new();
+        for text in ["missing", "missing()"] {
+            let expression =
+                Parser::new(&dialect).try_with_sql(text).unwrap().parse_expr().unwrap();
+            let result = crate::evaluate(
+                &expression,
+                &dialect,
+                &crate::PostgreSqlOptions::default(),
+                &mut catalog,
+                &crate::Guarantees::new(),
+            )
+            .unwrap();
+            assert!(result.constant().is_none());
+            assert!(result.may_be_null());
+        }
+        assert_eq!(
+            catalog.data_type(&DataType::Custom(
+                sqlparser::ast::ObjectName::from(vec![sqlparser::ast::Ident::new("KINDS")]),
+                vec![]
+            )),
+            Some(Type::Catalog("kinds".into()))
+        );
+        assert_eq!(catalog.array_type(&Type::Builtin(BuiltinType::Integer)), None);
     }
 }

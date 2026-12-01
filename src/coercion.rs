@@ -325,12 +325,8 @@ fn array<C: Context>(
             }
         }
         if possible {
-            match PgArray::with_dims(array.dims().to_vec(), elements) {
-                Some(array) => {
-                    converted.insert(PgValue::Array(array));
-                }
-                None => raises = true,
-            }
+            converted
+                .extend(PgArray::with_dims(array.dims().to_vec(), elements).map(PgValue::Array));
         }
     }
     Ok(Evaluation::new(target.clone(), value.may_be_null(), raises, Values::Listed(converted))

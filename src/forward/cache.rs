@@ -1,5 +1,5 @@
 use alloc::{collections::BTreeMap, vec::Vec};
-use core::fmt::{self, Debug};
+use core::fmt::Debug;
 
 use crate::{Evaluation, Guarantees, Volatility};
 
@@ -27,15 +27,6 @@ pub(crate) struct ReadCache<Reference, Handle> {
 impl<Reference, Handle> Default for ReadCache<Reference, Handle> {
     fn default() -> Self {
         Self { entries: None }
-    }
-}
-
-impl<Reference, Handle> Debug for ReadCache<Reference, Handle> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ReadCache")
-            .field("occurrences", &self.entries.as_ref().map_or(0, BTreeMap::len))
-            .finish()
     }
 }
 
@@ -121,5 +112,25 @@ mod tests {
         );
         assert!(cache.get(1, &Guarantees::new(), 64, 0, true).is_some());
         assert!(cache.get(1, &Guarantees::new(), 64, 0, false).is_some());
+    }
+
+    #[test]
+    fn disabled_cache_does_not_retain_readings() {
+        let mut cache = ReadCache::<String, String>::default();
+        cache.insert(
+            1,
+            Reading {
+                guarantees: Guarantees::new(),
+                evaluation: Evaluation::condition(crate::Outcomes::TRUE, false),
+                budget: 0,
+                spent: 0,
+                depth: 0,
+                chain: false,
+                collected: true,
+                volatility: Volatility::Immutable,
+            },
+        );
+        cache.enable();
+        assert!(cache.get(1, &Guarantees::new(), 0, 0, true).is_none());
     }
 }

@@ -457,33 +457,11 @@ mod tests {
     use sqlparser::ast::{ArrayElemTypeDef, CastKind, CharacterLength, DataType, ExactNumberInfo};
 
     use crate::{
-        Callee, Context, Resolved, builtin_type,
+        builtin_type,
         domain::{Evaluation, Interval, Unlisted, Values},
         scalar::Type,
+        test_context::ColumnContext,
     };
-
-    struct TestContext;
-
-    impl Context for TestContext {
-        type Reference = Infallible;
-        type Type = Infallible;
-        type Operator = Infallible;
-        type Function = Infallible;
-        type Cast = Infallible;
-        type OperatorFamily = Infallible;
-        type Error = Infallible;
-
-        fn reference(
-            &mut self,
-            _: &sqlparser::ast::Expr,
-        ) -> Result<Option<Resolved<Infallible>>, Infallible> {
-            Ok(None)
-        }
-
-        fn callees(&mut self, _: &sqlparser::ast::Function) -> Result<Vec<Callee>, Infallible> {
-            Ok(Vec::new())
-        }
-    }
 
     fn text(value: &str) -> Evaluation {
         Evaluation::<Infallible>::known(
@@ -534,16 +512,22 @@ mod tests {
             &CastKind::Cast,
             data_type,
             builtin_type(data_type).map(Type::Builtin).or_else(|| to.into()),
-            &TestContext,
+            &ColumnContext::new(),
         )
     }
 
     fn cast_raises(source: &Evaluation, target: &Type) -> bool {
-        super::cast_raises(source, Some(target), &TestContext)
+        super::cast_raises(source, Some(target), &ColumnContext::new())
     }
 
     fn cast_array(element: &DataType, target: &Type, source: &Evaluation) -> Evaluation {
-        super::cast_array(element, Some(target), target.array(&TestContext), source, &TestContext)
+        super::cast_array(
+            element,
+            Some(target),
+            target.array(&ColumnContext::new()),
+            source,
+            &ColumnContext::new(),
+        )
     }
 
     /// A cast of an impossible source is impossible.
@@ -555,7 +539,7 @@ mod tests {
             &CastKind::Cast,
             &DataType::Text,
             Some(Type::Builtin(BuiltinType::Text)),
-            &TestContext,
+            &ColumnContext::new(),
         );
         assert!(evaluation.is_impossible());
     }
@@ -569,7 +553,7 @@ mod tests {
             &CastKind::TryCast,
             &DataType::Text,
             Some(Type::Builtin(BuiltinType::Text)),
-            &TestContext,
+            &ColumnContext::new(),
         );
         assert!(evaluation.may_be_null());
     }

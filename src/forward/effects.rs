@@ -17,9 +17,6 @@ pub(super) fn node<C: Context>(context: &mut C, expression: &Expr) -> Result<Vol
         }
         Expr::Cast { .. } => Ok(Volatility::Immutable),
         Expr::Function(call) if !context.has_catalog() => {
-            if support::plain_arguments(call).is_none() {
-                return Ok(Volatility::Volatile);
-            }
             if matches!(call.args, FunctionArguments::None) {
                 return Ok(Volatility::Stable);
             }
@@ -98,12 +95,10 @@ pub(super) fn skipped<C: Context>(
         let child_depth = depth + 1;
         match expression {
             Expr::Function(call) => {
-                let Some(arguments) = support::plain_arguments(call) else {
-                    return Ok(Volatility::Volatile);
-                };
                 pending.extend(
-                    arguments
-                        .iter()
+                    support::plain_arguments(call)
+                        .into_iter()
+                        .flatten()
                         .filter_map(support::argument_expression)
                         .map(|argument| (argument, child_depth)),
                 );
@@ -120,9 +115,7 @@ pub(super) fn skipped<C: Context>(
             Expr::Interval(_) => {}
             _ => {
                 let mut children = DepthChildren { pending: &mut pending, depth: child_depth };
-                if !support::push_operands(&mut children, expression) {
-                    return Ok(Volatility::Volatile);
-                }
+                support::push_operands(&mut children, expression);
             }
         }
     }
@@ -140,5 +133,61 @@ impl<'expression> Extend<&'expression Expr> for DepthChildren<'_, 'expression> {
         expressions: Expressions,
     ) {
         self.pending.extend(expressions.into_iter().map(|expression| (expression, self.depth)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resolution::tests::{Catalog, callee, parse};
+
+    #[test]
+    fn unsupported_and_set_returning_nodes_are_volatile() {
+        let mut context = Catalog {
+            legacy: true,
+            callees: vec![callee(Volatility::Immutable, true)],
+            ..Catalog::default()
+        };
+        assert_eq!(node(&mut context, &parse("custom(1)")).expect("catalog"), Volatility::Volatile);
+        assert_eq!(
+            node(&mut context, &parse("EXISTS(SELECT 1)")).expect("catalog"),
+            Volatility::Volatile
+        );
+        assert_eq!(
+            skipped(&mut context, &parse("custom(DISTINCT 1)"), 0).expect("catalog"),
+            Volatility::Volatile
+        );
+    }
+
+    #[test]
+    fn skipped_children_contribute_their_effects() {
+        let mut context = Catalog { legacy: true, ..Catalog::default() };
+        for expression in [
+            "'a' LIKE custom('b')",
+            "'a' ILIKE 'b' ESCAPE custom('!')",
+            "custom('a') SIMILAR TO 'b'",
+            "unknown_column LIKE 'b'",
+            "1 = ANY(ARRAY[custom(2)])",
+            "1 = ALL(ARRAY[custom(2)])",
+        ] {
+            assert_eq!(
+                skipped(&mut context, &parse(expression), 0).expect("catalog"),
+                Volatility::Volatile,
+                "{expression}"
+            );
+        }
+        assert_eq!(
+            skipped(&mut context, &parse("INTERVAL '1 day'"), 0).expect("catalog"),
+            Volatility::Immutable
+        );
+        assert_eq!(
+            skipped(&mut context, &parse("TRUE"), super::super::DEPTH_LIMIT).expect("catalog"),
+            Volatility::Volatile
+        );
+        context.legacy = false;
+        assert_eq!(
+            skipped(&mut context, &parse("CAST(1 AS INTEGER)"), 0).expect("catalog"),
+            Volatility::Volatile
+        );
     }
 }

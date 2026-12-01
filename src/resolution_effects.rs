@@ -280,3 +280,202 @@ fn common<C: Context>(
         })
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use sql_values::postgres::BuiltinType;
+
+    use super::*;
+    use crate::{
+        ArrayCoercions, CallCoercions, CallResolution, CommonType, MembershipCoercions,
+        MembershipElement, PatternCoercions, QuantifiedCoercions, QuantifiedElements, Type,
+        resolution::tests::{Catalog, comparison, conversion, parse},
+    };
+
+    #[test]
+    fn call_effects_include_inserted_conversions() {
+        let mut context = Catalog::default();
+        for (call, expected) in [
+            (None, Volatility::Volatile),
+            (Some(CallResolution::Coercion(conversion(3))), Volatility::Stable),
+            (
+                Some(CallResolution::Function(CallCoercions {
+                    function: 1,
+                    arguments: vec![Some(conversion(3))],
+                    parameters: None,
+                })),
+                Volatility::Stable,
+            ),
+            (
+                Some(CallResolution::Function(CallCoercions {
+                    function: 4,
+                    arguments: vec![],
+                    parameters: None,
+                })),
+                Volatility::Volatile,
+            ),
+        ] {
+            context.call = call;
+            assert_eq!(volatility(&mut context, &parse("custom(1)")).expect("catalog"), expected);
+        }
+        assert_eq!(
+            coercion_volatility(&mut context, &conversion(0)).expect("catalog"),
+            Volatility::Volatile
+        );
+        context.common = Some(CommonType {
+            target: Type::Builtin(BuiltinType::Integer),
+            inputs: vec![conversion(3)],
+        });
+        assert_eq!(
+            volatility(&mut context, &parse("coalesce(1, 2)")).expect("catalog"),
+            Volatility::Stable
+        );
+        assert_eq!(
+            volatility(&mut context, &parse("coalesce(DISTINCT 1)")).expect("catalog"),
+            Volatility::Volatile
+        );
+    }
+
+    #[test]
+    fn membership_effects_include_shared_array_and_elements() {
+        let mut context = Catalog::default();
+        for (array_conversion, element_conversion) in
+            [(Some(conversion(3)), None), (None, Some(conversion(3)))]
+        {
+            context.membership = Some(MembershipCoercions {
+                array: Some(ArrayCoercions { comparison: comparison(), array: array_conversion }),
+                elements: vec![MembershipElement::Array(element_conversion)],
+            });
+            assert_eq!(
+                volatility(&mut context, &parse("1 IN (2)")).expect("catalog"),
+                Volatility::Stable
+            );
+        }
+    }
+
+    #[test]
+    fn quantified_effects_include_every_field_and_element() {
+        let mut context = Catalog::default();
+        for (resolution, expected) in [
+            (
+                QuantifiedCoercions::Row(vec![
+                    Some(comparison()),
+                    Some(OperatorCoercions { operator: 3, ..comparison() }),
+                ]),
+                Volatility::Stable,
+            ),
+            (QuantifiedCoercions::Row(vec![Some(comparison()), None]), Volatility::Volatile),
+            (
+                QuantifiedCoercions::Scalar {
+                    comparison: comparison(),
+                    elements: QuantifiedElements::Constructor(vec![None, Some(conversion(3))]),
+                    array: None,
+                },
+                Volatility::Stable,
+            ),
+            (
+                QuantifiedCoercions::Scalar {
+                    comparison: comparison(),
+                    elements: QuantifiedElements::PushedCast(vec![Some(conversion(3))]),
+                    array: None,
+                },
+                Volatility::Stable,
+            ),
+        ] {
+            context.quantified = Some(resolution);
+            assert_eq!(
+                volatility(&mut context, &parse("1 = ANY(ARRAY[2, 3])")).expect("catalog"),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn pattern_effects_include_escape_function_and_all_conversions() {
+        let mut context = Catalog::default();
+        for expression in ["'a' LIKE 'b'", "'a' ILIKE 'b'", "'a' SIMILAR TO 'b'"] {
+            for position in 0..5 {
+                context.pattern = Some(PatternCoercions {
+                    operator: 1,
+                    subject: (position == 0).then(|| conversion(3)),
+                    pattern: (position == 1).then(|| conversion(3)),
+                    escape: (position == 2).then(|| conversion(3)),
+                    escape_function: (position == 3).then_some(3),
+                });
+                assert_eq!(
+                    volatility(&mut context, &parse(expression)).expect("catalog"),
+                    if position == 4 { Volatility::Immutable } else { Volatility::Stable }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn case_effects_combine_results_and_operand_comparisons() {
+        let mut context = Catalog {
+            common: Some(CommonType {
+                target: Type::Builtin(BuiltinType::Integer),
+                inputs: vec![conversion(3)],
+            }),
+            ..Catalog::default()
+        };
+        assert_eq!(
+            volatility(&mut context, &parse("CASE WHEN TRUE THEN 1 ELSE 2 END")).expect("catalog"),
+            Volatility::Stable
+        );
+        context.common.as_mut().expect("common type").inputs.clear();
+        for (operator, expected) in [
+            (None, Volatility::Volatile),
+            (Some(OperatorCoercions { operator: 3, ..comparison() }), Volatility::Stable),
+        ] {
+            context.operator = operator;
+            assert_eq!(
+                volatility(&mut context, &parse("CASE 1 WHEN 2 THEN 3 ELSE 4 END"))
+                    .expect("catalog"),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn missing_operator_semantics_are_volatile() {
+        let mut context = Catalog::default();
+        for handle in [0, 2] {
+            context.operator = Some(OperatorCoercions { operator: handle, ..comparison() });
+            assert_eq!(
+                volatility(&mut context, &parse("1 = 2")).expect("catalog"),
+                Volatility::Volatile
+            );
+        }
+    }
+
+    #[test]
+    fn comparison_metadata_errors_propagate_from_compound_operations() {
+        let failed = OperatorCoercions { operator: 5, ..comparison() };
+        let mut context = Catalog {
+            membership: Some(MembershipCoercions {
+                array: None,
+                elements: vec![MembershipElement::Comparison(failed.clone())],
+            }),
+            quantified: Some(QuantifiedCoercions::Scalar {
+                comparison: failed,
+                elements: QuantifiedElements::Whole,
+                array: None,
+            }),
+            pattern: Some(PatternCoercions {
+                operator: 5,
+                subject: None,
+                pattern: None,
+                escape: None,
+                escape_function: None,
+            }),
+            ..Catalog::default()
+        };
+        for expression in ["1 IN (2)", "1 = ANY(ARRAY[2])", "'a' LIKE 'b'"] {
+            assert_eq!(
+                volatility(&mut context, &parse(expression)),
+                Err("operator metadata unavailable")
+            );
+        }
+    }
+}

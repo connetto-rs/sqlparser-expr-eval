@@ -1233,6 +1233,7 @@ mod tests {
         labels: Vec<String>,
         checks: usize,
         fields: Vec<(String, Type<u32>)>,
+        catalog: bool,
     }
 
     impl crate::Context for CatalogContext {
@@ -1244,11 +1245,25 @@ mod tests {
         type OperatorFamily = core::convert::Infallible;
         type Error = core::convert::Infallible;
 
+        fn has_catalog(&self) -> bool {
+            self.catalog
+        }
+
         fn reference(
             &mut self,
             expression: &Expr,
         ) -> Result<Option<crate::Resolved<String, u32>>, Self::Error> {
             let Expr::Identifier(identifier) = expression else { return Ok(None) };
+            if matches!(identifier.value.as_str(), "null_record" | "raising_record") {
+                return Ok(Some(crate::Resolved {
+                    reference: identifier.value.clone(),
+                    evaluation: if identifier.value == "null_record" {
+                        Evaluation::null(Type::Catalog(4))
+                    } else {
+                        Evaluation::raising(Type::Catalog(4))
+                    },
+                }));
+            }
             let identity = match identifier.value.as_str() {
                 "mood" => Type::Catalog(1),
                 "positive" => Type::Catalog(2),
@@ -1327,6 +1342,7 @@ mod tests {
             labels: vec!["sad".into(), "happy".into()],
             checks: 0,
             fields: vec![("mood".into(), Type::Catalog(1)), ("positive".into(), Type::Catalog(2))],
+            catalog: false,
         }
     }
 
@@ -1427,5 +1443,210 @@ mod tests {
             )
             .unwrap(),
         );
+    }
+    #[test]
+    fn null_composite_fields_preserve_nullness_and_identity() {
+        let mut context = catalog_context();
+        let field = catalog_read(&mut context, "(null_record).mood");
+        assert_eq!(field.ty(), Some(&Type::Catalog(1)));
+        assert!(field.values().is_empty() && field.may_be_null());
+        assert!(!field.may_raise());
+        let raising = catalog_read(&mut context, "(raising_record).mood");
+        assert_eq!(raising.ty(), Some(&Type::Catalog(1)));
+        assert!(raising.always_raises());
+    }
+
+    #[test]
+    fn unresolved_fields_and_catalog_names_remain_unknown() {
+        let mut context = catalog_context();
+        for expression in ["(record).missing", "(record)[1]", "missing", "f()"] {
+            let result = catalog_read(&mut context, expression);
+            assert_eq!(result.ty(), None, "{expression}");
+            assert!(result.may_be_null(), "{expression}");
+            assert!(result.may_raise(), "{expression}");
+        }
+        context.catalog = true;
+        let cast = catalog_read(&mut context, "'7'::missing");
+        assert_eq!(cast.ty(), None);
+        assert!(cast.may_raise());
+        assert_eq!(cast.constant(), None);
+        let positive = catalog_read(&mut context, "positive");
+        assert_eq!(positive.ty(), Some(&Type::Catalog(2)));
+        assert!(positive.may_be(&PgValue::Integer(7)));
+    }
+
+    #[test]
+    fn unresolved_catalog_comparison_propagates_operand_errors() {
+        let mut context = catalog_context();
+        context.catalog = true;
+        let result = super::evaluate_comparison(
+            &test_context::parse("raising_record"),
+            &test_context::parse("1"),
+            None,
+            &PostgreSqlDialect {},
+            &PostgreSqlOptions::default(),
+            &mut context,
+            &Guarantees::new(),
+        )
+        .expect("catalog resolution is infallible");
+        assert!(result.always_raises());
+    }
+
+    #[test]
+    fn decided_nested_chains_retain_occurrence_facts() {
+        let expression = test_context::parse("((TRUE AND FALSE) AND TRUE) AND TRUE");
+        let facts = super::evaluate_with_facts(
+            &expression,
+            &PostgreSqlDialect {},
+            &PostgreSqlOptions::default(),
+            &mut ColumnContext::new(),
+            &Guarantees::new(),
+            super::EvaluationSettings::default(),
+        )
+        .expect("context resolves");
+        assert_eq!(facts.evaluation().constant(), Some(&PgValue::Boolean(false)));
+        let root = facts.occurrences().expression();
+        assert_eq!(
+            facts.get(root).expect("root fact").base().constant(),
+            Some(&PgValue::Boolean(false)),
+        );
+    }
+    #[test]
+    fn guarantees_ignore_calls_that_no_longer_resolve() {
+        let mut context = ColumnContext::new()
+            .with_callee("f", test_context::strict_callee(Type::Builtin(BuiltinType::Text)));
+        let options = PostgreSqlOptions::default();
+        let guarantees = implied(
+            &test_context::parse("f() IS NOT NULL"),
+            Outcomes::TRUE,
+            &PostgreSqlDialect {},
+            &options,
+            &mut context,
+            &Guarantees::new(),
+        )
+        .expect("context resolves");
+        let result = evaluate(
+            &test_context::parse("f()"),
+            &PostgreSqlDialect {},
+            &options,
+            &mut ColumnContext::new(),
+            &guarantees,
+        )
+        .expect("context resolves");
+        assert!(result.may_be_null());
+        assert!(result.may_raise());
+    }
+    #[test]
+    fn repeated_nested_chain_readings_preserve_term_facts() {
+        let expression = test_context::parse("((flag) AND (other)) OR fallback");
+        let mut context = ColumnContext::new();
+        for name in ["flag", "other", "fallback"] {
+            context = context.with_column(
+                name,
+                Evaluation::unknown(Type::Builtin(BuiltinType::Boolean)).with_error(false),
+            );
+        }
+        let facts = super::evaluate_with_facts(
+            &expression,
+            &PostgreSqlDialect {},
+            &PostgreSqlOptions::default(),
+            &mut context,
+            &Guarantees::new(),
+            super::EvaluationSettings::default(),
+        )
+        .expect("context resolves");
+        let Expr::BinaryOp { left, .. } = &expression else { panic!("outer chain") };
+        let Expr::Nested(inner) = left.as_ref() else { panic!("nested chain") };
+        let Expr::BinaryOp { left: term, .. } = inner.as_ref() else { panic!("inner chain") };
+        let alias = facts.get(term).expect("nested term facts");
+        let reading = alias.term().expect("peer-conditioned term");
+        assert!(reading.decisive().may_be_true());
+        assert!(reading.decisive().may_be_false());
+        assert!(!reading.decisive().may_raise());
+        assert_eq!(alias.base().ty(), Some(&Type::Builtin(BuiltinType::Boolean)));
+    }
+    #[test]
+    fn depth_limited_readings_do_not_poison_shallower_cache_reads() {
+        let expression = test_context::parse("1 + 2");
+        let mut context = ColumnContext::new();
+        let mut cache = super::ReadCache::default();
+        cache.enable();
+        let mut state = super::State {
+            dialect: &PostgreSqlDialect {},
+            options: &PostgreSqlOptions::default(),
+            context: &mut context,
+            guarantees: &Guarantees::new(),
+            budget: &core::cell::Cell::new(64),
+            cache: &mut cache,
+            scope: super::cache::Scope::default(),
+            depth: super::DEPTH_LIMIT - 1,
+            facts: None,
+            volatility: crate::Volatility::Immutable,
+            last_volatility: crate::Volatility::Immutable,
+        };
+        let limited = super::forward(&mut state, &expression).expect("context resolves");
+        assert_eq!(limited.constant(), None);
+        state.depth = 0;
+        let shallow = super::forward(&mut state, &expression).expect("context resolves");
+        assert_eq!(shallow.constant(), Some(&PgValue::Integer(3)));
+        assert!(!shallow.may_raise());
+    }
+
+    #[test]
+    fn signed_number_ast_facts_preserve_the_valid_sign_reading() {
+        let number = Expr::Value(sqlparser::ast::Value::Number("-7".into(), false).into());
+        let expression = Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr: Box::new(Expr::UnaryOp { op: UnaryOperator::Minus, expr: Box::new(number) }),
+        };
+        let facts = super::evaluate_with_facts(
+            &expression,
+            &PostgreSqlDialect {},
+            &PostgreSqlOptions::default(),
+            &mut ColumnContext::new(),
+            &Guarantees::new(),
+            super::EvaluationSettings::default(),
+        )
+        .expect("context resolves");
+        assert_eq!(facts.evaluation().constant(), Some(&PgValue::Integer(-7)));
+        let Expr::UnaryOp { expr: inner, .. } = &expression else { panic!("outer minus") };
+        let Expr::UnaryOp { expr: number, .. } = inner.as_ref() else { panic!("inner minus") };
+        assert_eq!(
+            facts.get(number).expect("number facts").base().constant(),
+            Some(&PgValue::Integer(-7)),
+        );
+    }
+    #[test]
+    fn depth_limited_chain_terms_have_no_occurrence_facts() {
+        let mut expression = test_context::parse("flag AND other");
+        for _ in 1..super::DEPTH_LIMIT {
+            expression = Expr::UnaryOp { op: UnaryOperator::Not, expr: Box::new(expression) };
+        }
+        let mut context = ColumnContext::new();
+        for name in ["flag", "other"] {
+            context = context.with_column(
+                name,
+                Evaluation::unknown(Type::Builtin(BuiltinType::Boolean)).with_error(false),
+            );
+        }
+        let facts = super::evaluate_with_facts(
+            &expression,
+            &PostgreSqlDialect {},
+            &PostgreSqlOptions::default(),
+            &mut context,
+            &Guarantees::new(),
+            super::EvaluationSettings::default(),
+        )
+        .expect("context resolves");
+        let mut chain = &expression;
+        while let Expr::UnaryOp { expr, .. } = chain {
+            chain = expr;
+        }
+        let Expr::BinaryOp { left, right, .. } = chain else { panic!("chain") };
+        assert!(facts.get(left).is_none());
+        assert!(facts.get(right).is_none());
+        assert!(facts.evaluation().may_be_true());
+        assert!(facts.evaluation().may_be_false());
+        assert!(!facts.evaluation().may_raise());
     }
 }

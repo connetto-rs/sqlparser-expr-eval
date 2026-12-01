@@ -162,12 +162,11 @@ fn record_identity<D: EvalDialect, C: Context>(
     source: &Evaluation<C::Type>,
     data_type: &DataType,
 ) {
-    if state.facts.is_none()
-        || !matches!(
-            occurrence,
-            Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, format: None, .. }
-        )
-        || matches!(crate::support::unnest(operand), Expr::Array(_))
+    let Some(facts) = state.facts.as_mut() else { return };
+    if !matches!(
+        occurrence,
+        Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, format: None, .. }
+    ) || matches!(crate::support::unnest(operand), Expr::Array(_))
     {
         return;
     }
@@ -175,9 +174,7 @@ fn record_identity<D: EvalDialect, C: Context>(
     if source.ty() != Some(&target) {
         return;
     }
-    if let Some(facts) = state.facts.as_mut() {
-        facts.identity_casts.push(super::facts::address(occurrence));
-    }
+    facts.identity_casts.push(super::facts::address(occurrence));
 }
 
 /// The dialect's reading of a cast of the already-evaluated `source`, met
@@ -308,6 +305,45 @@ mod tests {
     }
 
     #[test]
+    fn interval_input_rejects_bad_modifiers_and_keeps_nontext_unknown() {
+        use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+        let dialect = PostgreSqlDialect {};
+        let mut interval = sqlparser::ast::Interval {
+            value: Box::new(sqlparser::ast::Expr::Value(vspan(Value::SingleQuotedString(
+                "1".into(),
+            )))),
+            leading_field: Some(sqlparser::ast::DateTimeField::Second),
+            leading_precision: None,
+            last_field: None,
+            fractional_seconds_precision: Some(7),
+        };
+        assert!(super::interval::<core::convert::Infallible>(&interval).always_raises());
+        interval.fractional_seconds_precision = None;
+        *interval.value = sqlparser::ast::Expr::Value(vspan(Value::Boolean(true)));
+        assert!(super::interval::<core::convert::Infallible>(&interval).constant().is_none());
+        let expression = Parser::new(&dialect)
+            .try_with_sql("INTERVAL $$1 second$$")
+            .unwrap()
+            .parse_expr()
+            .unwrap();
+        let result = crate::evaluate(
+            &expression,
+            &dialect,
+            &crate::PostgreSqlOptions::default(),
+            &mut ctx(),
+            &crate::Guarantees::new(),
+        )
+        .unwrap();
+        assert_eq!(result.constant().map(ToString::to_string), Some("00:00:01".into()));
+        let expression = sqlparser::ast::Expr::Cast {
+            kind: sqlparser::ast::CastKind::Cast,
+            expr: Box::new(sqlparser::ast::Expr::Identifier(sqlparser::ast::Ident::new("value"))),
+            data_type: DataType::Array(sqlparser::ast::ArrayElemTypeDef::None),
+            format: None,
+        };
+        assert!(!super::checks_at_run_time(&mut ctx(), &expression).unwrap());
+    }
+    #[test]
     fn interval_literals_apply_input_fields_and_precision() {
         use sql_values::postgres::{BuiltinType, IntervalFields, IntervalTypmod};
         use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
@@ -344,10 +380,11 @@ mod tests {
                 &crate::Guarantees::new(),
             )
             .expect("infallible");
-            let Some(PgValue::Interval(interval)) = evaluation.constant() else {
-                panic!("{text}: {evaluation:?}")
-            };
-            assert_eq!(interval.to_string(), expected, "{text}");
+            assert_eq!(
+                evaluation.constant().map(ToString::to_string),
+                Some(expected.into()),
+                "{text}"
+            );
             assert_eq!(
                 evaluation.ty(),
                 Some(&crate::Type::Builtin(BuiltinType::Interval(

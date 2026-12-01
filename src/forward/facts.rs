@@ -251,15 +251,7 @@ impl<Handle: Clone + Ord + Debug, Cast> Collector<Handle, Cast> {
             }
         }
         nodes.sort_unstable_by_key(|(address, _)| *address);
-        nodes.dedup_by(|later, earlier| {
-            if later.0 != earlier.0 {
-                return false;
-            }
-            if earlier.1.term.is_none() {
-                earlier.1.term = later.1.term.take();
-            }
-            true
-        });
+        nodes.dedup_by_key(|(address, _)| *address);
         OccurrenceFacts { root, nodes, pushed_casts }
     }
 }

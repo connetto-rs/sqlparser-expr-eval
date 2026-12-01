@@ -858,6 +858,27 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_enum_expressions_and_domain_arrays_remain_unknown() {
+        let mut context = EnumContext {
+            query_element: "kinds".to_string(),
+            labels: ["note".to_string(), "task".to_string()],
+        };
+        for expression in ["missing", "unknown_function(k)"] {
+            let evaluation = crate::evaluate(
+                &crate::test_context::parse(expression),
+                &sqlparser::dialect::PostgreSqlDialect {},
+                &crate::PostgreSqlOptions::default(),
+                &mut context,
+                &crate::Guarantees::new(),
+            )
+            .expect("context resolves");
+            assert!(evaluation.may_raise());
+            assert!(evaluation.ty().is_none());
+        }
+        assert_eq!(Type::Catalog("kind_domain".to_string()).array(&context), None);
+    }
+
+    #[test]
     fn enum_domains_have_no_comparison_order() {
         use crate::EvalDialect;
 
