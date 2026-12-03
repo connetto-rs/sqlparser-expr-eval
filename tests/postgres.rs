@@ -425,9 +425,35 @@ fn string_to_array_of_an_unsettled_argument_stays_unknown() {
         // PostgreSQL 18.7 answers `{NULL,b}`, matching the `NULL` string
         // case-insensitively.
         r#"string_to_array('A,b' COLLATE "ci", ',', 'a')"#,
+        "string_to_array('a,b')",
+        "string_to_array('a,b', ',', '*', '*')",
     ] {
         assert_eq!(folded_array(sql), None, "{sql}");
     }
+}
+
+#[test]
+fn string_to_array_of_a_null_string_is_null_when_the_context_names_no_nulling_argument() {
+    // A context reading `pg_proc` alone knows the function runs on `NULL`
+    // input but not which argument nulls the result.
+    let callee = Callee::new(
+        Some(Builtin::StringToArray),
+        NullInput::CalledOnNull(Vec::new()),
+        NullResult::AnyInput,
+        Volatility::Immutable,
+        CalleeKind::Normal,
+        Type::Builtin(BuiltinType::TextArray),
+        false,
+        false,
+        false,
+        0,
+    );
+    let evaluation = read(
+        context().with_callee("string_to_array", callee),
+        "string_to_array(CAST(NULL AS TEXT), ',')",
+    );
+    assert!(evaluation.is_always_null());
+    assert!(!evaluation.may_raise());
 }
 
 #[test]
