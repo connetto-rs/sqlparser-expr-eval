@@ -20,6 +20,7 @@ struct Catalog {
     quantified: Option<QuantifiedCoercions<u32, u32, u32>>,
     pattern: Option<PatternCoercions<u32, u32, u32, u32>>,
     membership: Option<MembershipCoercions<u32, u32, u32>>,
+    query: Option<QueryEvaluation<u32>>,
     override_root: bool,
     convert_root: bool,
 }
@@ -110,6 +111,13 @@ impl Context for Catalog {
         _: &Expr,
     ) -> Result<Option<MembershipCoercions<u32, u32, u32>>, Infallible> {
         Ok(self.membership.clone())
+    }
+    fn query(
+        &mut self,
+        _: &sqlparser::ast::Query,
+        _: &Guarantees<String, u32>,
+    ) -> Result<QueryEvaluation<u32>, Infallible> {
+        Ok(self.query.clone().unwrap_or_else(QueryEvaluation::unknown))
     }
 }
 
@@ -363,6 +371,32 @@ fn quantified_unknown_arrays_keep_a_null_left_operand() {
         ("2 = ANY(unknown_value)", Outcomes::ANY),
     ] {
         assert_eq!(reading(source, &mut catalog).outcomes(), expected, "{source}");
+    }
+}
+
+/// PostgreSQL 18.7 reads `NULL::int = ANY (SELECT 1 WHERE false)` as `false`,
+/// `= ALL` over it as `true`, and `NULL::int = ANY (SELECT 1)` as `NULL`.
+#[test]
+fn quantified_subqueries_compare_with_their_rows() {
+    let integers = Evaluation::unknown(Type::Builtin(BuiltinType::Integer)).with_null(false);
+    let mut catalog = Catalog {
+        operator: Some(operator(BinaryOperator::Eq, BuiltinType::Boolean)),
+        quantified: Some(QuantifiedCoercions::Scalar {
+            comparison: comparison(),
+            elements: QuantifiedElements::Whole,
+            array: None,
+        }),
+        ..Catalog::default()
+    };
+    for (rows, source, expected) in [
+        (Rows::NONE, "NULL = ANY(SELECT 1)", Outcomes::FALSE),
+        (Rows::NONE, "unknown_value = ANY(SELECT 1)", Outcomes::FALSE),
+        (Rows::NONE, "NULL = ALL(SELECT 1)", Outcomes::TRUE),
+        (Rows::ONE, "NULL = ANY(SELECT 1)", Outcomes::NULL),
+        (Rows::ANY, "NULL = ANY(SELECT 1)", Outcomes::NOT_TRUE),
+    ] {
+        catalog.query = Some(QueryEvaluation::new(rows, Some(vec![integers.clone()]), false));
+        assert_eq!(reading(source, &mut catalog).outcomes(), expected, "{source} over {rows:?}");
     }
 }
 
