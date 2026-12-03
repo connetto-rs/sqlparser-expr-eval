@@ -21,6 +21,7 @@ mod relation;
 mod resolution;
 mod resolution_effects;
 mod scalar;
+mod site;
 mod support;
 #[cfg(test)]
 mod test_context;
@@ -41,7 +42,7 @@ pub use forward::{
 };
 pub use guarantees::{Guarantees, Subject};
 #[cfg(feature = "std")]
-pub use minimal::{Atom, MAX_CONNECTIVES, Minimal, Site, minimal};
+pub use minimal::{Atom, MAX_CONNECTIVES, Minimal, minimal};
 pub use postgres::PostgreSqlOptions;
 pub use relation::{Order, Relation};
 pub use resolution::{
@@ -52,4 +53,5 @@ pub use resolution::{
 };
 pub use resolution_effects::coercion_volatility;
 pub use scalar::{Collation, ScalarType, TextRules, Type};
+pub use site::Site;
 pub use sql_values;
