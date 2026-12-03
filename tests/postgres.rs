@@ -895,6 +895,36 @@ fn an_enum_check_narrows_the_column_to_its_labels() {
 }
 
 #[test]
+fn an_enum_ordering_check_narrows_the_column_by_declaration() {
+    // `project` sorts after `note` as text and before it as a label.
+    for (check, filter, decided) in [
+        ("kind < 'folder'", "kind >= 'folder'", Outcomes::FALSE),
+        ("kind < 'folder'::resource_kind", "kind >= 'folder'::resource_kind", Outcomes::FALSE),
+        ("kind <= 'note'", "kind >= 'folder'", Outcomes::FALSE),
+        ("kind > 'note'", "kind = 'folder'", Outcomes::TRUE),
+        ("kind >= 'note'", "kind = 'project'", Outcomes::FALSE),
+        ("'note' > kind", "kind = 'project'", Outcomes::TRUE),
+        ("NOT kind >= 'note'", "kind = 'project'", Outcomes::TRUE),
+        (
+            "kind < ALL (ARRAY['note', 'folder']::resource_kind[])",
+            "kind = 'project'",
+            Outcomes::TRUE,
+        ),
+        (
+            "kind > ANY (ARRAY['note', 'folder']::resource_kind[])",
+            "kind = 'project'",
+            Outcomes::FALSE,
+        ),
+    ] {
+        let guarantees = restrict(kinds(None), check, Outcomes::TRUE);
+        assert_eq!(outcomes_under(kinds(None), filter, &guarantees), decided, "{check}");
+    }
+    let contradiction =
+        restrict(kinds(None), "kind < 'folder' AND kind >= 'folder'", Outcomes::TRUE);
+    assert!(contradiction.is_impossible());
+}
+
+#[test]
 fn an_enum_cast_reads_a_declared_label_and_raises_on_any_other() {
     let note = read(kinds(None), "'note'::resource_kind");
     assert_eq!(note.constant(), Some(&PgValue::Text("note".into())));
