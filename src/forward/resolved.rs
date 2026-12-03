@@ -10,7 +10,7 @@ use sqlparser::ast::{
 use super::{State, fold, forward, functions};
 use crate::{
     CallArgument, Coercion, Context, EvalDialect, Evaluation, MembershipElement, OperatorCoercions,
-    Outcomes, Type, Unlisted, Values, coerce,
+    Outcomes, ScalarType, Type, Unlisted, Values, coerce,
 };
 
 fn unresolved_operands<'expression, D: EvalDialect, C: Context>(
@@ -403,10 +403,17 @@ fn operator_values<D: EvalDialect, C: Context>(
                 state.dialect.arithmetic(&left, &builtin, &right, state.options, state.context)
             }
             BinaryOperator::StringConcat => {
-                state
-                    .dialect
-                    .concat(&left, &right, state.options, state.context)
-                    .unwrap_or_else(|| Evaluation::unknown(description.returns.clone()))
+                // Each built-in `||` but those over arrays is strict.
+                if description.returns.scalar(state.context) != ScalarType::Array
+                    && (left.is_always_null() || right.is_always_null())
+                {
+                    Evaluation::null(None).with_error(left.may_raise() || right.may_raise())
+                } else {
+                    state
+                        .dialect
+                        .concat(&left, &right, state.options, state.context)
+                        .unwrap_or_else(|| Evaluation::unknown(description.returns.clone()))
+                }
             }
             BinaryOperator::PGRegexMatch | BinaryOperator::PGRegexNotMatch => {
                 let negated = builtin == BinaryOperator::PGRegexNotMatch;

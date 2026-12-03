@@ -212,6 +212,11 @@ fn binary_catalog_semantics() {
         Some(&PgValue::Text("abcd".into()))
     );
     assert_eq!(reading("1 || 2", &mut catalog).constant(), Some(&PgValue::Text("12".into())));
+    for source in ["NULL || 'x'", "'x' || NULL", "NULL || unknown_value"] {
+        assert!(reading(source, &mut catalog).is_always_null(), "{source}");
+    }
+    catalog.operator = Some(operator(BinaryOperator::StringConcat, BuiltinType::IntegerArray));
+    assert!(!reading("unknown_value || NULL", &mut catalog).is_always_null());
     catalog.operator = Some(operator(BinaryOperator::BitwiseAnd, BuiltinType::Integer));
     assert!(reading("1 & 2", &mut catalog).constant().is_none());
     let mut description = operator(BinaryOperator::Plus, BuiltinType::Integer);
