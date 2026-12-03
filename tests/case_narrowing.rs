@@ -22,16 +22,28 @@ const SEARCHED: &str = "CASE WHEN audience = 'everyone' THEN role <> 'admin' ELS
 const SIMPLE: &str = "CASE audience WHEN 'everyone' THEN role <> 'admin' ELSE true END";
 
 /// A context reading `audience` and `role` as non-`NULL` `text`, under a
-/// catalog selecting the built-in operators when `catalog`. With
-/// `checked_results` every `CASE` result converts to a domain over `boolean`
-/// through its check, and with `text_round_trips` the left operand of every
-/// comparison converts through its text output, conversions that may change
-/// a value.
+/// catalog selecting the built-in operators when `catalog`. `results`
+/// selects the common type of a `CASE`, and with `text_round_trips` the left
+/// operand of every comparison converts through its text output, a
+/// conversion that may change a value.
 #[derive(Default)]
 struct Grants {
     catalog: bool,
-    checked_results: bool,
+    results: Results,
     text_round_trips: bool,
+}
+
+/// The common type a catalog selects for the results of a `CASE`.
+#[derive(Clone, Copy, Debug, Default)]
+enum Results {
+    /// `boolean`, which every result already is.
+    #[default]
+    Boolean,
+    /// A domain over `boolean`, each result converting through its check,
+    /// which may change a value.
+    Checked,
+    /// None, the context answering the `CASE` itself as never `NULL`.
+    Unresolved,
 }
 
 impl Grants {
@@ -87,6 +99,11 @@ impl Context for Grants {
         self.catalog
     }
 
+    fn expression(&mut self, expression: &Expr) -> Result<Option<Evaluation<u32>>, Infallible> {
+        Ok((matches!(self.results, Results::Unresolved) && matches!(expression, Expr::Case { .. }))
+            .then(|| Evaluation::unknown(None).with_null(false)))
+    }
+
     fn domain_base(&self, handle: &u32) -> Option<Type<u32>> {
         (*handle == BOOLEAN_DOMAIN).then_some(Type::Builtin(BuiltinType::Boolean))
     }
@@ -124,13 +141,15 @@ impl Context for Grants {
         _: CommonTypeKind,
         inputs: &[&Expr],
     ) -> Result<Option<CommonType<u32, u32>>, Infallible> {
-        let (target, steps) = if self.checked_results {
-            (
-                Type::Catalog(BOOLEAN_DOMAIN),
-                vec![CoercionStep::DomainCheck { domain: BOOLEAN_DOMAIN }],
-            )
-        } else {
-            (Type::Builtin(BuiltinType::Boolean), Vec::new())
+        let (target, steps) = match self.results {
+            Results::Boolean => (Type::Builtin(BuiltinType::Boolean), Vec::new()),
+            Results::Checked => {
+                (
+                    Type::Catalog(BOOLEAN_DOMAIN),
+                    vec![CoercionStep::DomainCheck { domain: BOOLEAN_DOMAIN }],
+                )
+            }
+            Results::Unresolved => return Ok(None),
         };
         Ok(Some(CommonType {
             target: target.clone(),
@@ -201,12 +220,12 @@ fn held<'a>(guarantees: &'a Guarantees<String, u32>, column: &str) -> Option<&'a
 #[test]
 fn a_case_check_refutes_the_row_it_forbids() {
     let row = pinned(pinned(Guarantees::new(), "audience", "everyone"), "role", "admin");
-    for checked_results in [false, true] {
-        let mut context = Grants { checked_results, ..Grants::catalog() };
+    for results in [Results::Boolean, Results::Checked] {
+        let mut context = Grants { results, ..Grants::catalog() };
         for sql in [SEARCHED, SIMPLE] {
             assert!(
                 implied_by(&mut context, sql, Outcomes::NOT_FALSE, &row).is_impossible(),
-                "{sql} checked_results={checked_results}",
+                "{sql} {results:?}",
             );
         }
     }
@@ -219,7 +238,7 @@ fn a_case_check_narrows_the_column_its_taken_arm_reads() {
         (Grants::catalog(), true),
         (Grants::default(), true),
         // A checked result may change its value, so its inputs stay open.
-        (Grants { checked_results: true, ..Grants::catalog() }, false),
+        (Grants { results: Results::Checked, ..Grants::catalog() }, false),
     ] {
         for sql in [SEARCHED, SIMPLE] {
             let narrowed = implied_by(&mut context, sql, Outcomes::NOT_FALSE, &everyone);
@@ -262,6 +281,28 @@ fn a_case_without_else_is_null_past_its_arms() {
         assert!(!may_hold(&narrowed, "audience", "a"));
         assert!(implied_by(&mut context, sql, Outcomes::FALSE, &Guarantees::new()).is_impossible());
     }
+}
+
+#[test]
+fn a_decisive_arm_leaves_no_row_for_later_arms() {
+    let sql = "CASE WHEN audience = 'everyone' THEN role <> 'admin' \
+               WHEN role = 'admin' THEN true ELSE true END";
+    let everyone = pinned(Guarantees::new(), "audience", "everyone");
+    for mut context in [Grants::catalog(), Grants::default()] {
+        let narrowed = implied_by(&mut context, sql, Outcomes::TRUE, &everyone);
+        assert!(!may_hold(&narrowed, "role", "admin"));
+    }
+}
+
+#[test]
+fn a_case_without_a_common_type_narrows_no_arm() {
+    let sql = "CASE WHEN audience = 'a' THEN true END";
+    let resolved = implied_by(&mut Grants::catalog(), sql, Outcomes::TRUE, &Guarantees::new());
+    assert_eq!(held(&resolved, "audience"), Some("a"));
+    let mut context = Grants { results: Results::Unresolved, ..Grants::catalog() };
+    let narrowed = implied_by(&mut context, sql, Outcomes::TRUE, &Guarantees::new());
+    assert!(!narrowed.is_impossible());
+    assert!(may_hold(&narrowed, "audience", "b"));
 }
 
 #[test]
