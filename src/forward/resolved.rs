@@ -541,6 +541,20 @@ fn quantified<D: EvalDialect, C: Context>(
     };
     let (comparison, elements, array) = match resolution {
         crate::QuantifiedCoercions::Scalar { comparison, elements, array } => {
+            // A subquery is compared row by row with its column, never read
+            // as an array.
+            if let Expr::Subquery(query) = crate::support::unnest(right) {
+                let comparisons = [Some(comparison)];
+                return functions::row_subquery(
+                    state,
+                    &[left],
+                    compare_op,
+                    query,
+                    any,
+                    Some(&comparisons),
+                )
+                .map(Some);
+            }
             (comparison, elements, array)
         }
         crate::QuantifiedCoercions::Row(comparisons) => {
