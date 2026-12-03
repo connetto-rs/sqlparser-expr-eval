@@ -344,6 +344,113 @@ fn a_function_returning_null_only_on_null_input_without_arguments_is_never_null(
     assert!(guarantees.is_impossible());
 }
 
+/// `string_to_array` as `pg_proc` declares it, called on `NULL` input,
+/// `NULL` exactly on a `NULL` string, and never raising.
+fn string_to_array_callee() -> Callee<String> {
+    Callee::new(
+        Some(Builtin::StringToArray),
+        NullInput::CalledOnNull(vec![0]),
+        NullResult::OnlyOnNullInput,
+        Volatility::Immutable,
+        CalleeKind::Normal,
+        Type::Builtin(BuiltinType::TextArray),
+        false,
+        false,
+        false,
+        0,
+    )
+}
+
+/// The nullable text `x`, `string_to_array`, and `"ci"`, a collation that
+/// compares case-insensitively and so does not decide `=` by identity.
+fn splitting() -> Ctx {
+    let case_insensitive = TextRules {
+        identity_equality: false,
+        collation: Collation::Named(7),
+        ..TextRules::DEFAULT
+    };
+    context()
+        .with_callee("string_to_array", string_to_array_callee())
+        .with_collation("ci", case_insensitive)
+}
+
+/// The array `sql` always reads as, printed as PostgreSQL prints it, or
+/// `"NULL"` when it is always `NULL`.
+fn folded_array(sql: &str) -> Option<String> {
+    let evaluation = read(splitting(), sql);
+    if evaluation.is_always_null() {
+        return Some("NULL".into());
+    }
+    match evaluation.constant() {
+        Some(PgValue::Array(array)) => Some(array.to_string()),
+        _ => None,
+    }
+}
+
+#[test]
+fn string_to_array_of_constants_folds_as_postgresql_does() {
+    // Each answer is PostgreSQL 18.7's.
+    for (sql, expected) in [
+        ("string_to_array(NULL, ',')", "NULL"),
+        ("string_to_array(CAST(NULL AS TEXT), NULL)", "NULL"),
+        ("string_to_array('', ',')", "{}"),
+        ("string_to_array('', NULL)", "{}"),
+        ("string_to_array('', '')", "{}"),
+        ("string_to_array('abc', NULL)", "{a,b,c}"),
+        ("string_to_array('àé', NULL)", "{à,é}"),
+        ("string_to_array('abc', NULL, 'b')", "{a,NULL,c}"),
+        ("string_to_array('a,b', '')", r#"{"a,b"}"#),
+        ("string_to_array('a,b', '', 'a,b')", "{NULL}"),
+        ("string_to_array(CAST('notes:read,docs:read' AS TEXT), ',')", "{notes:read,docs:read}"),
+        ("string_to_array('a,b,', ',')", r#"{a,b,""}"#),
+        ("string_to_array(',a', ',')", r#"{"",a}"#),
+        ("string_to_array(',', ',')", r#"{"",""}"#),
+        ("string_to_array('a<>b<>c', '<>')", "{a,b,c}"),
+        ("string_to_array('aaa', 'aa')", r#"{"",a}"#),
+        ("string_to_array('a,*,c', ',', '*')", "{a,NULL,c}"),
+        ("string_to_array('a,,c', ',', NULL)", r#"{a,"",c}"#),
+        ("string_to_array('a,,c', ',', '')", "{a,NULL,c}"),
+        ("string_to_array('x', ',', 'x')", "{NULL}"),
+    ] {
+        assert_eq!(folded_array(sql).as_deref(), Some(expected), "{sql}");
+    }
+}
+
+#[test]
+fn string_to_array_of_an_unsettled_argument_stays_unknown() {
+    for sql in [
+        "string_to_array(x, ',')",
+        "string_to_array('a,b', x)",
+        "string_to_array('a,b', ',', x)",
+        // PostgreSQL 18.7 answers `{NULL,b}`, matching the `NULL` string
+        // case-insensitively.
+        r#"string_to_array('A,b' COLLATE "ci", ',', 'a')"#,
+    ] {
+        assert_eq!(folded_array(sql), None, "{sql}");
+    }
+}
+
+#[test]
+fn a_quantified_comparison_over_string_to_array_settles() {
+    // Each answer is PostgreSQL 18.7's.
+    let setting = |text: &str| format!("string_to_array(CAST({text} AS TEXT), ',')");
+    let members = setting("'notes:read,docs:read'");
+    for (sql, expected) in [
+        (format!("'docs:read' = ANY({members})"), Outcomes::TRUE),
+        (format!("'docs:write' = ANY({members})"), Outcomes::FALSE),
+        (format!("'docs:read' = ANY({})", setting("''")), Outcomes::FALSE),
+        (format!("'docs:read' = ANY({})", setting("NULL")), Outcomes::NULL),
+        (format!("'docs:read' <> ALL({members})"), Outcomes::FALSE),
+        (format!("'docs:write' <> ALL({members})"), Outcomes::TRUE),
+        (format!("'docs:read' <> ALL({})", setting("''")), Outcomes::TRUE),
+        (format!("'docs:read' <> ALL({})", setting("NULL")), Outcomes::NULL),
+        ("'z' = ANY(string_to_array('a,*', ',', '*'))".into(), Outcomes::NULL),
+        ("'a' = ANY(string_to_array('a,*', ',', '*'))".into(), Outcomes::TRUE),
+    ] {
+        assert_eq!(outcomes(splitting(), &sql), expected, "{sql}");
+    }
+}
+
 const INTEGER: Type<String> = Type::Builtin(BuiltinType::Integer);
 
 /// Integers `x`, `y` and `z` that are never `NULL` and a nullable integer

@@ -214,6 +214,7 @@ pub(super) fn fold_builtin<C: Context>(
         Builtin::Abs => fold_abs(arguments, returns, context),
         Builtin::Concat => fold_concat(arguments).map(|folded| folded.with_type(returns)),
         Builtin::ConcatWs => fold_concat_ws(arguments, returns),
+        Builtin::StringToArray => fold_string_to_array(arguments, returns),
     }
 }
 
@@ -392,6 +393,56 @@ fn fold_concat_ws<Handle: Clone + Ord + Debug>(
         first = false;
     }
     Some(Evaluation::known(PgValue::Text(out), returns))
+}
+
+/// The `string_to_array` fold of constant arguments. PostgreSQL finds the
+/// delimiter and matches the `NULL` string under the input collation, so
+/// the fold splits only under a collation that decides `=` by identity.
+fn fold_string_to_array<Handle: Clone + Ord + Debug>(
+    arguments: &[Evaluation<Handle>],
+    returns: Option<Type<Handle>>,
+) -> Option<Evaluation<Handle>> {
+    let (string, delimiter, null_string) = match arguments {
+        [string, delimiter] => (string, delimiter, None),
+        [string, delimiter, null_string] => (string, delimiter, Some(null_string)),
+        _ => return None,
+    };
+    if string.is_always_null() {
+        return Some(Evaluation::null(returns));
+    }
+    let rules = arguments
+        .iter()
+        .map(Evaluation::collation)
+        .reduce(|left, right| TextRules::resolved(left, right).unwrap_or(TextRules::UNKNOWN))
+        .unwrap_or(TextRules::DEFAULT);
+    if !rules.identity_equality {
+        return None;
+    }
+    let text = single_text(string)?;
+    let optional_text = |argument: &Evaluation<Handle>| {
+        if argument.is_always_null() { Some(None) } else { single_text(argument).map(Some) }
+    };
+    let delimiter = optional_text(delimiter)?;
+    let null_string = match null_string {
+        Some(null_string) => optional_text(null_string)?,
+        None => None,
+    };
+    let element =
+        |part: &str| (null_string.as_deref() != Some(part)).then(|| PgValue::Text(part.into()));
+    let elements = if text.is_empty() {
+        Vec::new()
+    } else {
+        match delimiter.as_deref() {
+            None => {
+                text.char_indices()
+                    .map(|(start, character)| element(&text[start..start + character.len_utf8()]))
+                    .collect()
+            }
+            Some("") => vec![element(&text)],
+            Some(delimiter) => text.split(delimiter).map(element).collect(),
+        }
+    };
+    Some(Evaluation::known(PgValue::Array(PgArray::new(elements)), returns).with_collation(rules))
 }
 
 /// The one value an evaluation always takes.

@@ -89,6 +89,8 @@ pub enum Builtin {
     Concat,
     /// `concat_ws(text, "any", ...)`.
     ConcatWs,
+    /// `string_to_array(text, text[, text])`.
+    StringToArray,
     /// `count`.
     Count,
 }
