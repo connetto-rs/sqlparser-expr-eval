@@ -3,6 +3,7 @@
 
 use alloc::{
     collections::{BTreeMap, BTreeSet},
+    string::String,
     vec::Vec,
 };
 use core::{cell::Cell, fmt::Debug, ops::Bound};
@@ -17,7 +18,10 @@ use super::{
     context::{Callee, Context, NullInput},
     dialect::EvalDialect,
     domain::{Evaluation, Interval, Outcomes, Unlisted, Values},
-    forward,
+    forward::{
+        self,
+        fold::{Category, comparison_category},
+    },
     guarantees::{Guarantees, Subject},
     relation::Relation,
     scalar::{ScalarType, Type},
@@ -1669,6 +1673,8 @@ fn restriction<C: Context>(
             let greater = matches!(op, CmpOp::Greater { .. });
             if right_scalar.is_number() {
                 ordering_numeric(family, greater, strict, is_true, &right.number_range())
+            } else if let Some(Category::Enum(labels)) = comparison_category(left, right, context) {
+                ordering_labels(family, greater, strict, is_true, right.values(), labels)
             } else if orderable(&left_scalar, &right_scalar) {
                 if let Values::Listed(listed) = right.values()
                     && let (Some(min), Some(max)) =
@@ -1891,6 +1897,57 @@ fn ordering_datum(
         End::Low => Restriction::Side { low: side, high: None },
         End::High => Restriction::Side { low: None, high: side },
     }
+}
+
+/// The labels of an enum, declared as `labels`, that an ordering outcome
+/// against the right side's values admits on the left.
+fn ordering_labels(
+    family: Family,
+    greater: bool,
+    strict: bool,
+    is_true: bool,
+    right: &Values,
+    labels: &[String],
+) -> Restriction {
+    let Values::Listed(listed) = right else {
+        return Restriction::Skip;
+    };
+    let position = |value: &PgValue| {
+        match value {
+            PgValue::Text(text) => labels.iter().position(|label| label == text),
+            _ => None,
+        }
+    };
+    let mut positions = listed.iter().map(position);
+    let Some(Some(first)) = positions.next() else {
+        return Restriction::Skip;
+    };
+    let Some((min, max)) = positions.try_fold((first, first), |(min, max), position| {
+        position.map(|position| (min.min(position), max.max(position)))
+    }) else {
+        return Restriction::Skip;
+    };
+    let bound = ordering_bound(family, greater, strict, is_true);
+    let from = match bound.from {
+        End::Low => min,
+        End::High => max,
+    };
+    let admitted = |position: usize| {
+        match (bound.onto, bound.strict) {
+            (End::Low, true) => position > from,
+            (End::Low, false) => position >= from,
+            (End::High, true) => position < from,
+            (End::High, false) => position <= from,
+        }
+    };
+    Restriction::Keep(
+        labels
+            .iter()
+            .enumerate()
+            .filter(|(position, _)| admitted(*position))
+            .map(|(_, label)| PgValue::Text(label.clone()))
+            .collect(),
+    )
 }
 
 /// Restricts `expression`'s subject by `restriction`, against its values.
