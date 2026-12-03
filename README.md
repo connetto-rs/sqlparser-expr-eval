@@ -254,6 +254,8 @@ assert!(postgres("1 = 1")?.may_be_true());
 assert!(generic("1 = 1")?.may_be_true());
 assert_eq!(postgres("'a' || 'b'")?.constant().map(ToString::to_string).as_deref(), Some("ab"));
 assert!(!generic("'a' || 'b'")?.may_raise());
+assert!(!postgres("'ab' ~ '^a'")?.may_raise());
+assert!(generic("'ab' ~ '^a'")?.may_raise());
 assert_eq!(postgres("+1")?.constant().map(ToString::to_string).as_deref(), Some("1"));
 assert!(!generic("+1")?.may_be_null());
 assert!(postgres("1::text")?.ty() == Some(&Type::Builtin(sqlparser_expr_eval::sql_values::postgres::BuiltinType::Text)));

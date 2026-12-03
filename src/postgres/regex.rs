@@ -341,11 +341,12 @@ impl Regex {
                 }
             }
             Node::Alternation(branches) => {
-                let Some((last, rest)) = branches.split_last() else {
-                    return;
-                };
-                let mut exits = Vec::with_capacity(rest.len());
-                for branch in rest {
+                let mut exits = Vec::with_capacity(branches.len());
+                for (position, branch) in branches.iter().enumerate() {
+                    if position + 1 == branches.len() {
+                        self.compile(branch);
+                        break;
+                    }
                     let split = self.steps.len();
                     self.steps.push(Step::Split(split + 1, 0));
                     self.compile(branch);
@@ -353,7 +354,6 @@ impl Regex {
                     self.steps.push(Step::Jump(0));
                     self.steps[split] = Step::Split(split + 1, self.steps.len());
                 }
-                self.compile(last);
                 let end = self.steps.len();
                 for exit in exits {
                     self.steps[exit] = Step::Jump(end);
@@ -438,7 +438,47 @@ impl Regex {
 
 #[cfg(test)]
 mod tests {
-    use super::Regex;
+    use alloc::{collections::BTreeSet, string::String};
+
+    use sql_values::postgres::{BuiltinType, PgValue};
+
+    use super::{Regex, regex_match};
+    use crate::{
+        Type,
+        domain::{Evaluation, Values},
+        test_context::ColumnContext,
+    };
+
+    /// An evaluation of `ty` that is never `NULL`, never raises and takes
+    /// `values` alone.
+    fn listed(ty: BuiltinType, values: impl IntoIterator<Item = PgValue>) -> Evaluation {
+        Evaluation::new(
+            Type::Builtin(ty),
+            false,
+            false,
+            Values::Listed(values.into_iter().collect::<BTreeSet<_>>()),
+        )
+    }
+
+    #[test]
+    fn an_impossible_operand_makes_the_match_impossible() {
+        let never = Evaluation::impossible(Type::Builtin(BuiltinType::Text));
+        let pattern = listed(BuiltinType::Text, [PgValue::Text(String::from("a"))]);
+        let evaluation = regex_match(&never, false, &pattern, &ColumnContext::new())
+            .expect("both operands are text");
+        assert!(evaluation.is_impossible());
+    }
+
+    /// An untyped operand may list a value that is not text, which the
+    /// match leaves unknown.
+    #[test]
+    fn a_listed_value_that_is_not_text_stays_unknown() {
+        let text = listed(BuiltinType::Text, [PgValue::Text(String::from("a"))]);
+        let number = listed(BuiltinType::Unknown, [PgValue::Integer(1)]);
+        let context = ColumnContext::new();
+        assert!(regex_match(&number, false, &text, &context).is_none());
+        assert!(regex_match(&text, false, &number, &context).is_none());
+    }
 
     /// Patterns PostgreSQL 18 compiles, with texts and whether each matches,
     /// as `SELECT text ~ pattern` answers.
@@ -455,6 +495,8 @@ mod tests {
             ("^[^a]$", "\n", true),
             ("a^b", "ab", false),
             ("^a{0}b$", "b", true),
+            ("^ab?c$", "ac", true),
+            ("^ab?c$", "abbc", false),
             ("^a{1,2}?a$", "aaa", true),
             ("[-a]", "-", true),
             ("[a-]", "-", true),
@@ -490,6 +532,7 @@ mod tests {
     /// what the subset leaves out, all outside the subset.
     #[test]
     fn leaves_out_what_it_does_not_decide() {
+        let deep = format!("{}a{}", "(".repeat(65), ")".repeat(65));
         for pattern in [
             "[z-a]",
             "a**",
@@ -513,6 +556,7 @@ mod tests {
             "a{",
             "a}",
             "((a{100}){100}){100}",
+            deep.as_str(),
         ] {
             assert!(Regex::new(pattern).is_none(), "{pattern}");
         }
