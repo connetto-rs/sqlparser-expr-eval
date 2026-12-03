@@ -1673,8 +1673,11 @@ fn restriction<C: Context>(
             let greater = matches!(op, CmpOp::Greater { .. });
             if right_scalar.is_number() {
                 ordering_numeric(family, greater, strict, is_true, &right.number_range())
-            } else if let Some(Category::Enum(labels)) = comparison_category(left, right, context) {
-                ordering_labels(family, greater, strict, is_true, right.values(), labels)
+            } else if let Some(Category::Enum(labels)) = comparison_category(left, right, context)
+                && let Values::Listed(listed) = right.values()
+                && let Some(span) = label_span(listed, labels)
+            {
+                ordering_labels(family, greater, strict, is_true, labels, span)
             } else if orderable(&left_scalar, &right_scalar) {
                 if let Values::Listed(listed) = right.values()
                     && let (Some(min), Some(max)) =
@@ -1899,34 +1902,35 @@ fn ordering_datum(
     }
 }
 
+/// The declaration positions of the lowest and the highest of `values` among
+/// `labels`, `None` when `values` is empty or holds a value that is no label.
+fn label_span(values: &BTreeSet<PgValue>, labels: &[String]) -> Option<(usize, usize)> {
+    values
+        .iter()
+        .try_fold(None, |span: Option<(usize, usize)>, value| {
+            let position = labels
+                .iter()
+                .position(|label| matches!(value, PgValue::Text(text) if text == label))?;
+            Some(Some(
+                span.map_or((position, position), |(min, max)| {
+                    (min.min(position), max.max(position))
+                }),
+            ))
+        })
+        .flatten()
+}
+
 /// The labels of an enum, declared as `labels`, that an ordering outcome
-/// against the right side's values admits on the left.
+/// against right values spanning the positions `(min, max)` admits on the
+/// left.
 fn ordering_labels(
     family: Family,
     greater: bool,
     strict: bool,
     is_true: bool,
-    right: &Values,
     labels: &[String],
+    (min, max): (usize, usize),
 ) -> Restriction {
-    let Values::Listed(listed) = right else {
-        return Restriction::Skip;
-    };
-    let position = |value: &PgValue| {
-        match value {
-            PgValue::Text(text) => labels.iter().position(|label| label == text),
-            _ => None,
-        }
-    };
-    let mut positions = listed.iter().map(position);
-    let Some(Some(first)) = positions.next() else {
-        return Restriction::Skip;
-    };
-    let Some((min, max)) = positions.try_fold((first, first), |(min, max), position| {
-        position.map(|position| (min.min(position), max.max(position)))
-    }) else {
-        return Restriction::Skip;
-    };
     let bound = ordering_bound(family, greater, strict, is_true);
     let from = match bound.from {
         End::Low => min,
