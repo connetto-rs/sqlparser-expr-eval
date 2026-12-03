@@ -68,6 +68,20 @@ pub trait EvalDialect {
         None
     }
 
+    /// The result of the regular expression match `left ~ right`, or of
+    /// `left !~ right` when `negated`, `None` when it stays unknown.
+    fn regex_match<C: Context>(
+        &self,
+        left: &Evaluation<C::Type>,
+        negated: bool,
+        right: &Evaluation<C::Type>,
+        options: &Self::Options,
+        context: &C,
+    ) -> Option<Evaluation<C::Type>> {
+        let _ = (left, negated, right, options, context);
+        None
+    }
+
     /// The result of `left op right` on the arithmetic operands, folded or
     /// bounded by the dialect's rules.
     fn arithmetic<C: Context>(

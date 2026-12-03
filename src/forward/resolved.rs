@@ -408,6 +408,13 @@ fn operator_values<D: EvalDialect, C: Context>(
                     .concat(&left, &right, state.options, state.context)
                     .unwrap_or_else(|| Evaluation::unknown(description.returns.clone()))
             }
+            BinaryOperator::PGRegexMatch | BinaryOperator::PGRegexNotMatch => {
+                let negated = builtin == BinaryOperator::PGRegexNotMatch;
+                state
+                    .dialect
+                    .regex_match(&left, negated, &right, state.options, state.context)
+                    .unwrap_or_else(|| Evaluation::unknown(description.returns.clone()))
+            }
             _ => Evaluation::unknown(description.returns.clone()),
         };
         return Ok(evaluation.with_type(description.returns));

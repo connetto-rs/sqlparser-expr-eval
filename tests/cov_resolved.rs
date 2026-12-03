@@ -530,3 +530,22 @@ fn generic_catalog_concatenation_keeps_the_declared_type() {
     assert!(result.may_be_null());
     assert!(result.may_raise());
 }
+
+#[test]
+fn catalog_regex_match_folds_and_reads_a_compiling_pattern_as_never_raising() {
+    let mut catalog = Catalog {
+        operator: Some(operator(BinaryOperator::PGRegexMatch, BuiltinType::Boolean)),
+        ..Catalog::default()
+    };
+    let matching = reading("'x' ~ '^[a-z]$'", &mut catalog);
+    assert_eq!(matching.constant(), Some(&PgValue::Boolean(true)));
+    assert!(!matching.may_raise());
+    assert!(reading("'x' ~ '[z-a]'", &mut catalog).may_raise());
+    // An integer operand reaches a `~` the evaluator does not read as a text
+    // match.
+    assert!(reading("two ~ '^2$'", &mut catalog).may_raise());
+    catalog.operator = Some(operator(BinaryOperator::PGRegexNotMatch, BuiltinType::Boolean));
+    let negated = reading("'x' !~ '^[a-z]$'", &mut catalog);
+    assert_eq!(negated.constant(), Some(&PgValue::Boolean(false)));
+    assert!(!negated.may_raise());
+}

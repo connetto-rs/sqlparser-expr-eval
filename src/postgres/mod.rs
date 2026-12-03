@@ -4,6 +4,7 @@ mod arithmetic;
 mod calls;
 mod cast;
 mod comparison;
+mod regex;
 
 use alloc::{collections::BTreeSet, format};
 
@@ -112,6 +113,18 @@ impl EvalDialect for PostgreSqlDialect {
             let error = left.may_raise() || right.may_raise();
             Evaluation::new(Type::Builtin(BuiltinType::Text), null, error, Values::Listed(out))
         })
+    }
+
+    fn regex_match<C: Context>(
+        &self,
+        left: &Evaluation<C::Type>,
+        negated: bool,
+        right: &Evaluation<C::Type>,
+        options: &PostgreSqlOptions,
+        context: &C,
+    ) -> Option<Evaluation<C::Type>> {
+        let _ = options;
+        regex::regex_match(left, negated, right, context)
     }
 
     fn arithmetic<C: Context>(
@@ -390,6 +403,52 @@ mod tests {
         let evaluation = read("'a' || DATE '2024-01-01'", false);
         assert!(matches!(evaluation.values(), Values::Unlisted(_)));
         assert!(!evaluation.may_raise());
+    }
+
+    #[test]
+    fn a_regex_match_against_a_compiling_constant_pattern_never_raises() {
+        let evaluation =
+            read("x ~ '^[a-z_][a-z0-9_]*:(read|write)(,[a-z_]+:(read|write))*$'", false);
+        assert!(evaluation.may_be_true());
+        assert!(evaluation.may_be_false());
+        assert!(evaluation.may_be_null());
+        assert!(!evaluation.may_raise());
+    }
+
+    #[test]
+    fn a_regex_match_of_constants_folds() {
+        use sql_values::postgres::PgValue;
+        for (sql, matches) in [
+            ("'x' ~ '^[a-z]$'", true),
+            ("'xy' ~ '^[a-z]$'", false),
+            ("'xy' !~ '^[a-z]$'", true),
+            ("'teams:read' !~ '^[a-z]+:(read|write)$'", false),
+        ] {
+            let evaluation = read(sql, false);
+            assert_eq!(evaluation.constant(), Some(&PgValue::Boolean(matches)), "{sql}");
+            assert!(!evaluation.may_raise(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_regex_match_over_a_null_operand_is_null() {
+        let evaluation = read("CAST(NULL AS TEXT) ~ '['", false);
+        assert!(evaluation.is_always_null());
+        assert!(!evaluation.may_raise());
+    }
+
+    #[test]
+    fn a_regex_match_may_raise_where_the_pattern_is_unknown_or_refused() {
+        for sql in [
+            "x ~ '[z-a]'",
+            "x ~ 'a**'",
+            "x ~ x",
+            "x ~ ('a' COLLATE \"named\")",
+            "x ~ '(?=a)'",
+            "x ~ '(a)\\1'",
+        ] {
+            assert!(read(sql, false).may_raise(), "{sql}");
+        }
     }
 
     #[test]

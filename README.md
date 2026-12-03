@@ -153,6 +153,13 @@ impl EvalDialect for Engine {
         }
     }
 
+    fn regex_match<C: Context>(&self, left: &Evaluation<C::Type>, negated: bool, right: &Evaluation<C::Type>, _options: &(), context: &C) -> Option<Evaluation<C::Type>> {
+        match self {
+            Self::Postgres(dialect, options) => dialect.regex_match(left, negated, right, options, context),
+            Self::Generic(dialect) => dialect.regex_match(left, negated, right, &(), context),
+        }
+    }
+
     fn arithmetic<C: Context>(
         &self,
         left: &Evaluation<C::Type>,
@@ -247,6 +254,8 @@ assert!(postgres("1 = 1")?.may_be_true());
 assert!(generic("1 = 1")?.may_be_true());
 assert_eq!(postgres("'a' || 'b'")?.constant().map(ToString::to_string).as_deref(), Some("ab"));
 assert!(!generic("'a' || 'b'")?.may_raise());
+assert!(!postgres("'ab' ~ '^a'")?.may_raise());
+assert!(generic("'ab' ~ '^a'")?.may_raise());
 assert_eq!(postgres("+1")?.constant().map(ToString::to_string).as_deref(), Some("1"));
 assert!(!generic("+1")?.may_be_null());
 assert!(postgres("1::text")?.ty() == Some(&Type::Builtin(sqlparser_expr_eval::sql_values::postgres::BuiltinType::Text)));
