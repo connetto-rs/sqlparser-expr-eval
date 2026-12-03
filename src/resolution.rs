@@ -413,8 +413,7 @@ fn structural_narrowing_safe<C: crate::Context>(
         | Expr::In { .. }
         | Expr::Like { .. }
         | Expr::ILike { .. }
-        | Expr::SimilarTo { .. }
-        | Expr::Case { .. } => Ok(false),
+        | Expr::SimilarTo { .. } => Ok(false),
         _ => Ok(true),
     }
 }
