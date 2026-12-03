@@ -153,6 +153,13 @@ impl EvalDialect for Engine {
         }
     }
 
+    fn regex_match<C: Context>(&self, left: &Evaluation<C::Type>, negated: bool, right: &Evaluation<C::Type>, _options: &(), context: &C) -> Option<Evaluation<C::Type>> {
+        match self {
+            Self::Postgres(dialect, options) => dialect.regex_match(left, negated, right, options, context),
+            Self::Generic(dialect) => dialect.regex_match(left, negated, right, &(), context),
+        }
+    }
+
     fn arithmetic<C: Context>(
         &self,
         left: &Evaluation<C::Type>,

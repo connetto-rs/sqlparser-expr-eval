@@ -865,6 +865,17 @@ pub(super) fn binary<D: EvalDialect, C: Context>(
             let and = *op == BinaryOperator::And;
             and_or(state, &support::and_or_terms(left, right, and), [left, right], and)
         }
+        BinaryOperator::PGRegexMatch | BinaryOperator::PGRegexNotMatch => {
+            let subject = forward(state, left)?;
+            let pattern = forward(state, right)?;
+            let negated = *op == BinaryOperator::PGRegexNotMatch;
+            Ok(state
+                .dialect
+                .regex_match(&subject, negated, &pattern, state.options, state.context)
+                .unwrap_or_else(|| {
+                    Evaluation::new(None, true, true, Values::Unlisted(Unlisted::any()))
+                }))
+        }
         _ => {
             // An operator the reading does not model may raise or answer
             // `NULL`.
