@@ -295,7 +295,29 @@ pub(crate) fn array_type(element: BuiltinType) -> Option<BuiltinType> {
     })
 }
 
-pub(crate) fn interval_literal_type(interval: &sqlparser::ast::Interval) -> Option<BuiltinType> {
+/// The `interval` type an `INTERVAL '…' <fields>` literal's qualifier gives
+/// it, `None` for a qualifier PostgreSQL's grammar refuses.
+///
+/// ```
+/// use sqlparser::{ast::Expr, dialect::PostgreSqlDialect, parser::Parser};
+/// use sqlparser_expr_eval::interval_literal_type;
+///
+/// let literal = |sql: &str| {
+///     let expression = Parser::new(&PostgreSqlDialect {})
+///         .try_with_sql(sql)
+///         .expect("valid tokens")
+///         .parse_expr()
+///         .expect("an expression");
+///     let Expr::Interval(interval) = expression else { panic!("an interval literal") };
+///     interval
+/// };
+/// let builtin = interval_literal_type(&literal("INTERVAL '1.5' DAY TO SECOND(2)"))
+///     .expect("a valid qualifier");
+/// assert_eq!(builtin.to_string(), "interval day to second(2)");
+/// assert_eq!(interval_literal_type(&literal("INTERVAL '1' DAY(3)")), None);
+/// ```
+#[must_use]
+pub fn interval_literal_type(interval: &sqlparser::ast::Interval) -> Option<BuiltinType> {
     use sqlparser::ast::DateTimeField;
     let fields = match (&interval.leading_field, &interval.last_field) {
         (None, None) => None,
