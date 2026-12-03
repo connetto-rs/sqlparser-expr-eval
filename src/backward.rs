@@ -10,8 +10,8 @@ use core::{cell::Cell, fmt::Debug, ops::Bound};
 
 use sql_values::postgres::{BuiltinType, IntervalTypmod, PgNumeric, PgValue};
 use sqlparser::ast::{
-    Array, BinaryOperator, CastKind, CharacterLength, DataType, Expr, Function, FunctionArguments,
-    InTarget, Query, UnaryOperator,
+    Array, BinaryOperator, CaseWhen, CastKind, CharacterLength, DataType, Expr, Function,
+    FunctionArguments, InTarget, Query, UnaryOperator,
 };
 
 use super::{
@@ -24,6 +24,7 @@ use super::{
     },
     guarantees::{Guarantees, Subject},
     relation::Relation,
+    resolution::{Coercion, CommonTypeKind},
     scalar::{ScalarType, Type},
     support,
 };
@@ -99,8 +100,10 @@ pub fn implied<D: EvalDialect, C: Context>(
 
 /// Narrows borrowed comparison operands under the selected operator.
 ///
-/// Without a plan, a catalog-free context uses equality. A catalog context
-/// contributes no guarantees.
+/// Without a plan, a catalog-free context uses equality. Where a catalog
+/// context selects no value-preserving operator, the comparison narrows no
+/// operand and leaves the guarantees impossible only when it cannot take
+/// any of `outcomes`.
 ///
 /// # Errors
 ///
@@ -119,19 +122,6 @@ pub fn implied_comparison<D: EvalDialect, C: Context>(
     context: &mut C,
     guarantees: &Guarantees<C::Reference, C::Type>,
 ) -> Result<Guarantees<C::Reference, C::Type>, C::Error> {
-    if outcomes.is_empty() {
-        return Ok(Guarantees::impossible());
-    }
-    let evaluation =
-        forward::evaluate_comparison(left, right, plan, dialect, options, context, guarantees)?;
-    let operator = match plan {
-        Some(plan) => {
-            crate::resolution::preserving_operator(context, plan)?.as_ref().and_then(CmpOp::of)
-        }
-        None if !context.has_catalog() => Some(CmpOp::Eq),
-        None => None,
-    };
-    let Some(operator) = operator else { return Ok(guarantees.clone()) };
     let budget = Cell::new(forward::PATH_BUDGET);
     let mut base = guarantees.clone();
     let mut state = State {
@@ -143,17 +133,8 @@ pub fn implied_comparison<D: EvalDialect, C: Context>(
         cache: &mut forward::ReadCache::default(),
         depth: 0,
     };
-    let mut branches = [None, None, None];
-    for (slot, outcome) in branches.iter_mut().zip(singles(outcomes)) {
-        if let Some(outcome) = outcome
-            && !support::prune(&evaluation, outcome, state.context).outcomes().is_empty()
-        {
-            *slot = Some(branch(&mut state, |state| {
-                comparison(state, left, right, operator, outcome)
-            })?);
-        }
-    }
-    Ok(merged(branches.into_iter().flatten()))
+    planned_comparison(&mut state, left, right, plan, outcomes)?;
+    Ok(base)
 }
 
 /// [`implied`] drawing on the path budget of an enclosing pass.
@@ -336,7 +317,16 @@ fn branch<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     apply: impl FnOnce(&mut State<'_, D, C>) -> Result<(), C::Error>,
 ) -> Result<Guarantees<C::Reference, C::Type>, C::Error> {
-    let mut guarantees = state.guarantees.clone();
+    let guarantees = state.guarantees.clone();
+    narrowed(state, guarantees, apply)
+}
+
+/// `guarantees` after `apply` runs on them in place of the current ones.
+fn narrowed<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    mut guarantees: Guarantees<C::Reference, C::Type>,
+    apply: impl FnOnce(&mut State<'_, D, C>) -> Result<(), C::Error>,
+) -> Result<Guarantees<C::Reference, C::Type>, C::Error> {
     let mut branch_state = State {
         dialect: state.dialect,
         options: state.options,
@@ -378,6 +368,22 @@ fn merged<R: Ord + Clone, H: Clone + Ord + Debug>(
 /// Marks the guarantees impossible.
 fn impossible<D: EvalDialect, C: Context>(state: &mut State<'_, D, C>) {
     *state.guarantees = Guarantees::impossible();
+}
+
+/// Marks the guarantees impossible when `evaluation`, read as a condition,
+/// takes none of `outcomes`.
+fn refute<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    evaluation: &Evaluation<C::Type>,
+    outcomes: Outcomes,
+) {
+    if support::as_condition(evaluation.clone(), state.context)
+        .outcomes()
+        .intersection(outcomes)
+        .is_empty()
+    {
+        impossible(state);
+    }
 }
 
 /// The forward evaluation of `expression` under the current guarantees.
@@ -482,8 +488,13 @@ fn single_node<D: EvalDialect, C: Context>(
     evaluation: &Evaluation<C::Type>,
     outcomes: Outcomes,
 ) -> Result<(), C::Error> {
+    // A shape that may not narrow its inputs still takes no outcome its
+    // reading rules out.
     let operator = match crate::resolution::narrowing(state.context, expression)? {
-        crate::resolution::Narrowing::Unsupported => return Ok(()),
+        crate::resolution::Narrowing::Unsupported => {
+            refute(state, evaluation, outcomes);
+            return Ok(());
+        }
         crate::resolution::Narrowing::Structural => None,
         crate::resolution::Narrowing::Operator(operator) => Some(operator),
     };
@@ -499,13 +510,7 @@ fn single_node<D: EvalDialect, C: Context>(
     // An untyped literal reads through the `boolean` input and has no
     // subject to narrow.
     if evaluation.scalar(state.context) == ScalarType::UnknownLiteral {
-        if support::as_condition(evaluation.clone(), state.context)
-            .outcomes()
-            .intersection(outcomes)
-            .is_empty()
-        {
-            impossible(state);
-        }
+        refute(state, evaluation, outcomes);
         return Ok(());
     }
     if support::could_be_boolean(&evaluation.scalar(state.context)) {
@@ -595,8 +600,164 @@ fn shape<D: EvalDialect, C: Context>(
         Expr::IsNotFalse(inner) => boolean_value(state, inner, false, true, outcomes),
         Expr::IsDistinctFrom(left, right) => distinct(state, left, right, false, outcomes),
         Expr::IsNotDistinctFrom(left, right) => distinct(state, left, right, true, outcomes),
+        Expr::Case { operand, conditions, else_result, .. } => {
+            case(
+                state,
+                expression,
+                operand.as_deref(),
+                conditions,
+                else_result.as_deref(),
+                outcomes,
+            )
+        }
         _ => Ok(()),
     }
+}
+
+/// The inputs of `occurrence`, a `CASE`, taking one outcome. Either an arm's
+/// condition is true where no earlier one is and its result takes the
+/// outcome, or no condition is true and the `ELSE` result, `NULL` without
+/// one, takes it. Under a catalog each result takes the outcome through its
+/// conversion to the `CASE`'s common type.
+fn case<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    occurrence: &Expr,
+    operand: Option<&Expr>,
+    arms: &[CaseWhen],
+    default: Option<&Expr>,
+    outcomes: Outcomes,
+) -> Result<(), C::Error> {
+    // The common type lists the default's conversion first.
+    let conversions = if state.context.has_catalog() {
+        let inputs: Vec<&Expr> =
+            default.into_iter().chain(arms.iter().map(|arm| &arm.result)).collect();
+        match state.context.common_type(CommonTypeKind::Case, &inputs)? {
+            Some(common) if common.inputs.len() == inputs.len() => Some(common.inputs),
+            _ => return Ok(()),
+        }
+    } else {
+        None
+    };
+    let conversion = |position: usize| conversions.as_ref().map(|inputs| &inputs[position]);
+    let offset = usize::from(default.is_some());
+    let mut branches = Vec::with_capacity(arms.len() + 1);
+    // The guarantees under which no arm read so far has a true condition.
+    let mut unmatched = state.guarantees.clone();
+    for (position, arm) in arms.iter().enumerate() {
+        if unmatched.is_impossible() {
+            break;
+        }
+        branches.push(narrowed(state, unmatched.clone(), |state| {
+            case_condition(state, occurrence, operand, arm, position, Outcomes::TRUE)?;
+            case_result(state, &arm.result, conversion(position + offset), outcomes)
+        })?);
+        unmatched = narrowed(state, unmatched, |state| {
+            case_condition(state, occurrence, operand, arm, position, Outcomes::NOT_TRUE)
+        })?;
+    }
+    // No row reaching the end, or an outcome a missing `ELSE` cannot take,
+    // leaves no branch for the end.
+    match default {
+        _ if unmatched.is_impossible() => {}
+        Some(default) => {
+            branches.push(narrowed(state, unmatched, |state| {
+                case_result(state, default, conversion(0), outcomes)
+            })?);
+        }
+        None if outcomes.null => branches.push(unmatched),
+        None => {}
+    }
+    merge(state, branches);
+    Ok(())
+}
+
+/// Narrows the guarantees so that the condition of `arm`, at `position` in
+/// `occurrence`, takes one of `outcomes`. A simple `CASE` compares its
+/// operand with the arm's value under the arm's selected equality.
+fn case_condition<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    occurrence: &Expr,
+    operand: Option<&Expr>,
+    arm: &CaseWhen,
+    position: usize,
+    outcomes: Outcomes,
+) -> Result<(), C::Error> {
+    let Some(operand) = operand else {
+        return node(state, &arm.condition, outcomes);
+    };
+    let plan = if state.context.has_catalog() {
+        state.context.case_comparison(occurrence, position)?
+    } else {
+        None
+    };
+    planned_comparison(state, operand, &arm.condition, plan.as_ref(), outcomes)
+}
+
+/// Narrows the guarantees so that `result`, read through `conversion` when
+/// a catalog converts it, takes one of `outcomes`. A conversion that may
+/// change the value leaves the result's inputs unnarrowed.
+fn case_result<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    result: &Expr,
+    conversion: Option<&Coercion<C::Cast, C::Type>>,
+    outcomes: Outcomes,
+) -> Result<(), C::Error> {
+    if let Some(conversion) = conversion
+        && !crate::resolution::preserving(state.context, conversion)?
+    {
+        let evaluation = forward_of(state, result)?;
+        let evaluation = crate::coercion::apply(state.context, evaluation, conversion, false)?;
+        refute(state, &evaluation, outcomes);
+        return Ok(());
+    }
+    node(state, result, outcomes)
+}
+
+/// Narrows the guarantees so that `left` compared with `right` under `plan`
+/// takes one of `outcomes`. Without a plan, a catalog-free context uses
+/// equality. A catalog context without a value-preserving operator narrows
+/// no operand.
+fn planned_comparison<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    left: &Expr,
+    right: &Expr,
+    plan: Option<&crate::OperatorCoercions<C::Operator, C::Cast, C::Type>>,
+    outcomes: Outcomes,
+) -> Result<(), C::Error> {
+    let evaluation = forward::evaluate_comparison_within(
+        left,
+        right,
+        plan,
+        state.dialect,
+        state.options,
+        state.context,
+        state.guarantees,
+        state.budget,
+        state.cache,
+    )?;
+    let operator = match plan {
+        Some(plan) => {
+            crate::resolution::preserving_operator(state.context, plan)?
+                .as_ref()
+                .and_then(CmpOp::of)
+        }
+        None if !state.context.has_catalog() => Some(CmpOp::Eq),
+        None => None,
+    };
+    let mut branches = Vec::new();
+    for outcome in singles(outcomes).into_iter().flatten() {
+        if support::prune(&evaluation, outcome, state.context).outcomes().is_empty() {
+            continue;
+        }
+        let Some(operator) = operator else {
+            // Without a value-preserving operator no outcome narrows an
+            // operand.
+            return Ok(());
+        };
+        branches.push(branch(state, |state| comparison(state, left, right, operator, outcome))?);
+    }
+    merge(state, branches);
+    Ok(())
 }
 
 /// The inputs of the flat `AND`/`OR` chain of `terms` taking one outcome.

@@ -83,14 +83,43 @@ pub fn evaluate_comparison<D: EvalDialect, C: Context>(
     context: &mut C,
     guarantees: &Guarantees<C::Reference, C::Type>,
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    let budget = Cell::new(PATH_BUDGET);
+    evaluate_comparison_within(
+        left,
+        right,
+        plan,
+        dialect,
+        options,
+        context,
+        guarantees,
+        &Cell::new(PATH_BUDGET),
+        &mut ReadCache::default(),
+    )
+}
+
+/// [`evaluate_comparison`] drawing on the path budget and the occurrence
+/// cache of an enclosing pass.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the inference environment shares its budget and occurrence cache with the enclosing pass"
+)]
+pub(super) fn evaluate_comparison_within<D: EvalDialect, C: Context>(
+    left: &Expr,
+    right: &Expr,
+    plan: Option<&crate::OperatorCoercions<C::Operator, C::Cast, C::Type>>,
+    dialect: &D,
+    options: &D::Options,
+    context: &mut C,
+    guarantees: &Guarantees<C::Reference, C::Type>,
+    budget: &Cell<u32>,
+    cache: &mut ReadCache<C::Reference, C::Type>,
+) -> Result<Evaluation<C::Type>, C::Error> {
     let mut state = State {
         dialect,
         options,
         context,
         guarantees,
-        budget: &budget,
-        cache: &mut ReadCache::default(),
+        budget,
+        cache,
         scope: cache::Scope::default(),
         depth: 0,
         facts: None,
