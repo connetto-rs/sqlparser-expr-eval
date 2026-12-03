@@ -212,11 +212,25 @@ fn binary_catalog_semantics() {
         Some(&PgValue::Text("abcd".into()))
     );
     assert_eq!(reading("1 || 2", &mut catalog).constant(), Some(&PgValue::Text("12".into())));
+    let mut concat = operator(BinaryOperator::StringConcat, BuiltinType::Text);
+    concat.function = Some(1);
+    catalog.operator = Some(concat.clone());
+    catalog.callee = Some(callee(None, BuiltinType::Text));
     for source in ["NULL || 'x'", "'x' || NULL", "NULL || unknown_value"] {
         assert!(reading(source, &mut catalog).is_always_null(), "{source}");
     }
-    catalog.operator = Some(operator(BinaryOperator::StringConcat, BuiltinType::IntegerArray));
+    // `array_append` runs on a `NULL` element, whatever type the catalog
+    // declares the operator returning.
+    let mut append = callee(None, BuiltinType::IntegerArray);
+    append.null_input = NullInput::CalledOnNull(Vec::new());
+    append.null_result = NullResult::AnyInput;
+    catalog.callee = Some(append);
     assert!(!reading("unknown_value || NULL", &mut catalog).is_always_null());
+    catalog.callee = None;
+    assert!(!reading("NULL || 'x'", &mut catalog).is_always_null());
+    concat.function = None;
+    catalog.operator = Some(concat);
+    assert!(!reading("NULL || 'x'", &mut catalog).is_always_null());
     catalog.operator = Some(operator(BinaryOperator::BitwiseAnd, BuiltinType::Integer));
     assert!(reading("1 & 2", &mut catalog).constant().is_none());
     let mut description = operator(BinaryOperator::Plus, BuiltinType::Integer);

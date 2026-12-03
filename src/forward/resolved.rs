@@ -10,7 +10,7 @@ use sqlparser::ast::{
 use super::{State, fold, forward, functions};
 use crate::{
     CallArgument, Coercion, Context, EvalDialect, Evaluation, MembershipElement, OperatorCoercions,
-    Outcomes, ScalarType, Type, Unlisted, Values, coerce,
+    Outcomes, Type, Unlisted, Values, coerce,
 };
 
 fn unresolved_operands<'expression, D: EvalDialect, C: Context>(
@@ -403,10 +403,18 @@ fn operator_values<D: EvalDialect, C: Context>(
                 state.dialect.arithmetic(&left, &builtin, &right, state.options, state.context)
             }
             BinaryOperator::StringConcat => {
-                // Each built-in `||` but those over arrays is strict.
-                if description.returns.scalar(state.context) != ScalarType::Array
-                    && (left.is_always_null() || right.is_always_null())
-                {
+                // A `NULL` operand nulls `||` where its function is strict
+                // there, as `textcat` is and `array_append` is not.
+                let nulled = match &description.function {
+                    Some(function) => {
+                        state.context.function(function)?.is_some_and(|callee| {
+                            left.is_always_null() && callee.null_input.nulls_at(0)
+                                || right.is_always_null() && callee.null_input.nulls_at(1)
+                        })
+                    }
+                    None => false,
+                };
+                if nulled {
                     Evaluation::null(None).with_error(left.may_raise() || right.may_raise())
                 } else {
                     state
