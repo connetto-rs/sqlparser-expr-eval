@@ -3,7 +3,7 @@
 use quine_mc_cluskey::Bool;
 use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator, Value};
 
-use crate::Volatility;
+use crate::{Site, Volatility};
 
 /// The most `AND` and `OR` connectives a condition [`minimal`] reads may
 /// hold, which bounds both the Quine–McCluskey search and the truth table.
@@ -12,18 +12,6 @@ pub const MAX_CONNECTIVES: usize = 7;
 // A condition reads at most one atom more than its connectives, and
 // Quine–McCluskey names at most 32.
 const _: () = assert!(MAX_CONNECTIVES < 32);
-
-/// Where a condition sits, which decides the outcomes that act alike.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Site {
-    /// A `CHECK` or domain constraint, which admits true and `NULL` alike.
-    Check,
-    /// A policy, `WHERE`, `ON`, index predicate or PL/pgSQL condition, which
-    /// rejects false and `NULL` alike.
-    Filter,
-    /// A stored or returned value, where true, false and `NULL` all differ.
-    Value,
-}
 
 /// What the caller knows of an atom, a maximal subexpression that is not
 /// `AND`, `OR`, `NOT`, a parenthesis or a `TRUE`, `FALSE` or `NULL` literal.
@@ -592,7 +580,7 @@ fn connect(operands: &[Bool], op: &BinaryOperator, leaves: &[Leaf<'_>]) -> Expr 
 mod tests {
     use sqlparser::{ast::Expr, dialect::PostgreSqlDialect, parser::Parser};
 
-    use super::{Truth, negates, negation};
+    use super::{Site, Truth, negates, negation};
 
     const T: Truth = Truth::True;
     const F: Truth = Truth::False;
@@ -683,5 +671,20 @@ mod tests {
     #[test]
     fn negated_boolean_tests_match_postgresql() {
         assert_negations(BOOLEAN_TESTS, &TESTED);
+    }
+
+    #[test]
+    fn a_negated_site_merges_the_outcomes_negation_maps_onto_merged_ones() {
+        for site in [Site::Check, Site::Filter, Site::Value] {
+            for left in [T, F, N] {
+                for right in [T, F, N] {
+                    assert_eq!(
+                        left.agrees(right, site.negated()),
+                        left.not().agrees(right.not(), site),
+                        "{left:?} and {right:?} under NOT at {site:?}",
+                    );
+                }
+            }
+        }
     }
 }
