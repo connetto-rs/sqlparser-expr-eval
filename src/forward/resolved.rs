@@ -662,7 +662,11 @@ fn compare_array<D: EvalDialect, C: Context>(
         let element =
             Evaluation::unknown(element_type).with_error(false).with_collation(right.collation());
         let compared = operator(state, comparison, left.clone(), element, None)?;
-        return Ok(Evaluation::condition(Outcomes::ANY, raises || compared.may_raise()));
+        // Over several elements the quantifier takes an outcome one of them
+        // takes, and over none it takes `false` for `ANY` and `true` for `ALL`.
+        let empty = if any { Outcomes::FALSE } else { Outcomes::TRUE };
+        let outcomes = outcomes.union(empty).union(compared.outcomes());
+        return Ok(Evaluation::condition(outcomes, raises || compared.may_raise()));
     };
     let left = operand(state.context, left.clone(), comparison.left.as_ref())?;
     for value in arrays {

@@ -342,6 +342,30 @@ fn quantified_constructor_plans_apply_element_conversions() {
     }
 }
 
+/// A `NULL` left operand compared through a strict operator makes no element
+/// match, so `ANY` over an array of unknown elements is `false` or `NULL` and
+/// `ALL` is `true` or `NULL`, `false` and `true` being what an empty array
+/// gives.
+#[test]
+fn quantified_unknown_arrays_keep_a_null_left_operand() {
+    let mut catalog = Catalog {
+        operator: Some(operator(BinaryOperator::Eq, BuiltinType::Boolean)),
+        quantified: Some(QuantifiedCoercions::Scalar {
+            comparison: comparison(),
+            elements: QuantifiedElements::Whole,
+            array: None,
+        }),
+        ..Catalog::default()
+    };
+    for (source, expected) in [
+        ("NULL = ANY(unknown_value)", Outcomes::NOT_TRUE),
+        ("NULL = ALL(unknown_value)", Outcomes::NOT_FALSE),
+        ("2 = ANY(unknown_value)", Outcomes::ANY),
+    ] {
+        assert_eq!(reading(source, &mut catalog).outcomes(), expected, "{source}");
+    }
+}
+
 #[test]
 fn row_quantified_requires_matching_row_shape() {
     let mut catalog = Catalog {
