@@ -5,6 +5,7 @@ use core::fmt::Debug;
 
 use sqlparser::ast::{
     BinaryOperator, CastKind, CharacterLength, DataType, ExactNumberInfo, Expr, Function,
+    FunctionArg, FunctionArgExpr, FunctionArguments,
 };
 
 use crate::{
@@ -189,15 +190,22 @@ pub trait EvalDialect {
     }
 
     /// The position of the argument a `length`-like call that may reach
-    /// `callees` counts the characters of.
+    /// `callees` counts, and what it counts of it. A dialect without its own
+    /// reading counts `length`, `char_length`, `character_length` and
+    /// `octet_length` as bytes when no declared function answers the call,
+    /// since an engine counting characters counts no more than the bytes.
     fn counted_length_argument<H>(
         &self,
         call: &Function,
         callees: &[Callee<H>],
         options: &Self::Options,
-    ) -> Option<usize> {
-        let _ = (call, callees, options);
-        None
+    ) -> Option<(usize, LengthUnit)> {
+        let _ = options;
+        let name = undeclared_single_argument_name(call, callees)?;
+        ["length", "char_length", "character_length", "octet_length"]
+            .iter()
+            .any(|counting| name.eq_ignore_ascii_case(counting))
+            .then_some((0, LengthUnit::Bytes))
     }
 
     /// Whether the engine reduces an `AND` chain holding a `false` term, or
@@ -223,6 +231,61 @@ pub trait EvalDialect {
     fn row_keyword_constructs_rows(&self, options: &Self::Options) -> bool {
         let _ = options;
         false
+    }
+}
+
+/// What a `length`-like call counts of its argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LengthUnit {
+    /// The characters of text.
+    Characters,
+    /// The bytes of text, one to four for each character.
+    Bytes,
+}
+
+/// Whether `call` takes one plain argument outside a window.
+pub(crate) fn single_plain_argument(call: &Function) -> bool {
+    let FunctionArguments::List(list) = &call.args else {
+        return false;
+    };
+    call.over.is_none()
+        && matches!(list.args.as_slice(), [FunctionArg::Unnamed(FunctionArgExpr::Expr(_))])
+}
+
+/// The unqualified name of `call` when it takes one plain argument outside a
+/// window and no declared function answers it.
+fn undeclared_single_argument_name<'call, H>(
+    call: &'call Function,
+    callees: &[Callee<H>],
+) -> Option<&'call str> {
+    if !callees.is_empty() || !single_plain_argument(call) {
+        return None;
+    }
+    let [name] = call.name.0.as_slice() else {
+        return None;
+    };
+    name.as_ident().map(|ident| ident.value.as_str())
+}
+
+/// SQLite's `length` counts the characters of text and `octet_length` its
+/// bytes, a blob's bytes and a number's characters left unread.
+impl EvalDialect for sqlparser::dialect::SQLiteDialect {
+    type Options = ();
+
+    fn counted_length_argument<H>(
+        &self,
+        call: &Function,
+        callees: &[Callee<H>],
+        _options: &Self::Options,
+    ) -> Option<(usize, LengthUnit)> {
+        let name = undeclared_single_argument_name(call, callees)?;
+        if name.eq_ignore_ascii_case("length") {
+            Some((0, LengthUnit::Characters))
+        } else if name.eq_ignore_ascii_case("octet_length") {
+            Some((0, LengthUnit::Bytes))
+        } else {
+            None
+        }
     }
 }
 
@@ -252,6 +315,5 @@ default_dialect! {
     sqlparser::dialect::RedshiftSqlDialect,
     sqlparser::dialect::SnowflakeDialect,
     sqlparser::dialect::SparkSqlDialect,
-    sqlparser::dialect::SQLiteDialect,
     sqlparser::dialect::TeradataDialect,
 }

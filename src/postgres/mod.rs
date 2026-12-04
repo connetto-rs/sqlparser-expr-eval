@@ -12,17 +12,14 @@ pub(crate) use calls::extremum;
 pub(crate) use cast::{cast_raises, numeric_typmod_raises};
 use sql_values::postgres::{BuiltinType, PgValue};
 use sqlparser::{
-    ast::{
-        BinaryOperator, CastKind, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
-        FunctionArguments, Value,
-    },
+    ast::{BinaryOperator, CastKind, DataType, Expr, Function, Value},
     dialect::PostgreSqlDialect,
 };
 
 use crate::{
     Comparison, Context, Order, Type,
     context::{Builtin, Callee},
-    dialect::EvalDialect,
+    dialect::{EvalDialect, LengthUnit, single_plain_argument},
     domain::{Evaluation, Values},
     scalar::{ScalarType, TextRules},
     support,
@@ -210,20 +207,18 @@ impl EvalDialect for PostgreSqlDialect {
         call: &Function,
         callees: &[Callee<H>],
         options: &PostgreSqlOptions,
-    ) -> Option<usize> {
+    ) -> Option<(usize, LengthUnit)> {
         let _ = options;
-        if call.over.is_some() {
-            return None;
-        }
-        let FunctionArguments::List(list) = &call.args else {
+        let [first, ..] = callees else {
             return None;
         };
-        let [FunctionArg::Unnamed(FunctionArgExpr::Expr(_))] = list.args.as_slice() else {
-            return None;
+        let unit = match first.builtin? {
+            Builtin::Length => LengthUnit::Characters,
+            Builtin::OctetLength => LengthUnit::Bytes,
+            _ => return None,
         };
-        let builtin = !callees.is_empty()
-            && callees.iter().all(|callee| callee.builtin == Some(Builtin::Length));
-        builtin.then_some(0)
+        let agreed = callees.iter().all(|callee| callee.builtin == first.builtin);
+        (agreed && single_plain_argument(call)).then_some((0, unit))
     }
 
     /// `eval_const_expressions` simplifies every argument of an `AND` or an

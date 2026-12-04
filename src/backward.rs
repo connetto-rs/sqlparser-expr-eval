@@ -11,12 +11,12 @@ use core::{cell::Cell, fmt::Debug, ops::Bound};
 use sql_values::postgres::{BuiltinType, IntervalTypmod, PgNumeric, PgValue};
 use sqlparser::ast::{
     Array, BinaryOperator, CaseWhen, CastKind, CharacterLength, DataType, Expr, Function,
-    FunctionArg, FunctionArgExpr, FunctionArguments, InTarget, Query, UnaryOperator,
+    FunctionArguments, InTarget, Query, UnaryOperator,
 };
 
 use super::{
-    context::{Builtin, Callee, Context, NullInput},
-    dialect::EvalDialect,
+    context::{Callee, Context, NullInput},
+    dialect::{EvalDialect, LengthUnit},
     domain::{Evaluation, Interval, Outcomes, Unlisted, Values},
     forward::{
         self,
@@ -1644,7 +1644,7 @@ fn side_null_branch<D: EvalDialect, C: Context>(
     branch(state, |s| {
         match side {
             Expr::Function(call) => {
-                if let Some(arg) = length_argument(s, call)? {
+                if let Some((arg, _)) = length_argument(s, call)? {
                     return restrict_none(s, arg);
                 }
                 let arguments = support::call_arguments(call);
@@ -2215,18 +2215,19 @@ fn apply_side<H: Clone + Ord + Debug>(
     Values::Listed(kept)
 }
 
-/// The argument whose characters a call counts under the dialect, `None`
-/// when the call does not count its argument.
+/// The argument a call counts under the dialect and what it counts of it,
+/// `None` when the call does not count its argument.
 fn length_argument<'e, D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     call: &'e Function,
-) -> Result<Option<&'e Expr>, C::Error> {
+) -> Result<Option<(&'e Expr, LengthUnit)>, C::Error> {
     let callees = state.context.callees(call)?;
-    let Some(position) = state.dialect.counted_length_argument(call, &callees, state.options)
+    let Some((position, unit)) =
+        state.dialect.counted_length_argument(call, &callees, state.options)
     else {
         return Ok(None);
     };
-    Ok(argument_at(call, position).map(support::unnest))
+    Ok(argument_at(call, position).map(|argument| (support::unnest(argument), unit)))
 }
 
 /// The argument expression at `position` of a call, `None` where an
@@ -2251,44 +2252,22 @@ fn restrict_counted_argument<D: EvalDialect, C: Context>(
     let Expr::Function(call) = side else {
         return Ok(());
     };
-    if let Some(arg) = length_argument(state, call)? {
-        if let Some(length) = length_restriction(family, op, is_true, other, state.context) {
-            apply_length(state, arg, &length)?;
-        }
-    } else if let Some(arg) = byte_length_argument(state, call)?
-        && let Some(bytes) = length_restriction(family, op, is_true, other, state.context)
-        && forward_of(state, arg)?.scalar(state.context).is_text()
+    if let Some((arg, unit)) = length_argument(state, call)?
+        && let Some(count) = length_restriction(family, op, is_true, other, state.context)
     {
-        // `octet_length` also counts `bytea` and `bit`, whose bytes say
-        // nothing about characters.
-        apply_length(state, arg, &characters_in_bytes(&bytes))?;
+        let characters = match unit {
+            LengthUnit::Characters => count,
+            LengthUnit::Bytes => characters_in_bytes(&count),
+        };
+        apply_length(state, arg, &characters)?;
     }
     Ok(())
 }
 
-/// The argument of an `octet_length` call, `None` for any other call.
-fn byte_length_argument<'e, D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
-    call: &'e Function,
-) -> Result<Option<&'e Expr>, C::Error> {
-    if call.over.is_some() {
-        return Ok(None);
-    }
-    let FunctionArguments::List(list) = &call.args else {
-        return Ok(None);
-    };
-    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(arg))] = list.args.as_slice() else {
-        return Ok(None);
-    };
-    let callees = state.context.callees(call)?;
-    let counts_bytes = !callees.is_empty()
-        && callees.iter().all(|callee| callee.builtin == Some(Builtin::OctetLength));
-    Ok(counts_bytes.then(|| support::unnest(arg)))
-}
-
 /// The character counts a text of `bytes` bytes may hold. A character takes
-/// one to four bytes in every server encoding, so the bytes bound the
-/// characters from above as they stand and from below at a quarter.
+/// one to four bytes in every encoding the engines store text in, so the
+/// bytes bound the characters from above as they stand and from below at a
+/// quarter.
 fn characters_in_bytes(bytes: &Interval<PgNumeric>) -> Interval<PgNumeric> {
     let fewest_bytes = match numeric_bound(&bytes.low) {
         Bound::Included(fewest) => Some(fewest),
@@ -2319,54 +2298,51 @@ fn length_restriction<C: Context>(
     }
 }
 
-/// Restricts the argument of a length-like call to the lengths `range`
-/// admits, making it non-`NULL`.
+/// Restricts the text a length-like call counts to the character counts
+/// `range` admits, making the argument non-`NULL`. The other values of an
+/// untyped argument keep, and a typed argument other than text, such as
+/// `bytea` or `char(n)`, may count any length.
 fn apply_length<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     arg: &Expr,
     range: &Interval<PgNumeric>,
 ) -> Result<(), C::Error> {
     let evaluation = forward_of(state, arg)?;
-    if matches!(evaluation.scalar(state.context), ScalarType::Unknown | ScalarType::Other) {
-        // A type the evaluator does not model, such as `char(n)`, may hold
-        // text of any length.
+    let untyped = evaluation.ty().is_none();
+    let scalar = evaluation.scalar(state.context);
+    if !untyped && !scalar.is_text() && scalar != ScalarType::UnknownLiteral {
         return Ok(());
     }
-    if !evaluation.scalar(state.context).is_text()
-        && evaluation.scalar(state.context) != ScalarType::UnknownLiteral
-    {
-        // A length only bounds text; anything else cannot satisfy the
-        // outcome.
-        impossible(state);
-        return Ok(());
-    }
-    let Some(values) = apply_length_values(&evaluation, range) else {
+    let Some(values) = apply_length_values(&evaluation, range, untyped) else {
         impossible(state);
         return Ok(());
     };
     restrict_subject(state, arg, evaluation.clone().with_values(values).with_null(false))
 }
 
-/// The values of `evaluation` whose lengths `range` admits.
+/// The values of `evaluation` whose lengths `range` admits, the values other
+/// than text kept, `None` when `range` leaves a text-typed value none.
 fn apply_length_values<H: Clone + Ord + Debug>(
     evaluation: &Evaluation<H>,
     range: &Interval<PgNumeric>,
+    untyped: bool,
 ) -> Option<Values> {
     match evaluation.values() {
         Values::Listed(listed) => {
             let kept: BTreeSet<PgValue> = listed
                 .iter()
-                .filter_map(|value| {
-                    let length = crate::scalar::text_length(value)?;
-                    let number = support::count_numeric(length)?;
-                    range.contains(&number).then(|| value.clone())
+                .filter(|value| {
+                    crate::scalar::text_length(value).is_none_or(|length| {
+                        support::count_numeric(length).is_some_and(|number| range.contains(&number))
+                    })
                 })
+                .cloned()
                 .collect();
             Some(Values::Listed(kept))
         }
         Values::Unlisted(unlisted) => {
             let narrowed = u64_range_to_numeric(&unlisted.length).meet(range);
-            if narrowed.is_empty() {
+            if narrowed.is_empty() && !untyped {
                 return None;
             }
             Some(Values::Unlisted(Unlisted {
@@ -3618,8 +3594,8 @@ mod tests {
             _call: &Function,
             _callees: &[crate::Callee<H>],
             _options: &Self::Options,
-        ) -> Option<usize> {
-            Some(0)
+        ) -> Option<(usize, LengthUnit)> {
+            Some((0, LengthUnit::Characters))
         }
     }
 
@@ -6359,17 +6335,17 @@ mod tests {
         assert!(!guarantees.is_impossible());
     }
 
-    /// A length over a non-text value is impossible to satisfy.
+    /// A length over a typed value other than text counts what the engine
+    /// makes of it, as SQLite counts the digits of an integer.
     #[test]
-    fn a_length_over_a_non_text_value_is_impossible() {
-        let guarantees = implied_with(
+    fn a_length_over_a_non_text_value_bounds_nothing() {
+        let guarantees = implied_under(
+            &sqlparser::dialect::SQLiteDialect {},
             ColumnContext::new()
-                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Integer))))
-                .with_callee("char_length", length_callee()),
-            &parse("char_length(x) = 3"),
-            Outcomes::TRUE,
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Integer)))),
+            "length(x) = 3",
         );
-        assert!(guarantees.is_impossible());
+        assert!(!guarantees.is_impossible());
     }
 
     /// A length over a type the evaluator does not model, such as a
@@ -6826,5 +6802,110 @@ mod tests {
             Outcomes::TRUE,
         );
         assert!(!guarantees.is_impossible());
+    }
+
+    /// The guarantees `expression` takes `outcomes` under `dialect`.
+    fn implied_under<D: EvalDialect<Options = ()>>(
+        dialect: &D,
+        context: ColumnContext,
+        expression: &str,
+    ) -> Guarantees<String> {
+        let mut context = context;
+        implied(&parse(expression), Outcomes::TRUE, dialect, &(), &mut context, &Guarantees::new())
+            .expect("the context resolves")
+    }
+
+    /// An engine without its own reading may count bytes with any length
+    /// function, so the count bounds the characters as bytes do.
+    #[test]
+    fn an_undeclared_length_counts_bytes_under_any_engine() {
+        let text = || {
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
+        };
+        for (dialect, condition) in [
+            ("generic", "length(x) BETWEEN 10 AND 20"),
+            ("generic", "CHAR_LENGTH(x) BETWEEN 10 AND 20"),
+            ("generic", "character_length(x) BETWEEN 10 AND 20"),
+            ("mysql", "octet_length(x) BETWEEN 10 AND 20"),
+            ("mysql", "LENGTH(x) BETWEEN 10 AND 20"),
+        ] {
+            let guarantees = match dialect {
+                "generic" => {
+                    implied_under(&sqlparser::dialect::GenericDialect {}, text(), condition)
+                }
+                _ => implied_under(&sqlparser::dialect::MySqlDialect {}, text(), condition),
+            };
+            assert!(!column(&guarantees, "x").may_be_null(), "{condition}");
+            assert_eq!(
+                length_of(&guarantees, "x"),
+                Interval { low: Bound::Included(3), high: Bound::Included(20) },
+                "{condition}"
+            );
+        }
+    }
+
+    /// A declared function of a length function's name, a qualified name, a
+    /// second argument, a call without arguments and `len`, which drops
+    /// trailing spaces, count nothing known.
+    #[test]
+    fn other_length_calls_bound_nothing_under_any_engine() {
+        let context = |declared: bool| {
+            let context = ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))));
+            if declared { context.with_callee("length", called_on_null(vec![0])) } else { context }
+        };
+        for (declared, condition) in [
+            (true, "length(x) < 10"),
+            (false, "s.length(x) < 10"),
+            (false, "length(x, 'UTF8') < 10"),
+            (false, "current_user < 'b'"),
+            (false, "len(x) < 10"),
+        ] {
+            for guarantees in [
+                implied_under(&sqlparser::dialect::GenericDialect {}, context(declared), condition),
+                implied_under(&sqlparser::dialect::SQLiteDialect {}, context(declared), condition),
+            ] {
+                let x = guarantees.reference(&String::from("x"));
+                assert!(x.is_none_or(|x| x.length_range().is_unbounded()), "{condition}");
+            }
+        }
+    }
+
+    /// SQLite's `length` counts the characters of text and `octet_length`
+    /// its bytes, and an untyped column keeps its values other than text.
+    #[test]
+    fn sqlite_counts_characters_with_length_and_bytes_with_octet_length() {
+        let untyped = || ColumnContext::new().with_column("x", unknown_column(None));
+        for (condition, low, high) in [
+            ("length(x) BETWEEN 10 AND 20", Bound::Included(10), Bound::Included(20)),
+            ("octet_length(x) BETWEEN 10 AND 20", Bound::Included(3), Bound::Included(20)),
+        ] {
+            let guarantees =
+                implied_under(&sqlparser::dialect::SQLiteDialect {}, untyped(), condition);
+            let x = column(&guarantees, "x");
+            assert!(!x.may_be_null(), "{condition}");
+            assert_eq!(length_of(&guarantees, "x"), Interval { low, high }, "{condition}");
+            let Values::Unlisted(unlisted) = x.values() else { panic!("{condition}") };
+            assert!(unlisted.admits(&PgValue::Integer(1)), "{condition}");
+        }
+        let listed = ColumnContext::new().with_column(
+            "x",
+            unknown_column(None).with_values(Values::Listed(BTreeSet::from([
+                PgValue::Integer(7),
+                PgValue::Text("ab".into()),
+                PgValue::Text("abcd".into()),
+            ]))),
+        );
+        let guarantees =
+            implied_under(&sqlparser::dialect::SQLiteDialect {}, listed, "length(x) > 3");
+        let Values::Listed(kept) = column(&guarantees, "x").values() else { panic!() };
+        assert_eq!(*kept, BTreeSet::from([PgValue::Integer(7), PgValue::Text("abcd".into())]));
+        let none = implied_under(
+            &sqlparser::dialect::SQLiteDialect {},
+            ColumnContext::new().with_column("x", unknown_column(None)),
+            "length(x) < 0",
+        );
+        assert!(!none.is_impossible());
     }
 }
