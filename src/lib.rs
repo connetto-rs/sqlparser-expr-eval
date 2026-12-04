@@ -32,7 +32,7 @@ pub use context::{
     Builtin, Callee, CalleeKind, Context, NullInput, NullResult, QueryEvaluation, Resolved, Rows,
     Volatility,
 };
-pub use data_type::builtin_type;
+pub use data_type::{builtin_type, interval_literal_type};
 pub use dialect::EvalDialect;
 pub use domain::{Evaluation, Interval, Outcomes, Unlisted, Values};
 pub use forward::{
