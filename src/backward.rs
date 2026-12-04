@@ -2836,11 +2836,11 @@ mod tests {
             "(length(x) > 63 OR x = '') = false",
         ] {
             for (_, guarantees) in implied_on_text(condition, Outcomes::NOT_FALSE) {
-                let Values::Unlisted(unlisted) = column(&guarantees, "x").values() else {
-                    panic!("x stays unlisted")
-                };
-                assert!(unlisted.excluded.contains(&PgValue::Text(String::new())), "{condition}");
-                assert_eq!(unlisted.length.high, Bound::Included(63), "{condition}");
+                assert!(
+                    !column(&guarantees, "x").may_be(&PgValue::Text(String::new())),
+                    "{condition}"
+                );
+                assert_eq!(length_of(&guarantees, "x").high, Bound::Included(63), "{condition}");
             }
         }
     }
