@@ -1416,7 +1416,8 @@ fn is_null_input<D: EvalDialect, C: Context>(
     if outcomes.truth { restrict_none(state, inner) } else { restrict_non_null(state, inner) }
 }
 
-/// The inner of an `IS [NOT] TRUE/FALSE` taking one outcome.
+/// The operand of an `IS [NOT] TRUE/FALSE` taking one outcome, read for the
+/// truth values that outcome leaves it.
 fn boolean_value<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     inner: &Expr,
@@ -1425,23 +1426,14 @@ fn boolean_value<D: EvalDialect, C: Context>(
     outcomes: Outcomes,
 ) -> Result<(), C::Error> {
     // The test reads `true` or `false` alone, so the single outcome
-    // admitted after the forward pass admits one of its values.
-    let value = if (outcomes.truth && !negated) || (outcomes.falsity && negated) {
-        is_true_test
-    } else {
-        !is_true_test
+    // admitted after the forward pass is one of them.
+    let operand = match (is_true_test, outcomes.truth != negated) {
+        (true, true) => Outcomes::TRUE,
+        (true, false) => Outcomes::NOT_TRUE,
+        (false, true) => Outcomes::FALSE,
+        (false, false) => Outcomes::NOT_FALSE,
     };
-    let evaluation = forward_of(state, inner)?;
-    // Only a `boolean` inner narrows to a `boolean` value.
-    let narrowed = if evaluation.scalar(state.context) == ScalarType::Boolean {
-        evaluation.with_values(Values::Listed(BTreeSet::from([PgValue::Boolean(value)])))
-    } else {
-        evaluation
-    };
-    // `IS NOT TRUE` (and `IS NOT FALSE`) read `true` for a `NULL` inner, so
-    // the `true` outcome of a negated test keeps `NULL` admitted.
-    let narrowed = if outcomes.truth && !negated { narrowed.with_null(false) } else { narrowed };
-    restrict_subject(state, inner, narrowed)
+    node(state, inner, operand)
 }
 
 /// The inputs of `x IS [NOT] DISTINCT FROM y` when the predicate is true.
@@ -1633,7 +1625,8 @@ fn comparison_with<D: EvalDialect, C: Context>(
 }
 
 /// A branch in which `side` is `NULL`, through its strict inputs when it
-/// is a call or a comparison.
+/// is a call or a comparison, and through its reading as a condition when
+/// it is another `boolean`.
 fn side_null_branch<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     side: &Expr,
@@ -1643,6 +1636,7 @@ fn side_null_branch<D: EvalDialect, C: Context>(
     if !side_evaluation.may_be_null() {
         return Ok(Guarantees::impossible());
     }
+    let boolean = side_evaluation.scalar(state.context) == ScalarType::Boolean;
     branch(state, |s| {
         match side {
             Expr::Function(call) => {
@@ -1680,6 +1674,7 @@ fn side_null_branch<D: EvalDialect, C: Context>(
                 merge(s, Vec::from(branches));
                 Ok(())
             }
+            _ if boolean => node(s, side, Outcomes::NULL),
             _ => restrict_none(s, side),
         }
     })
@@ -2760,6 +2755,91 @@ mod tests {
                 )
                 .expect("the context resolves");
                 assert!(!column(&guarantees, "x").may_be_null(), "{condition}");
+                assert_eq!(length_of(&guarantees, "x").high, Bound::Included(63), "{condition}");
+            }
+        }
+    }
+
+    /// The guarantees `condition` taking `outcomes` leaves on the text column
+    /// `x`, under PostgreSQL and under SQLite with and without a declared
+    /// type, for a nullable and a never-null `x`.
+    fn implied_on_text(condition: &str, outcomes: Outcomes) -> Vec<(bool, Guarantees<String>)> {
+        let expression = parse(condition);
+        let mut readings = Vec::new();
+        for (nullable, column) in [(true, unknown_column as fn(_) -> _), (false, plain_column)] {
+            let mut context = ColumnContext::new()
+                .with_column("x", column(Some(Type::Builtin(BuiltinType::Text))))
+                .with_callee("length", length_callee());
+            let guarantees = implied(
+                &expression,
+                outcomes,
+                &PostgreSqlDialect {},
+                &PostgreSqlOptions::default(),
+                &mut context,
+                &Guarantees::new(),
+            )
+            .expect("the context resolves");
+            readings.push((nullable, guarantees));
+            for ty in [None, Some(Type::Builtin(BuiltinType::Text))] {
+                let mut context = ColumnContext::new().with_column("x", column(ty));
+                let guarantees = implied(
+                    &expression,
+                    outcomes,
+                    &sqlparser::dialect::SQLiteDialect {},
+                    &(),
+                    &mut context,
+                    &Guarantees::new(),
+                )
+                .expect("the context resolves");
+                readings.push((nullable, guarantees));
+            }
+        }
+        readings
+    }
+
+    /// Each outcome of `P IS [NOT] TRUE/FALSE` reads `P` for the truth
+    /// values it leaves, so the columns inside `P` take their bounds.
+    #[test]
+    fn a_boolean_test_narrows_the_inputs_of_its_operand() {
+        for (condition, outcomes, operand_null) in [
+            ("(length(x) <= 63) IS TRUE", Outcomes::TRUE, false),
+            ("(length(x) > 63) IS TRUE", Outcomes::FALSE, true),
+            ("(length(x) > 63) IS FALSE", Outcomes::TRUE, false),
+            ("(length(x) <= 63) IS FALSE", Outcomes::FALSE, true),
+            ("(length(x) > 63) IS NOT TRUE", Outcomes::TRUE, true),
+            ("(length(x) <= 63) IS NOT TRUE", Outcomes::FALSE, false),
+            ("(length(x) <= 63) IS NOT FALSE", Outcomes::TRUE, true),
+            ("(length(x) > 63) IS NOT FALSE", Outcomes::FALSE, false),
+        ] {
+            for (nullable, guarantees) in implied_on_text(condition, outcomes) {
+                assert_eq!(
+                    column(&guarantees, "x").may_be_null(),
+                    nullable && operand_null,
+                    "{condition}"
+                );
+                assert_eq!(length_of(&guarantees, "x").high, Bound::Included(63), "{condition}");
+            }
+        }
+    }
+
+    /// A compound operand of a boolean test, and a compound side of a
+    /// `boolean` comparison whose `NULL` branch the reading joins, bound
+    /// every column they constrain.
+    #[test]
+    fn a_compound_boolean_operand_bounds_its_columns() {
+        for condition in [
+            "(length(x) <= 63 AND x <> '') IS TRUE",
+            "(length(x) <= 63 AND x <> '') IS NOT FALSE",
+            "(length(x) > 63 OR x = '') IS FALSE",
+            "(length(x) > 63 OR x = '') IS NOT TRUE",
+            "(length(x) <= 63 AND x <> '') = true",
+            "(length(x) > 63 OR x = '') = false",
+        ] {
+            for (_, guarantees) in implied_on_text(condition, Outcomes::NOT_FALSE) {
+                assert!(
+                    !column(&guarantees, "x").may_be(&PgValue::Text(String::new())),
+                    "{condition}"
+                );
                 assert_eq!(length_of(&guarantees, "x").high, Bound::Included(63), "{condition}");
             }
         }
