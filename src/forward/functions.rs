@@ -531,7 +531,9 @@ fn length_interval<Handle: Clone + Ord + Debug>(
     let low = match range.low {
         Bound::Unbounded => Bound::Unbounded,
         Bound::Included(value) => Bound::Included(support::count_numeric(value)?),
-        Bound::Excluded(value) => Bound::Excluded(support::count_numeric(value)?),
+        // The character count is integral, so `length > value` is
+        // `length >= value + 1`.
+        Bound::Excluded(value) => Bound::Included(support::count_numeric(value.checked_add(1)?)?),
     };
     let high = if open_at_top {
         Bound::Unbounded
