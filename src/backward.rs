@@ -6767,10 +6767,7 @@ mod tests {
 
     /// The character-count interval `guarantees` leave on `name`.
     fn length_of(guarantees: &Guarantees<String>, name: &str) -> Interval<u64> {
-        let Values::Unlisted(unlisted) = column(guarantees, name).values() else {
-            panic!("{name} stays unlisted")
-        };
-        unlisted.length.clone()
+        column(guarantees, name).length_range()
     }
 
     /// A length compared with another length takes that one's range, the
