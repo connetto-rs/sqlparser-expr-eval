@@ -202,11 +202,7 @@ pub(super) fn fold_builtin<C: Context>(
             ))
         }
         Builtin::Length => fold_length(arguments, returns, false, context),
-        Builtin::OctetLength => {
-            // A byte count bounds the character count from below, but the
-            // encoding's factor is unknown.
-            fold_length(arguments, returns, true, context)
-        }
+        Builtin::OctetLength => fold_length(arguments, returns, true, context),
         Builtin::Lower | Builtin::Upper => {
             fold_case(builtin, arguments, context).map(|folded| folded.with_type(returns))
         }
@@ -521,11 +517,12 @@ fn integer_of(count: u64) -> i64 {
     i64::try_from(count).unwrap_or(i64::MAX)
 }
 
-/// The integer interval a text evaluation's character length lies in.
+/// The integer interval a text evaluation's length lies in, counted in
+/// characters, or in bytes when `bytes`.
 fn length_interval<Handle: Clone + Ord + Debug>(
     argument: &Evaluation<Handle>,
     returns: Option<Type<Handle>>,
-    open_at_top: bool,
+    bytes: bool,
 ) -> Option<Evaluation<Handle>> {
     let range = argument.length_range();
     let low = match range.low {
@@ -535,19 +532,19 @@ fn length_interval<Handle: Clone + Ord + Debug>(
         // `length >= value + 1`.
         Bound::Excluded(value) => Bound::Included(support::count_numeric(value.checked_add(1)?)?),
     };
-    let high = if open_at_top {
-        Bound::Unbounded
-    } else {
-        match range.high {
-            Bound::Unbounded => Bound::Unbounded,
-            Bound::Included(value) => Bound::Included(support::count_numeric(value)?),
-            Bound::Excluded(value) => {
-                // The character count is integral, so `length < value` is
-                // `length <= value - 1`.
-                let value = value.checked_sub(1)?;
-                Bound::Included(support::count_numeric(value)?)
-            }
-        }
+    let most = match range.high {
+        Bound::Unbounded => None,
+        Bound::Included(value) => Some(value),
+        // The character count is integral, so `length < value` is
+        // `length <= value - 1`.
+        Bound::Excluded(value) => Some(value.checked_sub(1)?),
+    };
+    // A character takes one to four bytes in every encoding the engines store
+    // text in.
+    let most = if bytes { most.and_then(|count| count.checked_mul(4)) } else { most };
+    let high = match most {
+        Some(count) => Bound::Included(support::count_numeric(count)?),
+        None => Bound::Unbounded,
     };
     Some(Evaluation::new(
         returns,
@@ -1694,6 +1691,20 @@ mod tests {
         assert!(bounded.may_be_null());
         assert!(bounded.may_be(&PgValue::Integer(3)));
         assert!(!bounded.may_be(&PgValue::Integer(6)));
+    }
+
+    /// `octet_length` of a column holds one to four bytes a character.
+    #[test]
+    fn octet_length_of_a_column_bounds_the_bytes_at_four_a_character() {
+        for (high, most) in [(Bound::Included(5), 20), (Bound::Excluded(5), 16)] {
+            let bytes =
+                super::length_interval(&text_len(Bound::Included(2), high), Some(int4()), true)
+                    .expect("the interval folds");
+            assert!(!bytes.may_be(&PgValue::Integer(1)));
+            assert!(bytes.may_be(&PgValue::Integer(2)));
+            assert!(bytes.may_be(&PgValue::Integer(most)));
+            assert!(!bytes.may_be(&PgValue::Integer(most + 1)));
+        }
     }
 
     /// `length` handles unbounded, excluded and open-top length bounds.
