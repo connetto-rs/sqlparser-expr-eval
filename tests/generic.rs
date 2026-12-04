@@ -6,8 +6,8 @@ extern crate alloc;
 use alloc::collections::BTreeSet;
 
 use sqlparser_expr_eval::{
-    Builtin, Callee, CalleeKind, Evaluation, Guarantees, NullInput, NullResult, Outcomes, Type,
-    Values, Volatility, evaluate, implied,
+    Builtin, Callee, CalleeKind, Collation, Evaluation, Guarantees, NullInput, NullResult,
+    Outcomes, TextRules, Type, Unlisted, Values, Volatility, evaluate, implied,
     sql_values::postgres::{BuiltinType, PgValue},
 };
 
@@ -248,4 +248,32 @@ fn a_typed_null_cast_may_raise() {
 fn a_try_cast_may_be_null() {
     let evaluation = read(context(), "TRY_CAST(1 AS date)");
     assert!(evaluation.may_be_null() && evaluation.may_raise());
+}
+
+/// The strings `check` lists for the untyped `x` compared under `rules`, `None`
+/// when unlisted.
+fn untyped_listed(rules: TextRules, check: &str) -> Option<BTreeSet<PgValue>> {
+    let x =
+        Evaluation::new(None, true, false, Values::Unlisted(Unlisted::any())).with_collation(rules);
+    let guarantees = imply(Ctx::with_columns(vec![("x".into(), x)]), check, Outcomes::NOT_FALSE);
+    let Values::Listed(listed) = guarantees.reference(&"x".to_owned())?.values() else {
+        return None;
+    };
+    Some(listed.clone())
+}
+
+/// SQLite's `RTRIM` equates `'read  '` with `'read'`, so an untyped value it
+/// compares stays unlisted.
+#[test]
+fn an_untyped_value_under_a_collation_equating_distinct_strings_keeps_its_values() {
+    let trailing_spaces_ignored = TextRules {
+        identity_equality: false,
+        collation: Collation::Named(0),
+        ..TextRules::DEFAULT
+    };
+    let listed = BTreeSet::from([PgValue::Text("read".into()), PgValue::Text("write".into())]);
+    for check in ["x IN ('read', 'write')", "x = 'read' OR x = 'write'"] {
+        assert_eq!(untyped_listed(TextRules::DEFAULT, check), Some(listed.clone()), "{check}");
+        assert_eq!(untyped_listed(trailing_spaces_ignored, check), None, "{check}");
+    }
 }
