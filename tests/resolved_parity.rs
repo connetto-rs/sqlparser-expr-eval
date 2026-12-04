@@ -9,7 +9,7 @@ use core::{convert::Infallible, ops::ControlFlow};
 use sql_values::postgres::{BuiltinType, PgValue};
 use sqlparser::{
     ast::{BinaryOperator, Expr, Function, FunctionArg, FunctionArguments, InTarget},
-    dialect::PostgreSqlDialect,
+    dialect::{Dialect, GenericDialect, PostgreSqlDialect},
     parser::Parser,
 };
 use sqlparser_expr_eval::{
@@ -272,8 +272,13 @@ impl Context for Catalog {
 }
 
 fn read(text: &str, catalog: bool) -> Evaluation<u32> {
+    read_spelled(&PostgreSqlDialect {}, text, catalog)
+}
+
+/// [`read`] of `text` as `spelling` parses it.
+fn read_spelled(spelling: &dyn Dialect, text: &str, catalog: bool) -> Evaluation<u32> {
     let dialect = PostgreSqlDialect {};
-    let expression = Parser::new(&dialect)
+    let expression = Parser::new(spelling)
         .try_with_sql(text)
         .expect("SQL parses")
         .parse_expr()
@@ -356,6 +361,14 @@ fn named_and_mixed_arguments_follow_parameter_order() {
 #[test]
 fn named_arguments_without_mapping_are_unknown() {
     assert!(read("unmapped(right => 2, left => 1)", true).constant().is_none());
+}
+
+#[test]
+fn a_call_keeping_its_first_or_last_ranked_rows_is_unknown() {
+    assert_eq!(read("first(1, 2)", true).constant(), Some(&PgValue::Integer(1)));
+    let kept =
+        read_spelled(&GenericDialect {}, "first(1, 2) KEEP (DENSE_RANK LAST ORDER BY 1)", true);
+    assert!(kept.constant().is_none());
 }
 
 #[test]

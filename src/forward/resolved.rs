@@ -205,6 +205,7 @@ pub(super) fn evaluate<D: EvalDialect, C: Context>(
             };
             if !arguments.clauses.is_empty()
                 || function.filter.is_some()
+                || function.keep.is_some()
                 || !function.within_group.is_empty()
                 || !matches!(function.parameters, FunctionArguments::None)
             {

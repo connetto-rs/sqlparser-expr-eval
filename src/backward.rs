@@ -6445,6 +6445,7 @@ mod tests {
                     args: sqlparser::ast::FunctionArguments::None,
                     within_group: vec![],
                     filter: None,
+                    keep: None,
                     null_treatment: None,
                     over: None,
                 })

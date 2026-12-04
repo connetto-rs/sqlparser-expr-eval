@@ -893,6 +893,7 @@ mod tests {
             args: sqlparser::ast::FunctionArguments::None,
             within_group: Vec::new(),
             filter: None,
+            keep: None,
             null_treatment: None,
             over: None,
         });
