@@ -825,9 +825,8 @@ fn disjunctive<D: EvalDialect, C: Context>(
 }
 
 /// The per-subject join of the side-and-distributed branches, walked per
-/// subject so no term's read is recomputed per term. The pass runs only when
-/// the chain reads its side outcome, so at least one branch stands and the
-/// join keeps its reads.
+/// subject so no term's read is recomputed per term, impossible when no
+/// branch stands.
 fn disjunctive_side<R: Ord + Clone, H: Clone + Ord + Debug>(
     sides: &[Guarantees<R, H>],
     distributed: &[Guarantees<R, H>],
@@ -852,6 +851,9 @@ fn disjunctive_side<R: Ord + Clone, H: Clone + Ord + Debug>(
         .map(|i| distributed[i].is_impossible() || prefix_or[i] || suffix_or[i])
         .collect();
     let non_impossible = branch_impossible.iter().filter(|&&impossible| !impossible).count();
+    if non_impossible == 0 {
+        return Guarantees::impossible();
+    }
     let mut readers: BTreeMap<Subject<R>, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
     for (i, guarantees) in sides.iter().enumerate() {
         for subject in guarantees.evaluated() {
@@ -2736,6 +2738,31 @@ mod tests {
         assert!(!guarantees.is_impossible());
         let x = column(&guarantees, "x");
         assert!(x.is_always_null());
+    }
+
+    /// Every `NULL` branch of the chain is impossible on a never-null column,
+    /// so the reading keeps the bounds of its other outcome.
+    #[test]
+    fn a_chain_on_a_never_null_column_keeps_its_bounds() {
+        for (condition, outcomes) in [
+            ("length(x) <= 63 AND length(x) <= 64", Outcomes::NOT_FALSE),
+            ("length(x) > 63 OR length(x) > 64", Outcomes::NOT_TRUE),
+        ] {
+            for ty in [None, Some(Type::Builtin(BuiltinType::Text))] {
+                let mut context = ColumnContext::new().with_column("x", plain_column(ty));
+                let guarantees = implied(
+                    &parse(condition),
+                    outcomes,
+                    &sqlparser::dialect::SQLiteDialect {},
+                    &(),
+                    &mut context,
+                    &Guarantees::new(),
+                )
+                .expect("the context resolves");
+                assert!(!column(&guarantees, "x").may_be_null(), "{condition}");
+                assert_eq!(length_of(&guarantees, "x").high, Bound::Included(63), "{condition}");
+            }
+        }
     }
 
     #[test]
