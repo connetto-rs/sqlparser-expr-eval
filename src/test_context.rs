@@ -318,6 +318,7 @@ mod tests {
             }),
             within_group: Vec::new(),
             filter: None,
+            keep: None,
             null_treatment: Some(NullTreatment::IgnoreNulls),
             over: None,
         });

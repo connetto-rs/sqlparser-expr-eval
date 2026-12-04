@@ -238,6 +238,7 @@ impl<D: EvalDialect, C: Context> StableQuery<'_, '_, D, C> {
                 clauses: Vec::new(),
             }),
             filter: None,
+            keep: None,
             null_treatment: None,
             over: None,
             within_group: Vec::new(),
@@ -435,8 +436,8 @@ fn push_call_arguments<'a, C: Context>(
 }
 
 /// The arguments of `call` when it is a plain call, one with no window,
-/// filter, ordered set, parameters, `DISTINCT` or argument clause, whose
-/// every argument is an expression.
+/// filter, ordered set, `KEEP` clause, parameters, `DISTINCT` or argument
+/// clause, whose every argument is an expression.
 pub(crate) fn plain_arguments(call: &Function) -> Option<&[FunctionArg]> {
     let arguments = match &call.args {
         FunctionArguments::None => &[][..],
@@ -449,6 +450,7 @@ pub(crate) fn plain_arguments(call: &Function) -> Option<&[FunctionArg]> {
     };
     let plain = call.over.is_none()
         && call.filter.is_none()
+        && call.keep.is_none()
         && call.within_group.is_empty()
         && matches!(call.parameters, FunctionArguments::None)
         && arguments.iter().all(|argument| argument_expression(argument).is_some());
@@ -535,6 +537,7 @@ pub(crate) fn is_row_call(expression: &Expr) -> bool {
 fn row_call_fields(call: &Function) -> Option<Vec<&Expr>> {
     if simple_name(&call.name).as_deref() != Some("row")
         || call.filter.is_some()
+        || call.keep.is_some()
         || call.over.is_some()
         || call.null_treatment.is_some()
         || !call.within_group.is_empty()
@@ -902,6 +905,7 @@ mod tests {
     use sqlparser::{
         ast::{Expr, Function},
         dialect::{GenericDialect, PostgreSqlDialect},
+        parser::Parser,
     };
 
     use super::{
@@ -1125,6 +1129,22 @@ mod tests {
         // a dialect recognising no call by name asks the context for each
         let generic = super::subject(&GenericDialect, &(), &mut context, &parse("coalesce(1, 2)"));
         assert!(matches!(generic, Ok(None)));
+    }
+
+    #[test]
+    fn a_call_keeping_its_first_or_last_ranked_rows_is_no_subject() {
+        let text = Type::Builtin(BuiltinType::Text);
+        let mut context = ColumnContext::new().with_callee("upper", strict_callee(text));
+        let mut generic = |sql: &str| {
+            let expression = Parser::new(&GenericDialect)
+                .try_with_sql(sql)
+                .expect("SQL tokenizes")
+                .parse_expr()
+                .expect("expression parses");
+            super::subject(&GenericDialect, &(), &mut context, &expression)
+        };
+        assert!(matches!(generic("upper('a')"), Ok(Some(Subject::Expression { .. }))));
+        assert!(matches!(generic("upper('a') KEEP (DENSE_RANK FIRST ORDER BY 1)"), Ok(None)));
     }
 
     #[test]
