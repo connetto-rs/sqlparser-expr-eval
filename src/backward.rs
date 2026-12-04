@@ -11,11 +11,11 @@ use core::{cell::Cell, fmt::Debug, ops::Bound};
 use sql_values::postgres::{BuiltinType, IntervalTypmod, PgNumeric, PgValue};
 use sqlparser::ast::{
     Array, BinaryOperator, CaseWhen, CastKind, CharacterLength, DataType, Expr, Function,
-    FunctionArguments, InTarget, Query, UnaryOperator,
+    FunctionArg, FunctionArgExpr, FunctionArguments, InTarget, Query, UnaryOperator,
 };
 
 use super::{
-    context::{Callee, Context, NullInput},
+    context::{Builtin, Callee, Context, NullInput},
     dialect::EvalDialect,
     domain::{Evaluation, Interval, Outcomes, Unlisted, Values},
     forward::{
@@ -1525,25 +1525,15 @@ fn comparison<D: EvalDialect, C: Context>(
     );
     apply(state, right, &right_evaluation, &right_restriction)?;
     // A length-like call's argument carries the constraint on its length.
-    if let Expr::Function(call) = left
-        && let Some(arg) = length_argument(state, call)?
-        && let Some(length) =
-            length_restriction(family, op, outcomes.truth, &right_evaluation, state.context)
-    {
-        apply_length(state, arg, &length)?;
-    }
-    if let Expr::Function(call) = right
-        && let Some(arg) = length_argument(state, call)?
-        && let Some(length) = length_restriction(
-            family,
-            op.flipped(),
-            outcomes.truth,
-            &left_evaluation,
-            state.context,
-        )
-    {
-        apply_length(state, arg, &length)?;
-    }
+    restrict_counted_argument(state, left, family, op, outcomes.truth, &right_evaluation)?;
+    restrict_counted_argument(
+        state,
+        right,
+        family,
+        op.flipped(),
+        outcomes.truth,
+        &left_evaluation,
+    )?;
     let types = (&left_evaluation, &right_evaluation);
     relate(state, (left, right), types, op, outcomes.truth)
 }
@@ -2246,6 +2236,68 @@ fn argument_at(call: &Function, position: usize) -> Option<&Expr> {
         return None;
     };
     list.args.get(position).and_then(support::argument_expression)
+}
+
+/// Restricts the argument a length-like `side` counts to the lengths that
+/// `side op other` taking `is_true` leaves it.
+fn restrict_counted_argument<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    side: &Expr,
+    family: Family,
+    op: CmpOp,
+    is_true: bool,
+    other: &Evaluation<C::Type>,
+) -> Result<(), C::Error> {
+    let Expr::Function(call) = side else {
+        return Ok(());
+    };
+    if let Some(arg) = length_argument(state, call)? {
+        if let Some(length) = length_restriction(family, op, is_true, other, state.context) {
+            apply_length(state, arg, &length)?;
+        }
+    } else if let Some(arg) = byte_length_argument(state, call)?
+        && let Some(bytes) = length_restriction(family, op, is_true, other, state.context)
+        && forward_of(state, arg)?.scalar(state.context).is_text()
+    {
+        // `octet_length` also counts `bytea` and `bit`, whose bytes say
+        // nothing about characters.
+        apply_length(state, arg, &characters_in_bytes(&bytes))?;
+    }
+    Ok(())
+}
+
+/// The argument of an `octet_length` call, `None` for any other call.
+fn byte_length_argument<'e, D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    call: &'e Function,
+) -> Result<Option<&'e Expr>, C::Error> {
+    if call.over.is_some() {
+        return Ok(None);
+    }
+    let FunctionArguments::List(list) = &call.args else {
+        return Ok(None);
+    };
+    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(arg))] = list.args.as_slice() else {
+        return Ok(None);
+    };
+    let callees = state.context.callees(call)?;
+    let counts_bytes = !callees.is_empty()
+        && callees.iter().all(|callee| callee.builtin == Some(Builtin::OctetLength));
+    Ok(counts_bytes.then(|| support::unnest(arg)))
+}
+
+/// The character counts a text of `bytes` bytes may hold. A character takes
+/// one to four bytes in every server encoding, so the bytes bound the
+/// characters from above as they stand and from below at a quarter.
+fn characters_in_bytes(bytes: &Interval<PgNumeric>) -> Interval<PgNumeric> {
+    let fewest_bytes = match numeric_bound(&bytes.low) {
+        Bound::Included(fewest) => Some(fewest),
+        Bound::Excluded(fewer) => fewer.checked_add(1),
+        Bound::Unbounded => None,
+    };
+    let low = fewest_bytes
+        .map_or(Bound::Unbounded, |fewest| u64_bound(&Bound::Included(fewest.div_ceil(4))));
+    Interval { low, high: bytes.high.clone() }
 }
 
 /// The restriction an ordering outcome sets on a length-like call's result.
@@ -6706,5 +6758,73 @@ mod tests {
             restriction(Family::Single, CmpOp::Eq, true, &right, &left, &CatalogColumn),
             Restriction::Skip
         ));
+    }
+
+    /// PostgreSQL's `octet_length(text)`.
+    fn octet_length_callee() -> crate::Callee {
+        crate::Callee { builtin: Some(Builtin::OctetLength), ..length_callee() }
+    }
+
+    /// The character-count interval `guarantees` leave on `name`.
+    fn length_of(guarantees: &Guarantees<String>, name: &str) -> Interval<u64> {
+        column(guarantees, name).length_range()
+    }
+
+    /// A length compared with another length takes that one's range, the
+    /// count past an excluded one included.
+    #[test]
+    fn a_length_against_another_length_takes_its_range() {
+        let context = || {
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
+                .with_column("y", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
+                .with_callee("length", length_callee())
+        };
+        let below = implied_with(
+            context(),
+            &parse("length(y) < 10 AND length(x) < length(y)"),
+            Outcomes::TRUE,
+        );
+        assert_eq!(length_of(&below, "x").high, Bound::Excluded(9));
+        let above = implied_with(
+            context(),
+            &parse("length(y) > 10 AND length(x) > length(y)"),
+            Outcomes::TRUE,
+        );
+        assert_eq!(length_of(&above, "x").low, Bound::Excluded(11));
+    }
+
+    /// A byte count bounds the characters from above as it stands and from
+    /// below at a quarter of itself.
+    #[test]
+    fn an_octet_length_bounds_the_characters() {
+        let context = || {
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
+                .with_callee("octet_length", octet_length_callee())
+        };
+        for (condition, low, high) in [
+            ("octet_length(x) < 10", Bound::Included(0), Bound::Excluded(10)),
+            ("octet_length(x) > 10", Bound::Included(3), Bound::Unbounded),
+            ("12 = octet_length(x)", Bound::Included(3), Bound::Included(12)),
+            ("octet_length(x) >= 1", Bound::Included(1), Bound::Unbounded),
+        ] {
+            let guarantees = implied_with(context(), &parse(condition), Outcomes::TRUE);
+            assert!(!column(&guarantees, "x").may_be_null(), "{condition}");
+            assert_eq!(length_of(&guarantees, "x"), Interval { low, high }, "{condition}");
+        }
+    }
+
+    /// The bytes of a `bytea` say nothing about characters.
+    #[test]
+    fn an_octet_length_over_bytes_keeps_its_argument_possible() {
+        let guarantees = implied_with(
+            ColumnContext::new()
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Bytea))))
+                .with_callee("octet_length", octet_length_callee()),
+            &parse("octet_length(x) < 10"),
+            Outcomes::TRUE,
+        );
+        assert!(!guarantees.is_impossible());
     }
 }
