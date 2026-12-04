@@ -1817,15 +1817,16 @@ fn restriction<C: Context>(
     let right_scalar = right.scalar(context);
     match op {
         CmpOp::Eq | CmpOp::NotEq => {
-            // A non-identity collation can equate distinct strings, so a
-            // membership guarantee needs identity equality on both sides.
-            let identity = |ty: &ScalarType| {
-                match ty {
+            // A non-identity collation, an untyped side's included, can equate
+            // distinct strings.
+            let identity = |side: &Evaluation<C::Type>, scalar: &ScalarType| {
+                match scalar {
                     ScalarType::Text(rules) => rules.identity_equality,
+                    _ if scalar.is_untyped() => side.collation().identity_equality,
                     _ => true,
                 }
             };
-            if !identity(&left_scalar) || !identity(&right_scalar) {
+            if !identity(left, &left_scalar) || !identity(right, &right_scalar) {
                 return Restriction::Skip;
             }
             equality(family, op, is_true, right, context)
