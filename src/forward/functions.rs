@@ -6,7 +6,7 @@ use core::{
     ops::Bound,
 };
 
-use sql_values::postgres::{BuiltinType, PgArray, PgNumeric, PgValue};
+use sql_values::postgres::{BuiltinType, ExtractField, PgArray, PgNumeric, PgValue};
 use sqlparser::ast::{
     Array, BinaryOperator, CaseWhen, Expr, Function, FunctionArguments, InTarget, Query,
 };
@@ -213,6 +213,7 @@ pub(super) fn fold_builtin<C: Context>(
         Builtin::StringToArray => fold_string_to_array(arguments, returns),
         Builtin::Mod => fold_mod(arguments, returns, context),
         Builtin::Sign => fold_sign(arguments, returns, context),
+        Builtin::Extract => fold_extract(arguments, returns, context),
         Builtin::Cardinality
         | Builtin::ArrayLength
         | Builtin::ArrayLower
@@ -609,6 +610,64 @@ fn fold_array_size<C: Context>(
             Some(Evaluation::known(PgValue::Integer(upper), returns))
         }
     }
+}
+
+/// The `extract` fold of a constant field and source, the field read as the
+/// unit PostgreSQL names and the source's type deciding which units it
+/// supports. Only a `numeric` result folds to a value, and a recognized unit
+/// never raises for a `timestamptz`, whose field reads through the session
+/// `TimeZone` the crate's options do not carry.
+fn fold_extract<C: Context>(
+    arguments: &[Evaluation<C::Type>],
+    returns: Option<Type<C::Type>>,
+    context: &C,
+) -> Option<Evaluation<C::Type>> {
+    let [field, source] = arguments else {
+        return None;
+    };
+    let nullable = field.may_be_null() || source.may_be_null();
+    // Only a `numeric` result holds the field's value, which `PgValue` has
+    // no floating-point variant for.
+    if returns.as_ref().map(|ty| ty.scalar(context)) != Some(ScalarType::Numeric) {
+        return Some(unknown_may_raise(returns, nullable));
+    }
+    // Any unit text may name a unit PostgreSQL does not recognize, and an
+    // untyped literal is read through the `text` input, which may refuse it.
+    let Some(text) = single_text(field) else {
+        return Some(unknown_may_raise(returns, nullable));
+    };
+    let Some(unit) = ExtractField::parse(&text) else {
+        return Some(Evaluation::raising(returns));
+    };
+    // The source's type decides which units it supports, and only a constant
+    // source names one.
+    let Some(source) = single_value(source) else {
+        return Some(unknown_may_raise(returns, nullable));
+    };
+    let extracted = match source {
+        PgValue::Date(date) => date.extract(unit),
+        PgValue::Time(time) => time.extract(unit),
+        PgValue::TimeTz(time) => time.extract(unit),
+        PgValue::Timestamp(timestamp) => timestamp.extract(unit),
+        PgValue::Interval(interval) => interval.extract(unit),
+        // The field of a `timestamptz` reads through the session `TimeZone`,
+        // which a recognized unit never raises for.
+        PgValue::TimestampTz(_) => return None,
+        _ => return Some(unknown_may_raise(returns, nullable)),
+    };
+    Some(match extracted {
+        Ok(Some(number)) => Evaluation::known(PgValue::Numeric(number), returns),
+        Ok(None) => Evaluation::null(returns),
+        Err(_) => Evaluation::raising(returns),
+    })
+}
+
+/// The evaluation of a call whose value stays unknown and which may raise.
+fn unknown_may_raise<Handle: Clone + Ord + Debug>(
+    returns: Option<Type<Handle>>,
+    nullable: bool,
+) -> Evaluation<Handle> {
+    Evaluation::new(returns, nullable, true, Values::Unlisted(Unlisted::any()))
 }
 
 /// The one value an evaluation always takes.

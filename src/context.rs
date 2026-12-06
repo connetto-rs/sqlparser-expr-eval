@@ -95,6 +95,9 @@ pub enum Builtin {
     Sign,
     /// `mod` over two integers of one width or two `numeric`.
     Mod,
+    /// `extract(text, date | time | timetz | timestamp | timestamptz |
+    /// interval)`.
+    Extract,
     /// `cardinality(anyarray)` counts every element over all dimensions.
     Cardinality,
     /// `array_length(anyarray, integer)` is the length of one dimension.
