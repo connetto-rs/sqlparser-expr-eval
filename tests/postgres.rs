@@ -1753,3 +1753,37 @@ fn extract_of_a_constant_timestamptz_stays_unknown_without_raising() {
     assert!(!evaluation.may_raise());
     assert!(!evaluation.may_be_null());
 }
+
+#[test]
+fn extract_of_an_unreadable_field_or_source_stays_unknown_and_may_raise() {
+    // A non-constant field names any unit, and PostgreSQL has no `extract`
+    // reading a source of another type, so either call may raise.
+    for sql in [
+        "pg_catalog.extract(x, DATE '2026-12-06')",
+        "pg_catalog.extract('year', CAST('2026-12-06' AS TEXT))",
+    ] {
+        let evaluation = read(extracting(), sql);
+        assert!(evaluation.may_raise(), "{sql}");
+        assert!(evaluation.constant().is_none(), "{sql}");
+    }
+}
+
+#[test]
+fn extract_of_the_wrong_arity_never_folds() {
+    let evaluation = read(extracting(), "pg_catalog.extract('year')");
+    assert!(evaluation.constant().is_none());
+    assert!(!evaluation.may_raise());
+}
+
+#[test]
+fn extract_of_a_non_numeric_result_never_folds_to_a_value() {
+    // `PgValue` holds no floating-point value, so a call declared to return
+    // one stays unknown, and may raise.
+    let float_result = context().with_callee(
+        "extract",
+        builtin_callee(Builtin::Extract, Type::Builtin(BuiltinType::DoublePrecision)),
+    );
+    let evaluation = read(float_result, "pg_catalog.extract('year', DATE '2026-12-06')");
+    assert!(evaluation.may_raise());
+    assert!(evaluation.constant().is_none());
+}
