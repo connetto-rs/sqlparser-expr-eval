@@ -563,6 +563,61 @@ fn mod_of_constants_folds_as_postgresql_does() {
     }
 }
 
+/// The context with `date_trunc` returning `timestamp`.
+fn truncating_timestamps() -> Ctx {
+    context().with_callee(
+        "date_trunc",
+        builtin_callee(Builtin::DateTrunc, Type::Builtin(BuiltinType::Timestamp(None))),
+    )
+}
+
+/// The context with `date_trunc` returning `interval`.
+fn truncating_intervals() -> Ctx {
+    context().with_callee(
+        "date_trunc",
+        builtin_callee(
+            Builtin::DateTrunc,
+            Type::Builtin(BuiltinType::Interval(IntervalTypmod::UNMODIFIED)),
+        ),
+    )
+}
+
+/// The context with `date_trunc` of a `timestamptz`, reading the session
+/// `TimeZone` in its two-argument form.
+fn truncating_instants() -> Ctx {
+    context().with_callee(
+        "date_trunc",
+        builtin_callee(Builtin::DateTrunc, Type::Builtin(BuiltinType::TimestampTz(None))),
+    )
+}
+
+/// The text `sql` always reads as, printed as PostgreSQL prints it, or
+/// `"NULL"` when it is always `NULL`.
+fn folded_text(context: Ctx, sql: &str) -> Option<String> {
+    let evaluation = read(context, sql);
+    if evaluation.is_always_null() {
+        return Some("NULL".into());
+    }
+    evaluation.constant().map(ToString::to_string)
+}
+
+#[test]
+fn date_trunc_of_a_constant_timestamp_folds_as_postgresql_does() {
+    // Each answer is PostgreSQL 18.7's.
+    for (sql, expected) in [
+        ("date_trunc('day', TIMESTAMP '2026-12-06 13:45:30.5')", "2026-12-06 00:00:00"),
+        ("date_trunc('hour', TIMESTAMP '2026-12-06 13:45:30.5')", "2026-12-06 13:00:00"),
+        ("date_trunc('week', TIMESTAMP '2026-12-06 13:45:30')", "2026-11-30 00:00:00"),
+        ("date_trunc('month', TIMESTAMP '2026-12-06 13:45:30')", "2026-12-01 00:00:00"),
+        ("date_trunc('quarter', TIMESTAMP '2026-12-06 13:45:30')", "2026-10-01 00:00:00"),
+        ("date_trunc('MONTH', TIMESTAMP '2026-12-06 13:45:30')", "2026-12-01 00:00:00"),
+        ("date_trunc('day', TIMESTAMP 'infinity')", "infinity"),
+        ("date_trunc(NULL, TIMESTAMP '2026-12-06')", "NULL"),
+    ] {
+        assert_eq!(folded_text(truncating_timestamps(), sql).as_deref(), Some(expected), "{sql}");
+    }
+}
+
 #[test]
 fn sign_of_constants_folds_as_postgresql_does() {
     // Each answer is PostgreSQL 18.7's.
@@ -583,6 +638,18 @@ fn sign_of_constants_folds_as_postgresql_does() {
             sql,
             folded,
         );
+    }
+}
+
+#[test]
+fn date_trunc_of_a_constant_interval_folds_as_postgresql_does() {
+    // Each answer is PostgreSQL 18.7's.
+    for (sql, expected) in [
+        ("date_trunc('hour', INTERVAL '1 day 26 hours 30 minutes')", "1 day 26:00:00"),
+        ("date_trunc('day', INTERVAL '40 days 3 hours')", "40 days"),
+        ("date_trunc('month', INTERVAL '14 months 3 days')", "1 year 2 mons"),
+    ] {
+        assert_eq!(folded_text(truncating_intervals(), sql).as_deref(), Some(expected), "{sql}");
     }
 }
 
@@ -678,6 +745,23 @@ fn array_size_functions_fold_as_postgresql_does() {
 }
 
 #[test]
+fn date_trunc_of_an_instant_in_a_fixed_zone_folds_as_postgresql_does() {
+    // Each answer is PostgreSQL 18.7's, read in the zero-offset zone.
+    for (sql, expected) in [
+        (
+            "date_trunc('day', TIMESTAMP WITH TIME ZONE '2026-12-06 23:45:30+00', 'GMT')",
+            "2026-12-06 00:00:00+00",
+        ),
+        (
+            "date_trunc('hour', TIMESTAMP WITH TIME ZONE '2026-12-06 23:45:30+00', 'GMT')",
+            "2026-12-06 23:00:00+00",
+        ),
+    ] {
+        assert_eq!(folded_text(truncating_instants(), sql).as_deref(), Some(expected), "{sql}");
+    }
+}
+
+#[test]
 fn cardinality_of_a_column_stays_unknown_and_never_raises() {
     let evaluation = read(array_sizes(), "cardinality(a)");
     assert!(evaluation.constant().is_none());
@@ -702,6 +786,67 @@ fn array_size_of_an_untyped_literal_stays_unknown_and_may_raise() {
     assert!(evaluation.constant().is_none());
     assert!(evaluation.may_be_null());
     assert!(evaluation.may_raise());
+}
+
+#[test]
+fn date_trunc_of_a_refused_unit_raises() {
+    // Each refusal is PostgreSQL 18.7's.
+    let fortnight =
+        read(truncating_timestamps(), "date_trunc('fortnight', TIMESTAMP '2026-12-06')");
+    assert!(fortnight.always_raises());
+    let week = read(truncating_intervals(), "date_trunc('week', INTERVAL '40 days')");
+    assert!(week.always_raises());
+}
+
+#[test]
+fn date_trunc_beyond_the_timestamp_range_raises() {
+    // Each refusal is PostgreSQL 18.7's.
+    let timestamp =
+        read(truncating_timestamps(), "date_trunc('century', TIMESTAMP '4713-01-01 BC')");
+    assert!(timestamp.always_raises());
+    let instant = read(
+        truncating_instants(),
+        "date_trunc('century', TIMESTAMP WITH TIME ZONE '4713-01-01 00:00:00 BC+01', '+01')",
+    );
+    assert!(instant.always_raises());
+}
+
+#[test]
+fn date_trunc_of_a_zone_the_crate_cannot_read_stays_unknown() {
+    // The options carry no `TimeZone`, and IANA zones need the `tzdb` feature.
+    for sql in [
+        "date_trunc('day', TIMESTAMP WITH TIME ZONE '2026-12-06 13:45:30+00')",
+        "date_trunc('day', DATE '2026-12-06')",
+        "date_trunc('day', TIMESTAMP WITH TIME ZONE '2026-12-06 13:45:30+00', 'Europe/Rome')",
+        "date_trunc('day', TIMESTAMP WITH TIME ZONE '2026-12-06 23:45:30+00', 'Europe/Rome')",
+        "date_trunc('day', TIMESTAMP WITH TIME ZONE '2026-12-06 13:45:30+00', x)",
+    ] {
+        let evaluation = read(truncating_instants(), sql);
+        assert!(evaluation.constant().is_none(), "{sql}");
+        assert!(evaluation.may_raise(), "{sql}");
+    }
+}
+
+#[test]
+fn date_trunc_of_an_unsettled_argument_stays_unknown() {
+    for sql in [
+        "date_trunc(x, TIMESTAMP '2026-12-06')",
+        "date_trunc('day', x)",
+        "date_trunc('day', TIMESTAMP '2026-12-06', x)",
+        "date_trunc('day', '2026-12-06')",
+    ] {
+        let evaluation = read(truncating_timestamps(), sql);
+        assert!(evaluation.constant().is_none(), "{sql}");
+        assert!(evaluation.may_raise(), "{sql}");
+    }
+}
+
+#[test]
+fn date_trunc_of_the_wrong_number_of_arguments_stays_unknown() {
+    for sql in ["date_trunc('day')", "date_trunc('day', TIMESTAMP '2026-12-06', '+01', 'extra')"] {
+        let evaluation = read(truncating_timestamps(), sql);
+        assert!(evaluation.constant().is_none(), "{sql}");
+    }
 }
 
 const INTEGER: Type<String> = Type::Builtin(BuiltinType::Integer);

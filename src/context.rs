@@ -108,6 +108,8 @@ pub enum Builtin {
     ArrayUpper,
     /// `array_ndims(anyarray)` counts the dimensions.
     ArrayNdims,
+    /// `date_trunc(text, timestamp | interval | timestamptz[, text])`.
+    DateTrunc,
     /// `count`.
     Count,
 }
