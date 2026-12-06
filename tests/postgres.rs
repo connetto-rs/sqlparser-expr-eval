@@ -481,6 +481,114 @@ fn a_quantified_comparison_over_string_to_array_settles() {
     }
 }
 
+/// The `left`, `right`, `substr` and `substring` builtins, strict and
+/// returning `text`, raising only where their fold does.
+fn slicing() -> Ctx {
+    context()
+        .with_callee("left", builtin_callee(Builtin::Left, Type::Builtin(BuiltinType::Text)))
+        .with_callee("right", builtin_callee(Builtin::Right, Type::Builtin(BuiltinType::Text)))
+        .with_callee("substr", builtin_callee(Builtin::Substring, Type::Builtin(BuiltinType::Text)))
+        .with_callee(
+            "substring",
+            builtin_callee(Builtin::Substring, Type::Builtin(BuiltinType::Text)),
+        )
+}
+
+#[test]
+fn left_right_and_substring_of_constants_fold_as_postgresql_does() {
+    // Each answer is PostgreSQL 18.7's.
+    for (sql, expected) in [
+        ("left('abcdef', 2)", "ab"),
+        ("left('abcdef', -2)", "abcd"),
+        ("left('abcdef', 0)", ""),
+        ("left('abcdef', 10)", "abcdef"),
+        ("left('héllo', 2)", "hé"),
+        ("left(NULL::text, 2)", "NULL"),
+        ("left('abc', NULL)", "NULL"),
+        ("right('abcdef', 2)", "ef"),
+        ("right('abcdef', -2)", "cdef"),
+        ("right('héllo', 3)", "llo"),
+        ("pg_catalog.substr('abcdef', 2, 3)", "bcd"),
+        ("pg_catalog.substr('abcdef', 2)", "bcdef"),
+        ("pg_catalog.substr('abcdef', 0, 3)", "ab"),
+        ("pg_catalog.substr('abcdef', -1, 3)", "a"),
+        ("pg_catalog.substr('abcdef', 10)", ""),
+        ("pg_catalog.substr('héllo', 2, 2)", "él"),
+        ("pg_catalog.substr('abcdef', 2, -1)", "ERROR"),
+        ("pg_catalog.substr('abcdef', 2, 2147483647)", "bcdef"),
+        ("pg_catalog.substring('abcdef', 2, 3)", "bcd"),
+        ("pg_catalog.substring('abcdef', 2)", "bcdef"),
+    ] {
+        assert_eq!(folded_text(slicing(), sql).as_deref(), Some(expected), "{sql}");
+    }
+}
+
+#[test]
+fn a_text_slice_at_the_range_extremes_folds_as_postgresql_does() {
+    // Each answer is PostgreSQL 18.7's.
+    for (sql, expected) in [
+        ("left('abcdef', -2147483648)", ""),
+        ("right('abcdef', -2147483648)", ""),
+        ("left('abcdef', 2147483647)", "abcdef"),
+        ("right('abcdef', 2147483647)", "abcdef"),
+        ("left('', 2)", ""),
+        ("left('', -2)", ""),
+        ("right('', 2)", ""),
+        ("right('', -2)", ""),
+        ("pg_catalog.substr('abcdef', -2, 5)", "ab"),
+        ("pg_catalog.substr('abcdef', -6, 3)", ""),
+        ("pg_catalog.substr('abcdef', -2147483648, 3)", ""),
+        ("pg_catalog.substr('abcdef', -2147483648, 2147483647)", ""),
+        ("pg_catalog.substr('abcdef', 2147483647, 2147483647)", ""),
+        ("pg_catalog.substr('abcdef', 1, 0)", ""),
+        ("pg_catalog.substr('abcdef', 2147483647)", ""),
+        ("pg_catalog.substr('abcdef', -1)", "abcdef"),
+        ("pg_catalog.substr('abcdef', -2147483648)", "abcdef"),
+        ("pg_catalog.substr('', 2, 3)", ""),
+        ("pg_catalog.substr('日本語のテキスト', 2, 3)", "本語の"),
+    ] {
+        assert_eq!(folded_text(slicing(), sql).as_deref(), Some(expected), "{sql}");
+    }
+}
+
+#[test]
+fn a_substring_over_a_non_constant_count_may_raise() {
+    // A count that is not a constant may be negative, which PostgreSQL
+    // refuses.
+    let evaluation = read(slicing(), "pg_catalog.substr('abcdef', 2, id)");
+    assert!(evaluation.may_raise());
+    assert_eq!(evaluation.constant(), None);
+}
+
+#[test]
+fn a_substring_over_a_constant_pattern_may_raise() {
+    // The regular-expression overload's pattern is not an integer, and a
+    // pattern is read through a type input that may refuse it.
+    let evaluation = read(slicing(), "pg_catalog.substr('abcdef', 'x')");
+    assert!(evaluation.may_raise());
+}
+
+#[test]
+fn a_text_slice_never_raises_over_a_non_constant_argument() {
+    // `left` and `right` never raise, and `substr` raises only on a negative
+    // count, so every other unsettled argument stays unknown without
+    // raising.
+    for sql in [
+        "left('abcdef', id)",
+        "right(x, 2)",
+        "left(x, 2)",
+        "pg_catalog.substr(x, 2)",
+        "pg_catalog.substr('abcdef', id)",
+        "pg_catalog.substr('abcdef', id, 3)",
+        "pg_catalog.substr(x, 2, 3)",
+        "pg_catalog.substring(x, 2)",
+    ] {
+        let evaluation = read(slicing(), sql);
+        assert!(!evaluation.may_raise(), "{sql}");
+        assert_eq!(evaluation.constant(), None, "{sql}");
+    }
+}
+
 /// What PostgreSQL 18.7 answers a folded call with, in the shapes the
 /// folds carry.
 #[derive(Clone, Copy)]
@@ -592,9 +700,12 @@ fn truncating_instants() -> Ctx {
 }
 
 /// The text `sql` always reads as, printed as PostgreSQL prints it, or
-/// `"NULL"` when it is always `NULL`.
+/// `"ERROR"` when it always raises and `"NULL"` when it is always `NULL`.
 fn folded_text(context: Ctx, sql: &str) -> Option<String> {
     let evaluation = read(context, sql);
+    if evaluation.always_raises() {
+        return Some("ERROR".into());
+    }
     if evaluation.is_always_null() {
         return Some("NULL".into());
     }

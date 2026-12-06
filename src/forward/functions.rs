@@ -217,6 +217,8 @@ pub(super) fn fold_builtin<C: Context>(
         Builtin::Sign => fold_sign(arguments, returns, context),
         Builtin::Extract => fold_extract(arguments, returns, context),
         Builtin::DateTrunc => fold_date_trunc(arguments, returns, context),
+        Builtin::Left | Builtin::Right => fold_left_right(builtin, arguments, returns),
+        Builtin::Substring => fold_substring(arguments, returns),
     }
 }
 
@@ -626,6 +628,110 @@ fn unsettled_call<Handle: Clone + Ord + Debug>(
 ) -> Evaluation<Handle> {
     // A strict call answers `NULL` for a `NULL` argument.
     Evaluation::new(returns, arguments.iter().any(Evaluation::may_be_null), true, values)
+}
+
+/// The `left` and `right` folds of a constant text and count. A negative
+/// count keeps all but the last characters of the text, and a count past
+/// the length of the text keeps the whole text.
+fn fold_left_right<Handle: Clone + Ord + Debug>(
+    builtin: Builtin,
+    arguments: &[Evaluation<Handle>],
+    returns: Option<Type<Handle>>,
+) -> Option<Evaluation<Handle>> {
+    let [text, count] = arguments else {
+        return None;
+    };
+    let text = single_text(text)?;
+    let count = match single_value(count)? {
+        PgValue::Integer(count) => i32::try_from(count).ok()?,
+        _ => return None,
+    };
+    let characters: Vec<char> = text.chars().collect();
+    let length = characters.len();
+    let count = i64::from(count);
+    let kept = if count < 0 {
+        // All but the last characters of the text, never past its start.
+        length.saturating_sub(usize::try_from(-count).ok()?)
+    } else {
+        usize::try_from(count).ok()?.min(length)
+    };
+    let sliced: String = if builtin == Builtin::Left {
+        characters[..kept].iter().copied().collect()
+    } else {
+        characters[length - kept..].iter().copied().collect()
+    };
+    Some(Evaluation::known(PgValue::Text(sliced), returns).with_collation(arguments[0].collation()))
+}
+
+/// The `substr` and `substring` folds over constant arguments. Characters
+/// are numbered from 1. A start below 1 reads from the first character,
+/// the slice runs up to but excluding `start + count`, and a negative
+/// count raises.
+fn fold_substring<Handle: Clone + Ord + Debug>(
+    arguments: &[Evaluation<Handle>],
+    returns: Option<Type<Handle>>,
+) -> Option<Evaluation<Handle>> {
+    let (text, start, count) = match arguments {
+        [text, start] => (text, start, None),
+        [text, start, count] => (text, start, Some(count)),
+        _ => return None,
+    };
+    // The start and count parameters take integers. A constant that is not
+    // an integer is the regular-expression overload's pattern, which may
+    // not make a valid regular expression.
+    for parameter in core::iter::once(start).chain(count) {
+        if single_value(parameter).is_some_and(|value| !matches!(value, PgValue::Integer(_))) {
+            return Some(Evaluation::new(
+                returns,
+                arguments.iter().any(Evaluation::may_be_null),
+                true,
+                Values::Unlisted(Unlisted::any()),
+            ));
+        }
+    }
+    let count = match count {
+        Some(count) => {
+            match single_value(count) {
+                // A constant negative count raises.
+                Some(PgValue::Integer(count)) if count < 0 => {
+                    return Some(Evaluation::raising(returns));
+                }
+                Some(PgValue::Integer(count)) => Some(i64::from(i32::try_from(count).ok()?)),
+                // A count that is not a constant may be negative, which raises.
+                _ => {
+                    return Some(Evaluation::new(
+                        returns,
+                        arguments.iter().any(Evaluation::may_be_null),
+                        true,
+                        Values::Unlisted(Unlisted::any()),
+                    ));
+                }
+            }
+        }
+        None => None,
+    };
+    // The text and the start fold only as constants. A start past the
+    // `integer` range cannot reach the parameter, and nothing else about
+    // the call raises.
+    let (Some(text), Some(PgValue::Integer(start))) = (single_text(text), single_value(start))
+    else {
+        return None;
+    };
+    let start = i64::from(i32::try_from(start).ok()?);
+    let characters: Vec<char> = text.chars().collect();
+    let length = i64::try_from(characters.len()).unwrap_or(i64::MAX);
+    // The characters numbered from `max(start, 1)` up to but excluding
+    // `start + count`, or to the end without a count.
+    let first = start.max(1) - 1;
+    let end = count.map_or(length, |count| (start + count - 1).min(length));
+    let sliced: String = if end > first {
+        let first = usize::try_from(first).ok()?;
+        let end = usize::try_from(end).ok()?;
+        characters[first..end].iter().copied().collect()
+    } else {
+        String::new()
+    };
+    Some(Evaluation::known(PgValue::Text(sliced), returns).with_collation(arguments[0].collation()))
 }
 
 /// The one value an evaluation always takes.

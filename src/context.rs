@@ -100,6 +100,12 @@ pub enum Builtin {
     Extract,
     /// `date_trunc(text, timestamp | interval | timestamptz[, text])`.
     DateTrunc,
+    /// `left(text, integer)`.
+    Left,
+    /// `right(text, integer)`.
+    Right,
+    /// `substr`, `substring` over `(text, integer[, integer])`.
+    Substring,
     /// `count`.
     Count,
 }
