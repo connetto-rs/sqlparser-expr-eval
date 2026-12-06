@@ -1726,6 +1726,14 @@ mod tests {
         assert!(super::fold_sign(&[num("-1.5")], None, &ColumnContext::new()).is_none());
     }
 
+    /// `sign` of any other arity or of a non-numeric constant is `None`.
+    #[test]
+    fn sign_of_another_arity_or_value_is_none() {
+        let numeric = || Some(Type::Builtin(BuiltinType::Numeric(None)));
+        assert!(super::fold_sign(&[], numeric(), &ColumnContext::new()).is_none());
+        assert!(super::fold_sign(&[text("x")], numeric(), &ColumnContext::new()).is_none());
+    }
+
     /// `mod` reads two arguments as `%`.
     #[test]
     fn mod_of_two_constants() {
