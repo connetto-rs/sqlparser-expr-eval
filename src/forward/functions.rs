@@ -302,10 +302,11 @@ pub(super) fn fold_builtin<C: Context>(
             let operation = if builtin == Builtin::Ceil { PgFloat8::ceil } else { PgFloat8::floor };
             fold_float8(arguments, returns, |value| Ok(operation(value)), false, context)
         }
+        Builtin::Ceil | Builtin::Floor => fold_whole(builtin, arguments, returns, context),
         Builtin::Sqrt if scalar::is_double_precision(returns.as_ref(), context) => {
             fold_float8(arguments, returns, PgFloat8::checked_sqrt, true, context)
         }
-        Builtin::Ceil | Builtin::Floor | Builtin::Sqrt => None,
+        Builtin::Sqrt => None,
     }
 }
 
@@ -645,6 +646,57 @@ fn fold_round<C: Context>(
     match numeric.round(scale) {
         Ok(rounded) => Some(Evaluation::known(PgValue::Numeric(rounded), returns)),
         // Rounding up carried past what PostgreSQL stores.
+        Err(_) => Some(Evaluation::raising(returns)),
+    }
+}
+
+/// The `ceil` and `floor` folds of a single numeric argument.
+fn fold_whole<C: Context>(
+    builtin: Builtin,
+    arguments: &[Evaluation<C::Type>],
+    returns: Option<Type<C::Type>>,
+    context: &C,
+) -> Option<Evaluation<C::Type>> {
+    let [argument] = arguments else {
+        return None;
+    };
+    if returns.as_ref().map(|ty| ty.scalar(context)) != Some(ScalarType::Numeric) {
+        return None;
+    }
+    // An untyped literal is read through the numeric input, which may
+    // refuse it.
+    if argument.scalar(context) == ScalarType::UnknownLiteral {
+        return Some(Evaluation::new(
+            returns,
+            argument.may_be_null(),
+            true,
+            Values::Unlisted(Unlisted::any()),
+        ));
+    }
+    let Some(datum) = single_value(argument) else {
+        // An integer is already whole, so it never carries past the range.
+        if matches!(argument.scalar(context), ScalarType::Integer(_)) {
+            return None;
+        }
+        return Some(Evaluation::new(
+            returns,
+            argument.may_be_null(),
+            true,
+            Values::Unlisted(Unlisted::any()),
+        ));
+    };
+    let numeric = match datum {
+        PgValue::Numeric(numeric) => numeric,
+        PgValue::Integer(integer) => PgNumeric::from(integer),
+        _ => return None,
+    };
+    let whole = match builtin {
+        Builtin::Ceil => numeric.ceil(),
+        Builtin::Floor => numeric.floor(),
+        _ => return None,
+    };
+    match whole {
+        Ok(whole) => Some(Evaluation::known(PgValue::Numeric(whole), returns)),
         Err(_) => Some(Evaluation::raising(returns)),
     }
 }

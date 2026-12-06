@@ -91,9 +91,9 @@ pub enum Builtin {
     ConcatWs,
     /// `string_to_array(text, text[, text])`.
     StringToArray,
-    /// `ceil(double precision)`, `ceiling(double precision)`.
+    /// `ceil` and `ceiling` over `numeric` and `double precision`.
     Ceil,
-    /// `floor(double precision)`.
+    /// `floor` over `numeric` and `double precision`.
     Floor,
     /// `sign(numeric)`, `sign(double precision)`.
     Sign,
