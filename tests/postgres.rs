@@ -569,6 +569,36 @@ fn a_substring_over_a_constant_pattern_may_raise() {
 }
 
 #[test]
+fn a_slice_over_an_untyped_literal_count_may_raise() {
+    // An untyped quoted literal is read through the integer input, which
+    // may refuse it. PostgreSQL 18.7 refuses left('abcdef', 'x') as
+    // invalid input syntax for type integer.
+    for sql in
+        ["left('abcdef', 'x')", "right('abcdef', 'x')", "pg_catalog.substr('abcdef', 2, 'x')"]
+    {
+        let evaluation = read(slicing(), sql);
+        assert!(evaluation.may_raise(), "{sql}");
+        assert_eq!(evaluation.constant(), None, "{sql}");
+    }
+}
+
+#[test]
+fn a_malformed_text_slice_stays_unknown_without_raising() {
+    // PostgreSQL refuses a wrong-arity call and a text count at parse
+    // time, which the fold does not model, so the call stays unknown.
+    for sql in [
+        "left('abcdef')",
+        "left('abcdef', 2, 3)",
+        "pg_catalog.substr('abcdef', 2, 3, 4)",
+        "left('abcdef', CAST('x' AS TEXT))",
+    ] {
+        let evaluation = read(slicing(), sql);
+        assert!(!evaluation.may_raise(), "{sql}");
+        assert_eq!(evaluation.constant(), None, "{sql}");
+    }
+}
+
+#[test]
 fn a_text_slice_never_raises_over_a_non_constant_argument() {
     // `left` and `right` never raise, and `substr` raises only on a negative
     // count, so every other unsettled argument stays unknown without

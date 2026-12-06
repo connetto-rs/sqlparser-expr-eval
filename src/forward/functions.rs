@@ -217,7 +217,7 @@ pub(super) fn fold_builtin<C: Context>(
         Builtin::Sign => fold_sign(arguments, returns, context),
         Builtin::Extract => fold_extract(arguments, returns, context),
         Builtin::DateTrunc => fold_date_trunc(arguments, returns, context),
-        Builtin::Left | Builtin::Right => fold_left_right(builtin, arguments, returns),
+        Builtin::Left | Builtin::Right => fold_left_right(builtin, arguments, returns, context),
         Builtin::Substring => fold_substring(arguments, returns),
     }
 }
@@ -633,14 +633,25 @@ fn unsettled_call<Handle: Clone + Ord + Debug>(
 /// The `left` and `right` folds of a constant text and count. A negative
 /// count keeps all but the last characters of the text, and a count past
 /// the length of the text keeps the whole text.
-fn fold_left_right<Handle: Clone + Ord + Debug>(
+fn fold_left_right<C: Context>(
     builtin: Builtin,
-    arguments: &[Evaluation<Handle>],
-    returns: Option<Type<Handle>>,
-) -> Option<Evaluation<Handle>> {
+    arguments: &[Evaluation<C::Type>],
+    returns: Option<Type<C::Type>>,
+    context: &C,
+) -> Option<Evaluation<C::Type>> {
     let [text, count] = arguments else {
         return None;
     };
+    // An untyped quoted literal is read through the integer input, which
+    // may refuse it.
+    if count.scalar(context) == ScalarType::UnknownLiteral {
+        return Some(Evaluation::new(
+            returns,
+            count.may_be_null(),
+            true,
+            Values::Unlisted(Unlisted::any()),
+        ));
+    }
     let text = single_text(text)?;
     let count = match single_value(count)? {
         PgValue::Integer(count) => i32::try_from(count).ok()?,
