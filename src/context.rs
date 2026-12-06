@@ -91,6 +91,10 @@ pub enum Builtin {
     ConcatWs,
     /// `string_to_array(text, text[, text])`.
     StringToArray,
+    /// `sign(numeric)`.
+    Sign,
+    /// `mod` over two integers of one width or two `numeric`.
+    Mod,
     /// `count`.
     Count,
 }
