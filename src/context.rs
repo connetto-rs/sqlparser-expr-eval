@@ -95,6 +95,9 @@ pub enum Builtin {
     Sign,
     /// `mod` over two integers of one width or two `numeric`.
     Mod,
+    /// `extract(text, date | time | timetz | timestamp | timestamptz |
+    /// interval)`.
+    Extract,
     /// `count`.
     Count,
 }
