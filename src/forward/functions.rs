@@ -2704,6 +2704,19 @@ mod tests {
         );
     }
 
+    /// Rounding a constant whose carry passes what PostgreSQL stores raises.
+    #[test]
+    fn rounding_a_constant_past_storage_raises() {
+        let folded = super::fold_builtin(
+            Builtin::Round,
+            &[num(&("9".repeat(131_072) + ".5"))],
+            Some(Type::Builtin(BuiltinType::Numeric(None))),
+            &ColumnContext::new(),
+        )
+        .expect("the fold answers");
+        assert!(folded.always_raises());
+    }
+
     /// A decisive branch stops the `CASE` search, and so does a condition
     /// that raises on every row.
     #[test]

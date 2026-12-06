@@ -1188,6 +1188,47 @@ fn round_of_a_nullable_column_may_raise_and_trunc_does_not() {
     let trunc = read(nullable_numeric().with_callee("trunc", trunc_callee()), "trunc(x)");
     assert!(!trunc.may_raise());
 }
+
+#[test]
+fn rounding_an_untyped_literal_may_raise() {
+    // PostgreSQL 18.7 refuses both literals at its numeric and integer inputs.
+    for sql in ["round('abc', 2)", "round(1.5, 'abc')"] {
+        let evaluation = read(context().with_callee("round", round_callee()), sql);
+        assert!(evaluation.may_raise(), "{sql}");
+        assert!(evaluation.constant().is_none(), "{sql}");
+    }
+}
+
+#[test]
+fn round_refuses_calls_no_pg_proc_overload_takes() {
+    for sql in [
+        "round(1, 2, 3)",
+        "round(CAST('1.5' AS TEXT))",
+        "round(1.5, 3000000000)",
+        "round(1.5, 2.0)",
+    ] {
+        let evaluation = read(context().with_callee("round", round_callee()), sql);
+        assert!(evaluation.constant().is_none(), "{sql}");
+    }
+}
+
+#[test]
+fn rounding_over_a_column_scale_raises_for_a_numeric_constant_alone() {
+    // A constant numeric may still carry past storage at a scale the fold
+    // cannot read.
+    let context = || {
+        Ctx::with_columns(vec![("n".into(), column(Type::Builtin(BuiltinType::Integer), false))])
+    };
+    let round = read(context().with_callee("round", round_callee()), "round(1.5, n)");
+    assert!(round.may_raise());
+    let trunc = read(context().with_callee("trunc", trunc_callee()), "trunc(1.5, n)");
+    assert!(!trunc.may_raise());
+    assert!(trunc.constant().is_none());
+    let round_of_an_integer = read(context().with_callee("round", round_callee()), "round(5, n)");
+    assert!(!round_of_an_integer.may_raise());
+    assert!(round_of_an_integer.constant().is_none());
+}
+
 const INTEGER: Type<String> = Type::Builtin(BuiltinType::Integer);
 
 /// Integers `x`, `y` and `z` that are never `NULL` and a nullable integer
