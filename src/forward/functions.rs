@@ -211,6 +211,8 @@ pub(super) fn fold_builtin<C: Context>(
         Builtin::Concat => fold_concat(arguments).map(|folded| folded.with_type(returns)),
         Builtin::ConcatWs => fold_concat_ws(arguments, returns),
         Builtin::StringToArray => fold_string_to_array(arguments, returns),
+        Builtin::Mod => fold_mod(arguments, returns, context),
+        Builtin::Sign => fold_sign(arguments, returns, context),
     }
 }
 
@@ -439,6 +441,63 @@ fn fold_string_to_array<Handle: Clone + Ord + Debug>(
         }
     };
     Some(Evaluation::known(PgValue::Array(PgArray::new(elements)), returns).with_collation(rules))
+}
+
+/// The `mod` fold of two arguments, the reading of `%` under the
+/// declared result type.
+fn fold_mod<C: Context>(
+    arguments: &[Evaluation<C::Type>],
+    returns: Option<Type<C::Type>>,
+    context: &C,
+) -> Option<Evaluation<C::Type>> {
+    let [left, right] = arguments else {
+        return None;
+    };
+    Some(
+        crate::postgres::arithmetic(left, &BinaryOperator::Modulo, right, context)
+            .with_type(returns),
+    )
+}
+
+/// The `sign` fold of one argument where the context declares `numeric`.
+/// A float result carries no constant value, and `sign` never raises.
+fn fold_sign<C: Context>(
+    arguments: &[Evaluation<C::Type>],
+    returns: Option<Type<C::Type>>,
+    context: &C,
+) -> Option<Evaluation<C::Type>> {
+    if returns.as_ref().map(|ty| ty.scalar(context)) != Some(ScalarType::Numeric) {
+        return None;
+    }
+    let [argument] = arguments else {
+        return None;
+    };
+    // An untyped literal is read through a number type's input, which may
+    // refuse it.
+    if argument.scalar(context) == ScalarType::UnknownLiteral {
+        return Some(Evaluation::new(
+            returns,
+            argument.may_be_null(),
+            true,
+            Values::Unlisted(Unlisted::any()),
+        ));
+    }
+    let datum = single_value(argument)?;
+    let number = match datum {
+        PgValue::Numeric(numeric) => numeric,
+        PgValue::Integer(value) => PgNumeric::from(value),
+        _ => return None,
+    };
+    let sign = if number.is_nan() {
+        PgNumeric::NAN
+    } else if number.is_zero() {
+        PgNumeric::from(0)
+    } else if number.is_negative() {
+        PgNumeric::from(-1)
+    } else {
+        PgNumeric::from(1)
+    };
+    Some(Evaluation::known(PgValue::Numeric(sign), returns))
 }
 
 /// The one value an evaluation always takes.
@@ -1616,6 +1675,83 @@ mod tests {
                 &ColumnContext::new()
             )
             .is_none()
+        );
+    }
+
+    /// The `sign` fold reads `is_negative` only past `NaN` and zero,
+    /// which report no sign.
+    #[test]
+    fn sign_reads_negative_past_nan_and_zero() {
+        assert!(!PgNumeric::NAN.is_negative());
+        assert!(!PgNumeric::from(0).is_negative());
+    }
+
+    /// `sign` of a listed numeric answers `-1`, `0` or `1`, `NaN` for
+    /// `NaN`.
+    #[test]
+    fn sign_of_listed_numerics() {
+        for (value, expected) in
+            [("-3.5", "-1"), ("0.0", "0"), ("2.50", "1"), ("-Infinity", "-1"), ("NaN", "NaN")]
+        {
+            let folded = super::fold_sign(
+                core::slice::from_ref(&num(value)),
+                Some(Type::Builtin(BuiltinType::Numeric(None))),
+                &ColumnContext::new(),
+            )
+            .expect("the builtin folds");
+            assert_eq!(
+                folded.constant().map(ToString::to_string).as_deref(),
+                Some(expected),
+                "{value}"
+            );
+        }
+    }
+
+    /// `sign` reads an integer constant through `numeric`.
+    #[test]
+    fn sign_of_an_integer_constant() {
+        let folded = super::fold_sign(
+            &[Evaluation::known(PgValue::Integer(5), Some(int4()))],
+            Some(Type::Builtin(BuiltinType::Numeric(None))),
+            &ColumnContext::new(),
+        )
+        .expect("the builtin folds");
+        assert_eq!(folded.constant().map(ToString::to_string).as_deref(), Some("1"));
+    }
+
+    /// `sign` folds only where the context declares `numeric`.
+    #[test]
+    fn sign_of_another_return_is_none() {
+        assert!(super::fold_sign(&[num("-1.5")], Some(int8()), &ColumnContext::new()).is_none());
+        assert!(super::fold_sign(&[num("-1.5")], None, &ColumnContext::new()).is_none());
+    }
+
+    /// `sign` of any other arity or of a non-numeric constant is `None`.
+    #[test]
+    fn sign_of_another_arity_or_value_is_none() {
+        let numeric = || Some(Type::Builtin(BuiltinType::Numeric(None)));
+        assert!(super::fold_sign(&[], numeric(), &ColumnContext::new()).is_none());
+        assert!(super::fold_sign(&[text("x")], numeric(), &ColumnContext::new()).is_none());
+    }
+
+    /// `mod` reads two arguments as `%`.
+    #[test]
+    fn mod_of_two_constants() {
+        let folded = super::fold_mod(&[int(7), int(3)], Some(int4()), &ColumnContext::new())
+            .expect("the builtin folds");
+        assert_eq!(folded.constant(), Some(&PgValue::Integer(1)));
+        let zero = super::fold_mod(&[int(7), int(0)], Some(int4()), &ColumnContext::new())
+            .expect("the builtin folds");
+        assert!(zero.always_raises());
+    }
+
+    /// `mod` of any other arity is `None`.
+    #[test]
+    fn mod_of_another_arity_is_none() {
+        assert!(super::fold_mod(&[int(7)], Some(int4()), &ColumnContext::new()).is_none());
+        assert!(
+            super::fold_mod(&[int(7), int(3), int(3)], Some(int4()), &ColumnContext::new())
+                .is_none()
         );
     }
 

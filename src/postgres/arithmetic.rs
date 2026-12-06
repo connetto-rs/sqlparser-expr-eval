@@ -16,7 +16,7 @@ use crate::{
 
 /// The result of `left op right` under PostgreSQL's folding and interval
 /// arithmetic.
-pub(super) fn arithmetic<C: Context>(
+pub(crate) fn arithmetic<C: Context>(
     left: &Evaluation<C::Type>,
     op: &BinaryOperator,
     right: &Evaluation<C::Type>,

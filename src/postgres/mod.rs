@@ -8,6 +8,7 @@ mod regex;
 
 use alloc::{collections::BTreeSet, format};
 
+pub(crate) use arithmetic::arithmetic;
 pub(crate) use calls::extremum;
 pub(crate) use cast::{cast_raises, numeric_typmod_raises};
 use sql_values::postgres::{BuiltinType, PgValue};
