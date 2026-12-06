@@ -206,6 +206,13 @@ impl EvalDialect for Engine {
         }
     }
 
+    fn syntax_call(&self, expression: &Expr, _options: &()) -> Option<Function> {
+        match self {
+            Self::Postgres(dialect, options) => dialect.syntax_call(expression, options),
+            Self::Generic(dialect) => dialect.syntax_call(expression, &()),
+        }
+    }
+
     fn null_equals_operand<'a>(
         &self,
         left: &'a Expr,

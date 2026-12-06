@@ -473,7 +473,13 @@ fn evaluate_node<D: EvalDialect, C: Context>(
         Expr::Subquery(query) => functions::scalar_subquery(state, query),
         Expr::Array(array) => arrays::constructor(state, array),
         Expr::CompoundFieldAccess { root, access_chain } => field_access(state, root, access_chain),
-        _ => Ok(Evaluation::unknown(None)),
+        _ => {
+            if let Some(function) = state.dialect.syntax_call(expression, state.options) {
+                functions::call(state, &function)
+            } else {
+                Ok(Evaluation::unknown(None))
+            }
+        }
     }
 }
 
