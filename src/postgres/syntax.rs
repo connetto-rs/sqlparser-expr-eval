@@ -37,20 +37,18 @@ fn call(name: &[&str], arguments: Vec<Expr>) -> Function {
     }
 }
 
-/// The text `EXTRACT` passes as the field of `pg_catalog.extract`, lowercase
-/// for an unquoted field and as written for a quoted one, `None` for a field
-/// with a payload or no date-time field.
-fn extract_field(field: &DateTimeField) -> Option<String> {
+/// The text `EXTRACT` passes as the field of `pg_catalog.extract`, kept as
+/// written for a quoted field and lowercased otherwise.
+fn extract_field(field: &DateTimeField) -> String {
     match field {
         DateTimeField::Custom(ident) => {
-            Some(if ident.quote_style.is_none() {
+            if ident.quote_style.is_none() {
                 ident.value.to_lowercase()
             } else {
                 ident.value.clone()
-            })
+            }
         }
-        DateTimeField::Week(Some(_)) | DateTimeField::NoDateTime => None,
-        _ => Some(field.to_string().to_lowercase()),
+        _ => field.to_string().to_lowercase(),
     }
 }
 
@@ -73,7 +71,7 @@ pub(super) fn syntax_call(expression: &Expr) -> Option<Function> {
             Some(call(
                 &["pg_catalog", "extract"],
                 vec![
-                    Expr::Value(Value::SingleQuotedString(extract_field(field)?).with_empty_span()),
+                    Expr::Value(Value::SingleQuotedString(extract_field(field)).with_empty_span()),
                     (**expr).clone(),
                 ],
             ))
@@ -113,9 +111,6 @@ pub(super) fn syntax_call(expression: &Expr) -> Option<Function> {
             Some(call(&["pg_catalog", "position"], vec![(**r#in).clone(), (**expr).clone()]))
         }
         Expr::Trim { trim_where, trim_what, expr, trim_characters } => {
-            if trim_what.is_some() && trim_characters.is_some() {
-                return None;
-            }
             let name = match trim_where {
                 Some(TrimWhereField::Leading) => "ltrim",
                 Some(TrimWhereField::Trailing) => "rtrim",
@@ -153,6 +148,7 @@ mod tests {
             ("SUBSTRING(s FROM 2 FOR 3)", Some("pg_catalog.substring(s, 2, 3)")),
             ("SUBSTRING(s FOR 3)", Some("pg_catalog.substring(s, 1, CAST(3 AS INT4))")),
             ("SUBSTRING(s, 2, 3)", Some("substring(s, 2, 3)")),
+            ("SUBSTRING(s)", None),
             ("POSITION(s IN t)", Some("pg_catalog.position(t, s)")),
             ("TRIM(s)", Some("pg_catalog.btrim(s)")),
             ("TRIM(BOTH FROM s)", Some("pg_catalog.btrim(s)")),
