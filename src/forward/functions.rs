@@ -224,6 +224,9 @@ pub(super) fn fold_builtin<C: Context>(
         Builtin::DateTrunc => fold_date_trunc(arguments, returns, context),
         Builtin::Left | Builtin::Right => fold_left_right(builtin, arguments, returns, context),
         Builtin::Substring => fold_substring(arguments, returns),
+        Builtin::Strpos | Builtin::StartsWith | Builtin::Replace => {
+            fold_text_search(builtin, arguments, returns)
+        }
     }
 }
 
@@ -854,6 +857,74 @@ fn fold_substring<Handle: Clone + Ord + Debug>(
         String::new()
     };
     Some(Evaluation::known(PgValue::Text(sliced), returns).with_collation(arguments[0].collation()))
+}
+
+/// The `strpos`, `position`, `starts_with` and `replace` folds of constant
+/// text arguments. PostgreSQL matches under the input collation, so the fold
+/// answers only under a collation that decides `=` by identity, and under
+/// any other answers an unknown value that may raise, where PostgreSQL may
+/// refuse the call.
+fn fold_text_search<Handle: Clone + Ord + Debug>(
+    builtin: Builtin,
+    arguments: &[Evaluation<Handle>],
+    returns: Option<Type<Handle>>,
+) -> Option<Evaluation<Handle>> {
+    let expected_arity = match builtin {
+        Builtin::Strpos | Builtin::StartsWith => 2,
+        Builtin::Replace => 3,
+        _ => return None,
+    };
+    if arguments.len() != expected_arity {
+        return None;
+    }
+    let rules = arguments
+        .iter()
+        .map(Evaluation::collation)
+        .reduce(|left, right| TextRules::resolved(left, right).unwrap_or(TextRules::UNKNOWN))
+        .unwrap_or(TextRules::DEFAULT);
+    if !rules.identity_equality {
+        return Some(Evaluation::new(
+            returns,
+            arguments.iter().any(Evaluation::may_be_null),
+            true,
+            Values::Unlisted(Unlisted::any()),
+        ));
+    }
+    match builtin {
+        Builtin::Strpos => {
+            let [text, needle] = arguments else {
+                return None;
+            };
+            let (text, needle) = (single_text(text)?, single_text(needle)?);
+            let position =
+                text.find(&needle).map_or(0, |offset| text[..offset].chars().count() + 1);
+            // The declared result is an `integer`, and a position past its
+            // range cannot occur in PostgreSQL.
+            let position = i32::try_from(position).ok()?;
+            Some(Evaluation::known(PgValue::Integer(i64::from(position)), returns))
+        }
+        Builtin::StartsWith => {
+            let [text, prefix] = arguments else {
+                return None;
+            };
+            let (text, prefix) = (single_text(text)?, single_text(prefix)?);
+            Some(Evaluation::known(PgValue::Boolean(text.starts_with(&prefix)), returns))
+        }
+        Builtin::Replace => {
+            let [text, search, replacement] = arguments else {
+                return None;
+            };
+            let (text, search, replacement) =
+                (single_text(text)?, single_text(search)?, single_text(replacement)?);
+            let replaced =
+                if search.is_empty() { text } else { text.replace(&search, &replacement) };
+            Some(
+                Evaluation::known(PgValue::Text(replaced), returns)
+                    .with_collation(arguments[0].collation()),
+            )
+        }
+        _ => None,
+    }
 }
 
 /// The one value an evaluation always takes.

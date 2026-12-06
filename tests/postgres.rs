@@ -990,6 +990,85 @@ fn date_trunc_of_the_wrong_number_of_arguments_stays_unknown() {
     }
 }
 
+#[test]
+fn position_of_two_arguments_parses_as_a_call() {
+    // `POSITION(a IN b)` parses into `Expr::Position`, while the function
+    // form parses into `Expr::Function`.
+    assert!(matches!(
+        parse("pg_catalog.position('SMP-0042', '-')"),
+        sqlparser::ast::Expr::Function(_)
+    ));
+}
+
+#[test]
+fn text_search_of_an_unsettled_argument_stays_unknown() {
+    for sql in [
+        "strpos(x, '-')",
+        "strpos('SMP-0042', x)",
+        "starts_with(x, 'SMP-')",
+        "replace(x, '-', '+')",
+        "replace('a-b-c', '-', x)",
+    ] {
+        let evaluation = read(text_search(), sql);
+        assert!(evaluation.constant().is_none(), "{sql}");
+        assert!(!evaluation.may_raise(), "{sql}");
+    }
+}
+
+/// `strpos`, `position`, `starts_with` and `replace` as `pg_proc` declares
+/// them, strict and immutable.
+fn text_search() -> Ctx {
+    context()
+        .with_callee("strpos", builtin_callee(Builtin::Strpos, INTEGER))
+        .with_callee("position", builtin_callee(Builtin::Strpos, INTEGER))
+        .with_callee(
+            "starts_with",
+            builtin_callee(Builtin::StartsWith, Type::Builtin(BuiltinType::Boolean)),
+        )
+        .with_callee("replace", builtin_callee(Builtin::Replace, Type::Builtin(BuiltinType::Text)))
+}
+
+#[test]
+fn text_search_of_constants_folds_as_postgresql_does() {
+    // Each answer is PostgreSQL 18.7's.
+    for (sql, expected) in [
+        ("starts_with('SMP-0042', 'SMP-')", PgValue::Boolean(true)),
+        ("starts_with('SMP-0042', 'smp-')", PgValue::Boolean(false)),
+        ("starts_with('SMP', '')", PgValue::Boolean(true)),
+        ("starts_with('', 'a')", PgValue::Boolean(false)),
+        ("strpos('SMP-0042', '-')", PgValue::Integer(4)),
+        ("strpos('SMP-0042', 'x')", PgValue::Integer(0)),
+        ("strpos('SMP-0042', '')", PgValue::Integer(1)),
+        ("strpos('héllo', 'l')", PgValue::Integer(3)),
+        ("pg_catalog.position('SMP-0042', '-')", PgValue::Integer(4)),
+        ("replace('a-b-c', '-', '+')", PgValue::Text("a+b+c".into())),
+        ("replace('abc', '', 'x')", PgValue::Text("abc".into())),
+        ("replace('aaa', 'aa', 'b')", PgValue::Text("ba".into())),
+    ] {
+        let evaluation = read(text_search(), sql);
+        assert_eq!(evaluation.constant(), Some(&expected), "{sql}");
+    }
+}
+
+#[test]
+fn text_search_under_a_nondeterministic_collation_stays_unknown_and_may_raise() {
+    // PostgreSQL 18.7 may refuse the call under a collation that does not
+    // decide `=` by identity, so the fold names no value and may raise.
+    let case_insensitive = TextRules {
+        identity_equality: false,
+        collation: Collation::Named(7),
+        ..TextRules::DEFAULT
+    };
+    for sql in [
+        r#"strpos('A-b' COLLATE "ci", 'a')"#,
+        r#"starts_with('SMP' COLLATE "ci", 'smp')"#,
+        r#"replace('A-b' COLLATE "ci", 'A', 'x')"#,
+    ] {
+        let evaluation = read(text_search().with_collation("ci", case_insensitive), sql);
+        assert_eq!(evaluation.constant(), None, "{sql}");
+        assert!(evaluation.may_raise(), "{sql}");
+    }
+}
 const INTEGER: Type<String> = Type::Builtin(BuiltinType::Integer);
 
 /// Integers `x`, `y` and `z` that are never `NULL` and a nullable integer
