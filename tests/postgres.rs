@@ -554,6 +554,17 @@ fn array_size_of_an_untyped_literal_stays_unknown_and_may_raise() {
     let evaluation = read(array_sizes(), "cardinality('{1,2,3}')");
     assert!(evaluation.constant().is_none());
     assert!(evaluation.may_raise());
+    // An untyped literal at the dimension reads through the integer input
+    // function, which may refuse it, so the call keeps its raise.
+    let evaluation = read(array_sizes(), "array_length(ARRAY[1,2,3], 'x')");
+    assert!(evaluation.constant().is_none());
+    assert!(evaluation.may_raise());
+    // A quoted dimension over a nullable array column keeps the column's
+    // nullability, because the functions are strict.
+    let evaluation = read(array_sizes(), "array_length(a, '1')");
+    assert!(evaluation.constant().is_none());
+    assert!(evaluation.may_be_null());
+    assert!(evaluation.may_raise());
 }
 
 const INTEGER: Type<String> = Type::Builtin(BuiltinType::Integer);
