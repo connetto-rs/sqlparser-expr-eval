@@ -211,6 +211,11 @@ pub(super) fn fold_builtin<C: Context>(
         Builtin::Concat => fold_concat(arguments).map(|folded| folded.with_type(returns)),
         Builtin::ConcatWs => fold_concat_ws(arguments, returns),
         Builtin::StringToArray => fold_string_to_array(arguments, returns),
+        Builtin::Cardinality
+        | Builtin::ArrayLength
+        | Builtin::ArrayLower
+        | Builtin::ArrayUpper
+        | Builtin::ArrayNdims => fold_array_size(builtin, arguments, returns, context),
     }
 }
 
@@ -439,6 +444,97 @@ fn fold_string_to_array<Handle: Clone + Ord + Debug>(
         }
     };
     Some(Evaluation::known(PgValue::Array(PgArray::new(elements)), returns).with_collation(rules))
+}
+
+/// The array-size folds over a constant array, `cardinality`,
+/// `array_length`, `array_lower`, `array_upper` and `array_ndims`. None of
+/// them raises, so an array the fold cannot read answers `None`, and a
+/// dimension the array lacks answers `NULL`.
+fn fold_array_size<C: Context>(
+    builtin: Builtin,
+    arguments: &[Evaluation<C::Type>],
+    returns: Option<Type<C::Type>>,
+    context: &C,
+) -> Option<Evaluation<C::Type>> {
+    let (array_argument, dimension_argument) = match builtin {
+        Builtin::Cardinality | Builtin::ArrayNdims => (arguments.first()?, None),
+        Builtin::ArrayLength | Builtin::ArrayLower | Builtin::ArrayUpper => {
+            let [array_argument, dimension_argument] = arguments else {
+                return None;
+            };
+            (array_argument, Some(dimension_argument))
+        }
+        _ => return None,
+    };
+    // An untyped literal is read through its type's input function, which
+    // may refuse it.
+    if array_argument.scalar(context) == ScalarType::UnknownLiteral {
+        return Some(Evaluation::new(
+            returns,
+            array_argument.may_be_null(),
+            true,
+            Values::Unlisted(Unlisted::any()),
+        ));
+    }
+    if let Some(dimension_argument) = dimension_argument
+        && dimension_argument.scalar(context) == ScalarType::UnknownLiteral
+    {
+        return Some(Evaluation::new(
+            returns,
+            dimension_argument.may_be_null(),
+            true,
+            Values::Unlisted(Unlisted::any()),
+        ));
+    }
+    let PgValue::Array(array) = single_value(array_argument)? else {
+        return None;
+    };
+    let extent = match dimension_argument {
+        None => None,
+        Some(dimension_argument) => {
+            match single_value(dimension_argument) {
+                Some(PgValue::Integer(dimension)) if dimension >= 1 => {
+                    let Some(extent) = usize::try_from(dimension - 1)
+                        .ok()
+                        .and_then(|index| array.dims().get(index))
+                    else {
+                        return Some(Evaluation::null(returns));
+                    };
+                    Some(extent)
+                }
+                Some(PgValue::Integer(_)) => return Some(Evaluation::null(returns)),
+                None | Some(_) => return None,
+            }
+        }
+    };
+    match builtin {
+        Builtin::Cardinality => {
+            let count = i64::try_from(array.elements().len()).ok()?;
+            Some(Evaluation::known(PgValue::Integer(count), returns))
+        }
+        Builtin::ArrayNdims => {
+            match array.dims().len() {
+                0 => Some(Evaluation::null(returns)),
+                dimensions => {
+                    let dimensions = i64::try_from(dimensions).ok()?;
+                    Some(Evaluation::known(PgValue::Integer(dimensions), returns))
+                }
+            }
+        }
+        Builtin::ArrayLength => {
+            let length = i64::from(extent?.length());
+            Some(Evaluation::known(PgValue::Integer(length), returns))
+        }
+        Builtin::ArrayLower => {
+            let lower = i64::from(extent?.lower());
+            Some(Evaluation::known(PgValue::Integer(lower), returns))
+        }
+        Builtin::ArrayUpper => {
+            let upper = i64::from(extent?.lower()) + i64::from(extent?.length()) - 1;
+            Some(Evaluation::known(PgValue::Integer(upper), returns))
+        }
+        _ => None,
+    }
 }
 
 /// The one value an evaluation always takes.

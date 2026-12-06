@@ -477,6 +477,85 @@ fn a_quantified_comparison_over_string_to_array_settles() {
     }
 }
 
+/// The five array-size functions as `pg_proc` declares them, each returning
+/// `integer`, over a nullable `integer[]` column `a`.
+fn array_sizes() -> Ctx {
+    Ctx::with_columns(vec![("a".into(), column(Type::Builtin(BuiltinType::IntegerArray), true))])
+        .with_callee(
+            "cardinality",
+            builtin_callee(Builtin::Cardinality, Type::Builtin(BuiltinType::Integer)),
+        )
+        .with_callee(
+            "array_length",
+            builtin_callee(Builtin::ArrayLength, Type::Builtin(BuiltinType::Integer)),
+        )
+        .with_callee(
+            "array_lower",
+            builtin_callee(Builtin::ArrayLower, Type::Builtin(BuiltinType::Integer)),
+        )
+        .with_callee(
+            "array_upper",
+            builtin_callee(Builtin::ArrayUpper, Type::Builtin(BuiltinType::Integer)),
+        )
+        .with_callee(
+            "array_ndims",
+            builtin_callee(Builtin::ArrayNdims, Type::Builtin(BuiltinType::Integer)),
+        )
+}
+
+/// The answer `sql` folds to, printed as PostgreSQL prints an integer, or
+/// `"NULL"` when the call is always `NULL`.
+fn folded_size(sql: &str) -> Option<String> {
+    let evaluation = read(array_sizes(), sql);
+    if evaluation.is_always_null() {
+        return Some("NULL".into());
+    }
+    evaluation.constant().map(ToString::to_string)
+}
+
+#[test]
+fn array_size_functions_fold_as_postgresql_does() {
+    // Each answer is PostgreSQL 18.7's.
+    for (sql, expected) in [
+        ("cardinality(ARRAY[1,2,3])", "3"),
+        ("cardinality(CAST('{}' AS INT[]))", "0"),
+        ("cardinality(ARRAY[[1,2],[3,4],[5,6]])", "6"),
+        ("cardinality(ARRAY[NULL,NULL]::int[])", "2"),
+        ("cardinality(NULL::int[])", "NULL"),
+        ("array_length(ARRAY[1,2,3], 1)", "3"),
+        ("array_length(ARRAY[1,2,3], 2)", "NULL"),
+        ("array_length(ARRAY[1,2,3], 0)", "NULL"),
+        ("array_length(CAST('{}' AS INT[]), 1)", "NULL"),
+        ("array_length(ARRAY[[1,2],[3,4],[5,6]], 2)", "2"),
+        ("array_length(ARRAY[1,2,3], NULL)", "NULL"),
+        ("array_length(CAST('[0:2]={7,8,9}' AS INT[]), 1)", "3"),
+        ("array_lower(CAST('[0:2]={7,8,9}' AS INT[]), 1)", "0"),
+        ("array_upper(CAST('[0:2]={7,8,9}' AS INT[]), 1)", "2"),
+        ("array_lower(CAST('{}' AS INT[]), 1)", "NULL"),
+        ("array_upper(ARRAY[1,2,3], 1)", "3"),
+        ("array_ndims(ARRAY[[1,2],[3,4]])", "2"),
+        ("array_ndims(CAST('{}' AS INT[]))", "NULL"),
+    ] {
+        assert_eq!(folded_size(sql).as_deref(), Some(expected), "{sql}");
+    }
+}
+
+#[test]
+fn cardinality_of_a_column_stays_unknown_and_never_raises() {
+    let evaluation = read(array_sizes(), "cardinality(a)");
+    assert!(evaluation.constant().is_none());
+    assert!(!evaluation.may_raise());
+}
+
+#[test]
+fn array_size_of_an_untyped_literal_stays_unknown_and_may_raise() {
+    // The literal reads through the array type's input function, which may
+    // refuse it, so the call keeps its raise and its value stays unknown.
+    let evaluation = read(array_sizes(), "cardinality('{1,2,3}')");
+    assert!(evaluation.constant().is_none());
+    assert!(evaluation.may_raise());
+}
+
 const INTEGER: Type<String> = Type::Builtin(BuiltinType::Integer);
 
 /// Integers `x`, `y` and `z` that are never `NULL` and a nullable integer
