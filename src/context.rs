@@ -98,6 +98,8 @@ pub enum Builtin {
     /// `extract(text, date | time | timetz | timestamp | timestamptz |
     /// interval)`.
     Extract,
+    /// `date_trunc(text, timestamp | interval | timestamptz[, text])`.
+    DateTrunc,
     /// `count`.
     Count,
 }

@@ -6,7 +6,9 @@ use core::{
     ops::Bound,
 };
 
-use sql_values::postgres::{BuiltinType, ExtractField, PgArray, PgNumeric, PgValue};
+use sql_values::postgres::{
+    BuiltinType, DateTruncField, ExtractField, PgArray, PgNumeric, PgTimeZone, PgValue,
+};
 use sqlparser::ast::{
     Array, BinaryOperator, CaseWhen, Expr, Function, FunctionArguments, InTarget, Query,
 };
@@ -214,6 +216,7 @@ pub(super) fn fold_builtin<C: Context>(
         Builtin::Mod => fold_mod(arguments, returns, context),
         Builtin::Sign => fold_sign(arguments, returns, context),
         Builtin::Extract => fold_extract(arguments, returns, context),
+        Builtin::DateTrunc => fold_date_trunc(arguments, returns, context),
     }
 }
 
@@ -557,6 +560,72 @@ fn unknown_may_raise<Handle: Clone + Ord + Debug>(
     nullable: bool,
 ) -> Evaluation<Handle> {
     Evaluation::new(returns, nullable, true, Values::Unlisted(Unlisted::any()))
+}
+
+/// The `date_trunc` fold of constant arguments, staying unknown where the
+/// result reads the session `TimeZone` or an IANA zone.
+fn fold_date_trunc<C: Context>(
+    arguments: &[Evaluation<C::Type>],
+    returns: Option<Type<C::Type>>,
+    context: &C,
+) -> Option<Evaluation<C::Type>> {
+    let (unit, source, zone) = match arguments {
+        [unit, source] => (unit, source, None),
+        [unit, source, zone] => (unit, source, Some(zone)),
+        _ => return None,
+    };
+    let Some(unit) = single_text(unit) else {
+        return Some(unsettled_call(returns, arguments, Values::Unlisted(Unlisted::any())));
+    };
+    let Ok(field) = DateTruncField::parse(&unit) else {
+        return Some(unsettled_call(returns, arguments, Values::none()));
+    };
+    // An untyped literal is read through an input function that may refuse it.
+    if source.scalar(context) == ScalarType::UnknownLiteral {
+        return Some(unsettled_call(returns, arguments, Values::Unlisted(Unlisted::any())));
+    }
+    let Some(datum) = single_value(source) else {
+        return Some(unsettled_call(returns, arguments, Values::Unlisted(Unlisted::any())));
+    };
+    match (&datum, zone) {
+        (PgValue::Timestamp(timestamp), None) => {
+            match timestamp.date_trunc(field) {
+                Ok(truncated) => Some(Evaluation::known(PgValue::Timestamp(truncated), returns)),
+                Err(_) => Some(unsettled_call(returns, arguments, Values::none())),
+            }
+        }
+        (PgValue::Interval(interval), None) => {
+            match interval.date_trunc(field) {
+                Ok(truncated) => Some(Evaluation::known(PgValue::Interval(truncated), returns)),
+                Err(_) => Some(unsettled_call(returns, arguments, Values::none())),
+            }
+        }
+        (PgValue::TimestampTz(instant), Some(zone)) => {
+            let Some(zone) = single_text(zone) else {
+                return Some(unsettled_call(returns, arguments, Values::Unlisted(Unlisted::any())));
+            };
+            // An IANA zone reads only under the `tzdb` feature of `sql-values`.
+            let Ok(zone) = PgTimeZone::parse(&zone) else {
+                return Some(unsettled_call(returns, arguments, Values::Unlisted(Unlisted::any())));
+            };
+            match instant.date_trunc(field, &zone) {
+                Ok(truncated) => Some(Evaluation::known(PgValue::TimestampTz(truncated), returns)),
+                Err(_) => Some(unsettled_call(returns, arguments, Values::none())),
+            }
+        }
+        // A `timestamptz` or `date` source reads the session `TimeZone`.
+        _ => Some(unsettled_call(returns, arguments, Values::Unlisted(Unlisted::any()))),
+    }
+}
+
+/// The reading of a call that may raise over `values`.
+fn unsettled_call<Handle: Clone + Ord + Debug>(
+    returns: Option<Type<Handle>>,
+    arguments: &[Evaluation<Handle>],
+    values: Values,
+) -> Evaluation<Handle> {
+    // A strict call answers `NULL` for a `NULL` argument.
+    Evaluation::new(returns, arguments.iter().any(Evaluation::may_be_null), true, values)
 }
 
 /// The one value an evaluation always takes.
