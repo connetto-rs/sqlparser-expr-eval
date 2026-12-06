@@ -91,6 +91,10 @@ pub enum Builtin {
     ConcatWs,
     /// `string_to_array(text, text[, text])`.
     StringToArray,
+    /// `sign(numeric)`.
+    Sign,
+    /// `mod` over two integers of one width or two `numeric`.
+    Mod,
     /// `cardinality(anyarray)` counts every element over all dimensions.
     Cardinality,
     /// `array_length(anyarray, integer)` is the length of one dimension.

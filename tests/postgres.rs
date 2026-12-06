@@ -477,6 +477,139 @@ fn a_quantified_comparison_over_string_to_array_settles() {
     }
 }
 
+/// What PostgreSQL 18.7 answers a folded call with, in the shapes the
+/// folds carry.
+#[derive(Clone, Copy)]
+enum Folded {
+    /// A constant value, printed as PostgreSQL prints it.
+    Value(&'static str),
+    /// Always `NULL`.
+    Null,
+    /// Always raises `division by zero`.
+    Raises,
+}
+
+/// Reads `sql` under `context` and checks it answers as PostgreSQL 18.7
+/// does.
+fn folds_as(context: Ctx, sql: &str, folded: Folded) {
+    let evaluation = read(context, sql);
+    match folded {
+        Folded::Value(text) => {
+            assert_eq!(
+                evaluation.constant().map(ToString::to_string).as_deref(),
+                Some(text),
+                "{sql}"
+            );
+        }
+        Folded::Null => assert!(evaluation.is_always_null(), "{sql}"),
+        Folded::Raises => assert!(evaluation.always_raises(), "{sql}"),
+    }
+}
+
+#[test]
+fn mod_of_constants_folds_as_postgresql_does() {
+    // Each answer is PostgreSQL 18.7's.
+    for (sql, folded) in [
+        ("mod(7, 3)", Folded::Value("1")),
+        ("mod(-7, 3)", Folded::Value("-1")),
+        ("mod(7, -3)", Folded::Value("1")),
+        ("mod(-2147483648, -1)", Folded::Value("0")),
+        ("mod(7, 0)", Folded::Raises),
+        ("mod(5, NULL)", Folded::Null),
+    ] {
+        folds_as(context().with_callee("mod", builtin_callee(Builtin::Mod, INTEGER)), sql, folded);
+    }
+    for (sql, folded) in [
+        ("mod(CAST(7 AS BIGINT), 3)", Folded::Value("1")),
+        ("mod(CAST(-9223372036854775807 - 1 AS BIGINT), -1)", Folded::Value("0")),
+        ("mod(5, CAST(3 AS BIGINT))", Folded::Value("2")),
+    ] {
+        folds_as(
+            context().with_callee(
+                "mod",
+                builtin_callee(Builtin::Mod, Type::Builtin(BuiltinType::Bigint)),
+            ),
+            sql,
+            folded,
+        );
+    }
+    let smallint = builtin_callee(Builtin::Mod, Type::Builtin(BuiltinType::Smallint));
+    folds_as(
+        context().with_callee("mod", smallint),
+        "mod(CAST(7 AS SMALLINT), CAST(3 AS SMALLINT))",
+        Folded::Value("1"),
+    );
+    for (sql, folded) in [
+        ("mod(7.5, 2)", Folded::Value("1.5")),
+        ("mod(-7.5, 2)", Folded::Value("-1.5")),
+        ("mod(7, 2.5)", Folded::Value("2.0")),
+        ("mod(1.0, 0.3)", Folded::Value("0.1")),
+        ("mod(CAST('Infinity' AS NUMERIC), 3)", Folded::Value("NaN")),
+        ("mod(CAST(5 AS NUMERIC), CAST('Infinity' AS NUMERIC))", Folded::Value("5")),
+        ("mod(7.5, 0)", Folded::Raises),
+    ] {
+        folds_as(
+            context().with_callee(
+                "mod",
+                builtin_callee(Builtin::Mod, Type::Builtin(BuiltinType::Numeric(None))),
+            ),
+            sql,
+            folded,
+        );
+    }
+}
+
+#[test]
+fn sign_of_constants_folds_as_postgresql_does() {
+    // Each answer is PostgreSQL 18.7's.
+    for (sql, folded) in [
+        ("sign(-3.5)", Folded::Value("-1")),
+        ("sign(0.0)", Folded::Value("0")),
+        ("sign(2.50)", Folded::Value("1")),
+        ("sign(CAST(-5 AS NUMERIC))", Folded::Value("-1")),
+        ("sign(CAST('NaN' AS NUMERIC))", Folded::Value("NaN")),
+        ("sign(CAST('-Infinity' AS NUMERIC))", Folded::Value("-1")),
+        ("sign(CAST(NULL AS NUMERIC))", Folded::Null),
+    ] {
+        folds_as(
+            context().with_callee(
+                "sign",
+                builtin_callee(Builtin::Sign, Type::Builtin(BuiltinType::Numeric(None))),
+            ),
+            sql,
+            folded,
+        );
+    }
+}
+
+#[test]
+fn a_double_precision_sign_never_folds() {
+    // PostgreSQL resolves `sign(5)` to `double precision`, which carries
+    // no constant value.
+    let callee = builtin_callee(Builtin::Sign, Type::Builtin(BuiltinType::DoublePrecision));
+    let evaluation = read(context().with_callee("sign", callee), "sign(5)");
+    assert_eq!(evaluation.constant(), None);
+    assert!(!evaluation.may_raise());
+}
+
+#[test]
+fn a_sign_of_an_untyped_literal_stays_unknown() {
+    // PostgreSQL reads the literal through `numeric`'s input function,
+    // which may refuse it.
+    let numeric = builtin_callee(Builtin::Sign, Type::Builtin(BuiltinType::Numeric(None)));
+    let evaluation = read(context().with_callee("sign", numeric), "sign('3.5')");
+    assert_eq!(evaluation.constant(), None);
+    assert!(evaluation.may_raise());
+}
+
+#[test]
+fn a_mod_by_a_zero_divisor_may_raise_but_by_three_does_not() {
+    let modded =
+        |sql: &str| read(integers().with_callee("mod", builtin_callee(Builtin::Mod, INTEGER)), sql);
+    assert!(modded("mod(n, 0)").may_raise());
+    assert!(!modded("mod(n, 3)").may_raise());
+}
+
 /// The five array-size functions as `pg_proc` declares them, each returning
 /// `integer`, over a nullable `integer[]` column `a`.
 fn array_sizes() -> Ctx {
