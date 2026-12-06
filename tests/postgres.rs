@@ -1015,6 +1015,15 @@ fn text_search_of_an_unsettled_argument_stays_unknown() {
     }
 }
 
+#[test]
+fn text_search_of_a_wrong_arity_call_stays_unknown() {
+    for sql in ["strpos('SMP-0042')", "starts_with('SMP')", "replace('a-b-c', '-')"] {
+        let evaluation = read(text_search(), sql);
+        assert!(evaluation.constant().is_none(), "{sql}");
+        assert!(!evaluation.may_raise(), "{sql}");
+    }
+}
+
 /// `strpos`, `position`, `starts_with` and `replace` as `pg_proc` declares
 /// them, strict and immutable.
 fn text_search() -> Ctx {

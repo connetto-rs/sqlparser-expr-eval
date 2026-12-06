@@ -869,14 +869,6 @@ fn fold_text_search<Handle: Clone + Ord + Debug>(
     arguments: &[Evaluation<Handle>],
     returns: Option<Type<Handle>>,
 ) -> Option<Evaluation<Handle>> {
-    let expected_arity = match builtin {
-        Builtin::Strpos | Builtin::StartsWith => 2,
-        Builtin::Replace => 3,
-        _ => return None,
-    };
-    if arguments.len() != expected_arity {
-        return None;
-    }
     let rules = arguments
         .iter()
         .map(Evaluation::collation)
@@ -890,11 +882,8 @@ fn fold_text_search<Handle: Clone + Ord + Debug>(
             Values::Unlisted(Unlisted::any()),
         ));
     }
-    match builtin {
-        Builtin::Strpos => {
-            let [text, needle] = arguments else {
-                return None;
-            };
+    match (builtin, arguments) {
+        (Builtin::Strpos, [text, needle]) => {
             let (text, needle) = (single_text(text)?, single_text(needle)?);
             let position =
                 text.find(&needle).map_or(0, |offset| text[..offset].chars().count() + 1);
@@ -903,17 +892,11 @@ fn fold_text_search<Handle: Clone + Ord + Debug>(
             let position = i32::try_from(position).ok()?;
             Some(Evaluation::known(PgValue::Integer(i64::from(position)), returns))
         }
-        Builtin::StartsWith => {
-            let [text, prefix] = arguments else {
-                return None;
-            };
+        (Builtin::StartsWith, [text, prefix]) => {
             let (text, prefix) = (single_text(text)?, single_text(prefix)?);
             Some(Evaluation::known(PgValue::Boolean(text.starts_with(&prefix)), returns))
         }
-        Builtin::Replace => {
-            let [text, search, replacement] = arguments else {
-                return None;
-            };
+        (Builtin::Replace, [text, search, replacement]) => {
             let (text, search, replacement) =
                 (single_text(text)?, single_text(search)?, single_text(replacement)?);
             let replaced =
