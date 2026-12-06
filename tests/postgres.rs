@@ -3,6 +3,7 @@
 //! it keeps between two compared operands.
 
 use sqlparser::{
+    ast::Expr,
     dialect::{GenericDialect, PostgreSqlDialect},
     parser::Parser,
 };
@@ -1557,6 +1558,100 @@ fn trim_syntax_reaches_the_btrim_fold() {
 }
 
 #[test]
+fn the_extract_call_form_parses_as_an_ordinary_function() {
+    for sql in
+        ["pg_catalog.extract('year', DATE '2026-12-06')", "\"extract\"('year', DATE '2026-12-06')"]
+    {
+        assert!(matches!(parse(sql), Expr::Function(_)), "{sql}");
+    }
+}
+
+#[test]
+fn extract_source_literals_read_as_constants() {
+    for (sql, expected) in [
+        ("DATE '2026-12-06'", "Date"),
+        ("DATE 'infinity'", "Date"),
+        ("TIMESTAMP '2026-12-06 13:45:30.5'", "Timestamp"),
+        ("TIME '13:45:30'", "Time"),
+        ("TIMETZ '13:45:30+02'", "TimeTz"),
+        ("TIMESTAMPTZ '2026-12-06 13:45:30+00'", "TimestampTz"),
+        ("INTERVAL '1 day 2 hours'", "Interval"),
+    ] {
+        let evaluation = read(context(), sql);
+        let variant = evaluation.constant().map(|value| {
+            match value {
+                PgValue::Date(_) => "Date",
+                PgValue::Timestamp(_) => "Timestamp",
+                PgValue::Time(_) => "Time",
+                PgValue::TimeTz(_) => "TimeTz",
+                PgValue::TimestampTz(_) => "TimestampTz",
+                PgValue::Interval(_) => "Interval",
+                _ => "other",
+            }
+        });
+        assert_eq!(variant, Some(expected), "{sql}");
+    }
+}
+
+/// The context registering `extract` as `pg_proc` declares it, over a
+/// `numeric` result.
+fn extracting() -> Ctx {
+    context().with_callee(
+        "extract",
+        builtin_callee(Builtin::Extract, Type::Builtin(BuiltinType::Numeric(None))),
+    )
+}
+
+/// The text `pg_catalog.extract` folds to for `sql`, `"NULL"` when it is
+/// always `NULL` and `"ERROR"` when it always raises, or `None` when no
+/// constant answers.
+fn folded_extract(sql: &str) -> Option<String> {
+    let evaluation = read(extracting(), sql);
+    if evaluation.is_always_null() {
+        return Some("NULL".into());
+    }
+    if evaluation.always_raises() {
+        return Some("ERROR".into());
+    }
+    evaluation.constant().map(ToString::to_string)
+}
+
+#[test]
+fn extract_of_constants_folds_as_postgresql_does() {
+    // Each answer is PostgreSQL 18.7's.
+    for (sql, expected) in [
+        ("pg_catalog.extract('year', DATE '2026-12-06')", "2026"),
+        ("pg_catalog.extract('dow', DATE '2026-12-06')", "0"),
+        ("pg_catalog.extract('doy', DATE '2026-12-06')", "340"),
+        ("pg_catalog.extract('epoch', DATE '2026-12-06')", "1796515200"),
+        ("pg_catalog.extract('hour', DATE '2026-12-06')", "ERROR"),
+        ("pg_catalog.extract('day', DATE 'infinity')", "NULL"),
+        ("pg_catalog.extract('year', DATE 'infinity')", "Infinity"),
+        ("pg_catalog.extract('hour', TIMESTAMP '2026-12-06 13:45:30.5')", "13"),
+        ("pg_catalog.extract('second', TIMESTAMP '2026-12-06 13:45:30.5')", "30.500000"),
+        ("pg_catalog.extract('epoch', TIMESTAMP '2026-12-06 13:45:30.5')", "1796564730.500000"),
+        ("pg_catalog.extract('timezone', TIMESTAMP '2026-12-06 13:45:30')", "ERROR"),
+        ("pg_catalog.extract('isoyear', TIMESTAMP '2006-01-01')", "2005"),
+        ("pg_catalog.extract('week', TIMESTAMP '2026-12-06')", "49"),
+        (
+            "pg_catalog.extract('julian', TIMESTAMP '2026-12-06')",
+            "2461381.0000000000000000000000000000",
+        ),
+        ("pg_catalog.extract('epoch', INTERVAL '1 day 2 hours')", "93600.000000"),
+        ("pg_catalog.extract('hour', INTERVAL '1 day 26 hours')", "26"),
+        ("pg_catalog.extract('day', INTERVAL '40 days')", "40"),
+        ("pg_catalog.extract('month', INTERVAL '14 months')", "2"),
+        ("pg_catalog.extract('dow', INTERVAL '1 day')", "ERROR"),
+        ("pg_catalog.extract('minute', TIME '13:45:30')", "45"),
+        ("pg_catalog.extract('timezone_hour', TIMETZ '13:45:30+02')", "2"),
+        ("pg_catalog.extract('foo', DATE '2026-12-06')", "ERROR"),
+        ("pg_catalog.extract('year', NULL::date)", "NULL"),
+    ] {
+        assert_eq!(folded_extract(sql).as_deref(), Some(expected), "{sql}");
+    }
+}
+
+#[test]
 fn trim_leading_and_trailing_reach_ltrim_and_rtrim() {
     // `Builtin::Btrim` trims both sides, so `ltrim` and `rtrim` are declared
     // without a builtin and only the declared type is asserted.
@@ -1638,4 +1733,57 @@ fn special_syntax_stays_unknown_under_the_generic_dialect() {
         assert_eq!(evaluation.ty(), None, "{sql}");
         assert!(evaluation.may_raise(), "{sql}");
     }
+}
+
+#[test]
+fn extract_of_a_non_constant_source_may_raise() {
+    let mut context = extracting();
+    context.columns.push(("d".into(), column(Type::Builtin(BuiltinType::Date), true)));
+    let evaluation = read(context, "pg_catalog.extract('year', d)");
+    assert!(evaluation.may_raise());
+    assert!(evaluation.may_be_null());
+    assert!(evaluation.constant().is_none());
+}
+
+#[test]
+fn extract_of_a_constant_timestamptz_stays_unknown_without_raising() {
+    let evaluation =
+        read(extracting(), "pg_catalog.extract('hour', TIMESTAMPTZ '2026-12-06 13:45:30+00')");
+    assert!(evaluation.constant().is_none());
+    assert!(!evaluation.may_raise());
+    assert!(!evaluation.may_be_null());
+}
+
+#[test]
+fn extract_of_an_unreadable_field_or_source_stays_unknown_and_may_raise() {
+    // A non-constant field names any unit, and PostgreSQL has no `extract`
+    // reading a source of another type, so either call may raise.
+    for sql in [
+        "pg_catalog.extract(x, DATE '2026-12-06')",
+        "pg_catalog.extract('year', CAST('2026-12-06' AS TEXT))",
+    ] {
+        let evaluation = read(extracting(), sql);
+        assert!(evaluation.may_raise(), "{sql}");
+        assert!(evaluation.constant().is_none(), "{sql}");
+    }
+}
+
+#[test]
+fn extract_of_the_wrong_arity_never_folds() {
+    let evaluation = read(extracting(), "pg_catalog.extract('year')");
+    assert!(evaluation.constant().is_none());
+    assert!(!evaluation.may_raise());
+}
+
+#[test]
+fn extract_of_a_non_numeric_result_never_folds_to_a_value() {
+    // `PgValue` holds no floating-point value, so a call declared to return
+    // one stays unknown, and may raise.
+    let float_result = context().with_callee(
+        "extract",
+        builtin_callee(Builtin::Extract, Type::Builtin(BuiltinType::DoublePrecision)),
+    );
+    let evaluation = read(float_result, "pg_catalog.extract('year', DATE '2026-12-06')");
+    assert!(evaluation.may_raise());
+    assert!(evaluation.constant().is_none());
 }
