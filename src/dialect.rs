@@ -169,6 +169,14 @@ pub trait EvalDialect {
         None
     }
 
+    /// The function call the dialect's grammar reads a special-syntax
+    /// expression as, such as `EXTRACT(YEAR FROM d)`, `None` when the
+    /// expression is no such syntax or the dialect reads it otherwise.
+    fn syntax_call(&self, expression: &Expr, options: &Self::Options) -> Option<Function> {
+        let _ = (expression, options);
+        None
+    }
+
     /// Whether a call of `name` that [`named_call`](Self::named_call)
     /// recognises is an immutable function of its arguments, such as
     /// `COALESCE`, so that it takes one value wherever they do.

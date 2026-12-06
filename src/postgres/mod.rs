@@ -5,6 +5,7 @@ mod calls;
 mod cast;
 mod comparison;
 mod regex;
+mod syntax;
 
 use alloc::{collections::BTreeSet, format};
 
@@ -172,6 +173,11 @@ impl EvalDialect for PostgreSqlDialect {
             let error = arguments.iter().any(Evaluation::may_raise);
             calls::name_recognised(name, arguments, error, context)
         })
+    }
+
+    fn syntax_call(&self, expression: &Expr, options: &PostgreSqlOptions) -> Option<Function> {
+        let _ = options;
+        syntax::syntax_call(expression)
     }
 
     fn named_call_is_immutable(&self, name: &str, options: &PostgreSqlOptions) -> bool {

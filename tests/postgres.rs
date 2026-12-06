@@ -2,7 +2,10 @@
 //! backward pass places on the columns a condition names, and the relations
 //! it keeps between two compared operands.
 
-use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::{
+    dialect::{GenericDialect, PostgreSqlDialect},
+    parser::Parser,
+};
 use sqlparser_expr_eval::{
     Builtin, Callee, CalleeKind, Collation, Evaluation, Guarantees, Interval, NullInput,
     NullResult, Order, Outcomes, PostgreSqlOptions, QueryEvaluation, Relation, Rows, Subject,
@@ -1514,4 +1517,125 @@ fn an_operator_beside_an_operand_without_outcome_has_none() {
     let mut context = integers();
     context.columns.push(("none".into(), Evaluation::impossible(INTEGER)));
     assert!(read(context, "1 / 0 + none").is_impossible());
+}
+
+/// A callee that reads as unknown values of its declared type.
+fn declared_callee(returns: Type<String>) -> Callee<String> {
+    Callee::new(
+        None,
+        NullInput::Strict,
+        NullResult::OnlyOnNullInput,
+        Volatility::Immutable,
+        CalleeKind::Normal,
+        returns,
+        false,
+        true,
+        false,
+        0,
+    )
+}
+
+#[test]
+fn trim_syntax_reaches_the_btrim_fold() {
+    // Each answer is PostgreSQL 18.7's.
+    for sql in [
+        "btrim('xxaxx', 'x')",
+        "TRIM(BOTH 'x' FROM 'xxaxx')",
+        "TRIM('x' FROM 'xxaxx')",
+        "TRIM('xxaxx', 'x')",
+    ] {
+        let btrim = builtin_callee(Builtin::Btrim, Type::Builtin(BuiltinType::Text));
+        assert_eq!(
+            read(context().with_callee("btrim", btrim), sql)
+                .constant()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("a"),
+            "{sql}",
+        );
+    }
+}
+
+#[test]
+fn trim_leading_and_trailing_reach_ltrim_and_rtrim() {
+    // `Builtin::Btrim` trims both sides, so `ltrim` and `rtrim` are declared
+    // without a builtin and only the declared type is asserted.
+    for (sql, name) in
+        [("TRIM(LEADING 'x' FROM 'xxaxx')", "ltrim"), ("TRIM(TRAILING 'x' FROM 'xxaxx')", "rtrim")]
+    {
+        let context =
+            context().with_callee(name, declared_callee(Type::Builtin(BuiltinType::Text)));
+        assert_eq!(read(context, sql).ty(), Some(&Type::Builtin(BuiltinType::Text)), "{sql}");
+    }
+}
+
+#[test]
+fn special_syntax_calls_reach_the_context() {
+    // The declared types are `pg_proc`'s.
+    assert_eq!(
+        read(
+            context()
+                .with_callee("extract", declared_callee(Type::Builtin(BuiltinType::Numeric(None)))),
+            "EXTRACT(YEAR FROM DATE '2026-12-06')",
+        )
+        .ty(),
+        Some(&Type::Builtin(BuiltinType::Numeric(None))),
+    );
+    assert_eq!(
+        read(
+            context().with_callee("substring", declared_callee(Type::Builtin(BuiltinType::Text))),
+            "SUBSTRING('abcdef' FOR 2)",
+        )
+        .ty(),
+        Some(&Type::Builtin(BuiltinType::Text)),
+    );
+    assert_eq!(
+        read(
+            context().with_callee("position", declared_callee(Type::Builtin(BuiltinType::Integer))),
+            "POSITION('-' IN 'SMP-0042')",
+        )
+        .ty(),
+        Some(&Type::Builtin(BuiltinType::Integer)),
+    );
+    assert_eq!(
+        read(
+            context()
+                .with_callee("ceil", declared_callee(Type::Builtin(BuiltinType::Numeric(None)))),
+            "CEIL(2.1)",
+        )
+        .ty(),
+        Some(&Type::Builtin(BuiltinType::Numeric(None))),
+    );
+}
+
+#[test]
+fn an_unresolved_special_syntax_call_reads_unknown_and_may_raise() {
+    let evaluation = read(context(), "EXTRACT(YEAR FROM DATE '2026-12-06')");
+    assert_eq!(evaluation.ty(), None);
+    assert!(evaluation.may_raise());
+}
+
+#[test]
+fn special_syntax_stays_unknown_under_the_generic_dialect() {
+    for sql in [
+        "TRIM(BOTH 'x' FROM 'xxaxx')",
+        "EXTRACT(YEAR FROM DATE '2026-12-06')",
+        "SUBSTRING('abcdef' FOR 2)",
+        "POSITION('-' IN 'SMP-0042')",
+        "CEIL(2.1)",
+        "FLOOR(2.9)",
+    ] {
+        let mut context = context()
+            .with_callee("btrim", builtin_callee(Builtin::Btrim, Type::Builtin(BuiltinType::Text)));
+        let expression = Parser::new(&GenericDialect {})
+            .try_with_sql(sql)
+            .expect("parses")
+            .parse_expr()
+            .expect("parses");
+        let evaluation =
+            evaluate(&expression, &GenericDialect {}, &(), &mut context, &Guarantees::new())
+                .expect("the context resolves");
+        assert_eq!(evaluation.ty(), None, "{sql}");
+        assert!(evaluation.may_raise(), "{sql}");
+    }
 }
