@@ -682,6 +682,23 @@ fn a_mod_by_a_zero_divisor_may_raise_but_by_three_does_not() {
 }
 
 #[test]
+fn date_trunc_of_an_instant_in_a_fixed_zone_folds_as_postgresql_does() {
+    // Each answer is PostgreSQL 18.7's, read in the zero-offset zone.
+    for (sql, expected) in [
+        (
+            "date_trunc('day', TIMESTAMP WITH TIME ZONE '2026-12-06 23:45:30+00', 'GMT')",
+            "2026-12-06 00:00:00+00",
+        ),
+        (
+            "date_trunc('hour', TIMESTAMP WITH TIME ZONE '2026-12-06 23:45:30+00', 'GMT')",
+            "2026-12-06 23:00:00+00",
+        ),
+    ] {
+        assert_eq!(folded_text(truncating_instants(), sql).as_deref(), Some(expected), "{sql}");
+    }
+}
+
+#[test]
 fn date_trunc_of_a_refused_unit_raises() {
     // Each refusal is PostgreSQL 18.7's.
     let fortnight =
@@ -692,6 +709,19 @@ fn date_trunc_of_a_refused_unit_raises() {
 }
 
 #[test]
+fn date_trunc_beyond_the_timestamp_range_raises() {
+    // Each refusal is PostgreSQL 18.7's.
+    let timestamp =
+        read(truncating_timestamps(), "date_trunc('century', TIMESTAMP '4713-01-01 BC')");
+    assert!(timestamp.always_raises());
+    let instant = read(
+        truncating_instants(),
+        "date_trunc('century', TIMESTAMP WITH TIME ZONE '4713-01-01 00:00:00 BC+01', '+01')",
+    );
+    assert!(instant.always_raises());
+}
+
+#[test]
 fn date_trunc_of_a_zone_the_crate_cannot_read_stays_unknown() {
     // The options carry no `TimeZone`, and IANA zones need the `tzdb` feature.
     for sql in [
@@ -699,6 +729,7 @@ fn date_trunc_of_a_zone_the_crate_cannot_read_stays_unknown() {
         "date_trunc('day', DATE '2026-12-06')",
         "date_trunc('day', TIMESTAMP WITH TIME ZONE '2026-12-06 13:45:30+00', 'Europe/Rome')",
         "date_trunc('day', TIMESTAMP WITH TIME ZONE '2026-12-06 23:45:30+00', 'Europe/Rome')",
+        "date_trunc('day', TIMESTAMP WITH TIME ZONE '2026-12-06 13:45:30+00', x)",
     ] {
         let evaluation = read(truncating_instants(), sql);
         assert!(evaluation.constant().is_none(), "{sql}");
@@ -712,10 +743,19 @@ fn date_trunc_of_an_unsettled_argument_stays_unknown() {
         "date_trunc(x, TIMESTAMP '2026-12-06')",
         "date_trunc('day', x)",
         "date_trunc('day', TIMESTAMP '2026-12-06', x)",
+        "date_trunc('day', '2026-12-06')",
     ] {
         let evaluation = read(truncating_timestamps(), sql);
         assert!(evaluation.constant().is_none(), "{sql}");
         assert!(evaluation.may_raise(), "{sql}");
+    }
+}
+
+#[test]
+fn date_trunc_of_the_wrong_number_of_arguments_stays_unknown() {
+    for sql in ["date_trunc('day')", "date_trunc('day', TIMESTAMP '2026-12-06', '+01', 'extra')"] {
+        let evaluation = read(truncating_timestamps(), sql);
+        assert!(evaluation.constant().is_none(), "{sql}");
     }
 }
 
