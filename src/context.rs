@@ -116,6 +116,12 @@ pub enum Builtin {
     Right,
     /// `substr`, `substring` over `(text, integer[, integer])`.
     Substring,
+    /// `strpos(text, text)`, `position(text, text)`.
+    Strpos,
+    /// `starts_with(text, text)`.
+    StartsWith,
+    /// `replace(text, text, text)`.
+    Replace,
     /// `count`.
     Count,
 }
