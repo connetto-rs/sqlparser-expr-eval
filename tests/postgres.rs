@@ -105,16 +105,41 @@ fn a_zero_divisor_answers_null_for_a_null_operand() {
 }
 
 /// A strict call raises with an argument that always raises, save where the
-/// planner folds it to `NULL` over a `NULL` constant argument first.
+/// planner folds it to `NULL` over a `NULL` constant argument first. A call
+/// the planner may inline, or one the context does not name, may skip it.
 #[test]
 fn a_call_raises_with_an_argument_that_always_raises() {
-    let context = || integers().with_callee("mod", builtin_callee(Builtin::Mod, INTEGER));
-    for sql in ["mod(x / 0, y)", "mod(x, y / 0)", "mod(x / 0, n)"] {
+    let callee = |null_input, inlinable| {
+        Callee::new(
+            Some(Builtin::Mod),
+            null_input,
+            NullResult::OnlyOnNullInput,
+            Volatility::Immutable,
+            CalleeKind::Normal,
+            INTEGER,
+            false,
+            true,
+            inlinable,
+            0,
+        )
+    };
+    let context = || {
+        integers()
+            .with_callee("mod", builtin_callee(Builtin::Mod, INTEGER))
+            .with_callee("lenient", callee(NullInput::CalledOnNull(Vec::new()), false))
+            .with_callee("inlined", callee(NullInput::Strict, true))
+    };
+    for sql in ["mod(x / 0, y)", "mod(x, y / 0)", "mod(x / 0, n)", "lenient(x / 0, NULL::integer)"]
+    {
         assert!(read(context(), sql).always_raises(), "{sql}");
     }
     let folded = read(context(), "mod(x / 0, NULL::integer)");
     assert!(!folded.always_raises());
     assert!(folded.may_be_null());
+    for sql in ["inlined(x / 0, y)", "unnamed(x / 0, y)"] {
+        let skipped = read(context(), sql);
+        assert!(skipped.may_raise() && !skipped.always_raises(), "{sql}");
+    }
 }
 
 #[test]
