@@ -7,7 +7,8 @@ use core::{
 };
 
 use sql_values::postgres::{
-    BuiltinType, DateTruncField, ExtractField, PgArray, PgNumeric, PgTimeZone, PgValue,
+    BuiltinType, DateTruncField, ExtractField, Float8Error, PgArray, PgFloat8, PgNumeric,
+    PgTimeZone, PgValue,
 };
 use sqlparser::ast::{
     Array, BinaryOperator, CaseWhen, Expr, Function, FunctionArguments, InTarget, Query,
@@ -18,7 +19,7 @@ use super::{
         context::{Builtin, Callee, CalleeKind, Context, NullInput, Rows},
         dialect::EvalDialect,
         domain::{Evaluation, Interval, Outcomes, Unlisted, Values},
-        scalar::{ScalarType, TextRules, Type},
+        scalar::{self, ScalarType, TextRules, Type},
         support,
     },
     State,
@@ -209,11 +210,17 @@ pub(super) fn fold_builtin<C: Context>(
             fold_case(builtin, arguments, context).map(|folded| folded.with_type(returns))
         }
         Builtin::Btrim => fold_btrim(arguments).map(|folded| folded.with_type(returns)),
+        Builtin::Abs if scalar::is_double_precision(returns.as_ref(), context) => {
+            fold_float8(arguments, returns, |value| Ok(value.abs()), false, context)
+        }
         Builtin::Abs => fold_abs(arguments, returns, context),
         Builtin::Concat => fold_concat(arguments).map(|folded| folded.with_type(returns)),
         Builtin::ConcatWs => fold_concat_ws(arguments, returns),
         Builtin::StringToArray => fold_string_to_array(arguments, returns),
         Builtin::Mod => fold_mod(arguments, returns, context),
+        Builtin::Sign if scalar::is_double_precision(returns.as_ref(), context) => {
+            fold_float8(arguments, returns, |value| Ok(value.sign()), false, context)
+        }
         Builtin::Sign => fold_sign(arguments, returns, context),
         Builtin::Extract => fold_extract(arguments, returns, context),
         Builtin::Cardinality
@@ -227,8 +234,61 @@ pub(super) fn fold_builtin<C: Context>(
         Builtin::Strpos | Builtin::StartsWith | Builtin::Replace => {
             fold_text_search(builtin, arguments, returns)
         }
+        Builtin::Round | Builtin::Trunc
+            if arguments.len() == 1 && scalar::is_double_precision(returns.as_ref(), context) =>
+        {
+            let operation =
+                if builtin == Builtin::Round { PgFloat8::round } else { PgFloat8::trunc };
+            fold_float8(arguments, returns, |value| Ok(operation(value)), false, context)
+        }
         Builtin::Round => fold_round(arguments, returns, false, context),
         Builtin::Trunc => fold_round(arguments, returns, true, context),
+        Builtin::Ceil | Builtin::Floor
+            if scalar::is_double_precision(returns.as_ref(), context) =>
+        {
+            let operation = if builtin == Builtin::Ceil { PgFloat8::ceil } else { PgFloat8::floor };
+            fold_float8(arguments, returns, |value| Ok(operation(value)), false, context)
+        }
+        Builtin::Sqrt if scalar::is_double_precision(returns.as_ref(), context) => {
+            fold_float8(arguments, returns, PgFloat8::checked_sqrt, true, context)
+        }
+        Builtin::Ceil | Builtin::Floor | Builtin::Sqrt => None,
+    }
+}
+
+/// The fold of a `double precision` function of one argument, read as
+/// `double precision` first. A non-constant argument may raise where it is
+/// `numeric` or untyped, whose read may be refused, or where the function
+/// `refuses` some value of its own, as `sqrt` refuses a negative one.
+fn fold_float8<C: Context>(
+    arguments: &[Evaluation<C::Type>],
+    returns: Option<Type<C::Type>>,
+    operation: impl Fn(PgFloat8) -> Result<PgFloat8, Float8Error>,
+    refuses: bool,
+    context: &C,
+) -> Option<Evaluation<C::Type>> {
+    let [argument] = arguments else {
+        return None;
+    };
+    let unknown = |returns| {
+        Evaluation::new(returns, argument.may_be_null(), true, Values::Unlisted(Unlisted::any()))
+    };
+    let Some(datum) = argument.constant() else {
+        let read_raises = matches!(
+            argument.scalar(context),
+            ScalarType::Numeric | ScalarType::UnknownLiteral | ScalarType::Unknown
+        );
+        return (refuses || read_raises).then(|| unknown(returns));
+    };
+    match scalar::float8(datum, argument.ty(), context) {
+        Ok(value) => {
+            Some(match operation(value) {
+                Ok(result) => Evaluation::known(PgValue::Float8(result), returns),
+                Err(_) => Evaluation::raising(returns),
+            })
+        }
+        Err(true) => Some(Evaluation::raising(returns)),
+        Err(false) => Some(unknown(returns)),
     }
 }
 
@@ -373,7 +433,7 @@ fn fold_round<C: Context>(
     truncating: bool,
     context: &C,
 ) -> Option<Evaluation<C::Type>> {
-    // `PgValue` holds no float, so a float result never folds.
+    // Only a `numeric` result folds here.
     if returns.as_ref().map(|ty| ty.scalar(context)) != Some(ScalarType::Numeric) {
         return None;
     }
@@ -556,7 +616,7 @@ fn fold_mod<C: Context>(
 }
 
 /// The `sign` fold of one argument where the context declares `numeric`.
-/// A float result carries no constant value, and `sign` never raises.
+/// `sign` never raises.
 fn fold_sign<C: Context>(
     arguments: &[Evaluation<C::Type>],
     returns: Option<Type<C::Type>>,
@@ -1033,6 +1093,22 @@ pub(super) fn coerce_to<C: Context>(
     match (source, target) {
         (ScalarType::UnknownLiteral, _) => {
             super::fold::reinterpret_unknown(evaluation, ty, context).with_collation(collation)
+        }
+        // A listed value reads as `double precision` through the cast.
+        (_, ScalarType::Float)
+            if scalar::is_double_precision(ty, context)
+                && let Values::Listed(listed) = evaluation.values()
+                && let fold = scalar::cast_datums(listed, |datum| {
+                    scalar::cast(datum, evaluation.ty(), ty, context)
+                })
+                && !fold.undecided =>
+        {
+            Evaluation::new(
+                ty.cloned(),
+                evaluation.may_be_null() || fold.null,
+                evaluation.may_raise() || fold.raises,
+                Values::Listed(fold.values),
+            )
         }
         (_, ScalarType::Float | ScalarType::Other) => {
             Evaluation::new(

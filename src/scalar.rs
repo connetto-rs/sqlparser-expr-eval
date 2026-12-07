@@ -9,8 +9,8 @@ use alloc::{
 use core::{cmp::Ordering, convert::Infallible, fmt::Debug};
 
 use sql_values::postgres::{
-    BuiltinType, CastError, CastValue, IntegerType, PgArray, PgNumeric, PgValue, cast_value,
-    number_constant,
+    BuiltinType, CastError, CastValue, IntegerType, PgArray, PgFloat8, PgNumeric, PgValue,
+    cast_value, number_constant,
 };
 use sqlparser::ast::{ArrayElemTypeDef, DataType};
 #[cfg(test)]
@@ -277,7 +277,7 @@ pub(crate) enum ValueOrder<'a> {
 }
 
 impl<'a> ValueOrder<'a> {
-    /// The order of the values of `ty`, `None` for a float, whose values are
+    /// The order of the values of `ty`, `None` for `real`, whose values are
     /// never folded, for text under a collation that does not order by byte,
     /// for a type the evaluator does not model, and for an array of any of
     /// these.
@@ -299,13 +299,11 @@ impl<'a> ValueOrder<'a> {
             | ScalarType::Numeric
             | ScalarType::Date
             | ScalarType::Timestamp => Some(Self::Values),
+            ScalarType::Float => is_double_precision(Some(ty), context).then_some(Self::Values),
             ScalarType::Text(_) => collation.byte_order.then_some(Self::Values),
             ScalarType::Enum => ty.enum_labels(context).map(Self::Labels),
             ScalarType::Array => Self::for_type(&ty.element(context)?, collation, context),
-            ScalarType::Float
-            | ScalarType::Unknown
-            | ScalarType::UnknownLiteral
-            | ScalarType::Other => None,
+            ScalarType::Unknown | ScalarType::UnknownLiteral | ScalarType::Other => None,
         }
     }
 
@@ -657,6 +655,26 @@ pub(crate) fn cast_target<C: Context>(
     }
 }
 
+/// Whether `ty` is `double precision` or a domain over it.
+pub(crate) fn is_double_precision<C: Context>(ty: Option<&Type<C::Type>>, context: &C) -> bool {
+    cast_target(ty, context) == Some(BuiltinType::DoublePrecision)
+}
+
+/// `datum` of type `from` read as `double precision` through PostgreSQL's
+/// cast, `Err(true)` when the cast raises and `Err(false)` when it is
+/// undecided.
+pub(crate) fn float8<C: Context>(
+    datum: &PgValue,
+    from: Option<&Type<C::Type>>,
+    context: &C,
+) -> Result<PgFloat8, bool> {
+    match cast(datum, from, Some(&Type::Builtin(BuiltinType::DoublePrecision)), context) {
+        Cast::Folded(PgValue::Float8(value)) => Ok(value),
+        Cast::Raises => Err(true),
+        _ => Err(false),
+    }
+}
+
 /// The cast of `datum` to an array of `element`, text read by `array_in` and
 /// an array cast element by element, and refused for any other value.
 pub(crate) fn array_cast(datum: &PgValue, element: BuiltinType) -> Cast {
@@ -955,14 +973,6 @@ mod tests {
                 &Type::Builtin(BuiltinType::Integer)
             ),
             Cast::Raises
-        );
-        assert_eq!(
-            cast(
-                &PgValue::Integer(1),
-                &Type::Builtin(BuiltinType::Integer),
-                &Type::Builtin(BuiltinType::DoublePrecision)
-            ),
-            Cast::Unknown
         );
     }
 

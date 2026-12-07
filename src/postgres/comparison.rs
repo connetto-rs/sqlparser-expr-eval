@@ -1,16 +1,18 @@
 //! The PostgreSQL reading of a comparison of two evaluated operands.
 
-use sql_values::postgres::BuiltinType;
+use alloc::collections::BTreeSet;
+
+use sql_values::postgres::{BuiltinType, PgValue};
 use sqlparser::ast::BinaryOperator;
 
 use crate::{
     Context, Type,
-    domain::Evaluation,
+    domain::{Evaluation, Values},
     forward::fold::{
         Category, Comparison, RowKinds, comparison_category, ordered_values, pair_analysis,
         reinterpret_unknown,
     },
-    scalar::{ScalarType, TextRules, ValueOrder},
+    scalar::{self, ScalarType, TextRules, ValueOrder},
 };
 
 /// The comparison of two already-evaluated operands under PostgreSQL's
@@ -79,7 +81,80 @@ pub(super) fn comparison<C: Context>(
     {
         return Comparison::new(RowKinds::NONE, true);
     }
+    if matches!(category, Category::Number)
+        && (left.scalar(context) == ScalarType::Float || right.scalar(context) == ScalarType::Float)
+    {
+        return float_comparison(&left, op, &right, error, context);
+    }
     Comparison::new(pair_analysis(&left, &right, &category, op), error)
+}
+
+/// The comparison of two numbers at least one of which is a float, as
+/// PostgreSQL's float operators compare them once the other side is read as
+/// the float type, a `numeric` side raising past the float range.
+fn float_comparison<C: Context>(
+    left: &Evaluation<C::Type>,
+    op: &BinaryOperator,
+    right: &Evaluation<C::Type>,
+    error: bool,
+    context: &C,
+) -> Comparison {
+    let double_precision = |side: &Evaluation<C::Type>| {
+        side.scalar(context) != ScalarType::Float || scalar::is_double_precision(side.ty(), context)
+    };
+    if !double_precision(left) || !double_precision(right) {
+        // `real` holds no listed value, and a `numeric` side may pass its
+        // range.
+        let numeric = |side: &Evaluation<C::Type>| side.scalar(context) == ScalarType::Numeric;
+        let error = error || numeric(left) || numeric(right);
+        return Comparison::new(pair_analysis(left, right, &Category::Number, op), error);
+    }
+    let (left_values, left_raises) = float8_values(left, context);
+    let (right_values, right_raises) = float8_values(right, context);
+    let error = error || left_raises || right_raises;
+    let rows = match (left_values, right_values) {
+        (Some(left_values), Some(right_values)) => {
+            ordered_values(
+                &Values::Listed(left_values),
+                &Values::Listed(right_values),
+                ValueOrder::Values,
+                op,
+            )
+        }
+        // A listed float has no place in the intervals the number pairs read.
+        _ if [left, right].iter().any(|side| lists_float8(side.values())) => RowKinds::ANY,
+        _ => pair_analysis(left, right, &Category::Number, op),
+    };
+    Comparison::new(rows, error)
+}
+
+/// The listed values of `side` read as `double precision`, `None` when they
+/// are unlisted or a read is undecided, with whether a read may raise, as
+/// one of a `numeric` past the range does.
+fn float8_values<C: Context>(
+    side: &Evaluation<C::Type>,
+    context: &C,
+) -> (Option<BTreeSet<PgValue>>, bool) {
+    let Values::Listed(listed) = side.values() else {
+        return (None, side.scalar(context) == ScalarType::Numeric);
+    };
+    let mut values = BTreeSet::new();
+    let mut raises = false;
+    for datum in listed {
+        match scalar::float8(datum, side.ty(), context) {
+            Ok(value) => {
+                values.insert(PgValue::Float8(value));
+            }
+            Err(true) => raises = true,
+            Err(false) => return (None, true),
+        }
+    }
+    (Some(values), raises)
+}
+
+/// Whether the set lists a `double precision` value.
+fn lists_float8(values: &Values) -> bool {
+    matches!(values, Values::Listed(listed) if listed.iter().any(|value| matches!(value, PgValue::Float8(_))))
 }
 
 /// Whether both operands use the same ordered built-in type.
@@ -351,23 +426,6 @@ mod tests {
 
     #[test]
     fn unknown_literals_stay_open_against_setting_dependent_types() {
-        let resolved = comparison(
-            Evaluation::known(
-                PgValue::Text("abc".to_string()),
-                Type::Builtin(BuiltinType::Unknown),
-            ),
-            &BinaryOperator::Eq,
-            Evaluation::new(
-                Type::Builtin(BuiltinType::DoublePrecision),
-                true,
-                false,
-                Values::Unlisted(Unlisted::any()),
-            ),
-        );
-        assert!(resolved.error);
-        assert!(resolved.rows.may_be_true());
-        assert!(resolved.rows.may_be_false());
-
         // An operand of a type the model does not read may match the literal.
         let resolved = comparison(
             Evaluation::known(PgValue::Text("a".to_string()), Type::Builtin(BuiltinType::Unknown)),

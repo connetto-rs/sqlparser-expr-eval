@@ -1681,7 +1681,24 @@ fn negate<D: EvalDialect, C: Context>(
     let ty = inner.ty().cloned();
     let category = inner.scalar(state.context);
     if !category.is_number() {
-        // A `float` negates to a `float` the reading does not fold.
+        if category == ScalarType::Float
+            && scalar::is_double_precision(ty.as_ref(), state.context)
+            && let Values::Listed(listed) = inner.values()
+            && let Some(negated) = listed
+                .iter()
+                .map(|value| {
+                    match value {
+                        PgValue::Float8(float) => Some(PgValue::Float8(-*float)),
+                        _ => None,
+                    }
+                })
+                .collect::<Option<BTreeSet<PgValue>>>()
+        {
+            let (null, error) = (inner.may_be_null(), inner.may_raise());
+            return Ok(Evaluation::new(ty, null, error, Values::Listed(negated)));
+        }
+        // A `real` or an unlisted float negates to a value of its type the
+        // reading does not fold.
         let negated = if category == ScalarType::Float { ty } else { None };
         return Ok(Evaluation::new(
             negated,
@@ -2902,7 +2919,8 @@ mod tests {
         assert!(read("'' = ANY (ARRAY[-1])").may_raise());
         assert!(!read("'1' = 1").may_raise());
         assert!(read("1 = ''").may_raise());
-        assert!(read("'1' = f").may_raise());
+        assert!(!read("'1' = f").may_raise());
+        assert!(read("'a' = f").may_raise());
         assert!(read("NULL::text = -1").may_raise());
         assert!(!read("NULL = -1").may_raise());
     }

@@ -774,8 +774,8 @@ mod tests {
         assert!(read(ColumnContext::new(), "ARRAY[1]::int").always_raises());
     }
 
-    /// Element modifiers apply to every element, a refused modifier raises,
-    /// and an unmodelled element type stays open.
+    /// Element modifiers apply to every element, and a refused modifier
+    /// raises.
     #[test]
     fn element_modifiers_apply_to_every_element() {
         assert_eq!(printed("'{1.25}'::numeric(3,1)[]").as_deref(), Some("{1.3}"));
@@ -784,9 +784,9 @@ mod tests {
             printed("'{\"2020-01-01 10:00:00.6\"}'::timestamp(0)[]").as_deref(),
             Some("{\"2020-01-01 10:00:01\"}")
         );
-        let float = read(ColumnContext::new(), "'{1.5}'::float8[]");
-        assert!(matches!(float.values(), Values::Unlisted(_)));
+        // Each answer is PostgreSQL 18.7's.
+        assert_eq!(printed("'{1.5}'::float8[]").as_deref(), Some("{1.5}"));
         let resolved = read(ColumnContext::new(), "ARRAY[1.5]::float8[] = '{1}'");
-        assert!(resolved.may_be_true() && resolved.may_be_false());
+        assert!(!resolved.may_be_true() && resolved.may_be_false());
     }
 }

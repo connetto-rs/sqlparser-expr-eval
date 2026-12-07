@@ -1234,6 +1234,7 @@ fn typed_members<H: Clone + Ord + Debug>(values: Values, null: bool) -> Evaluati
         match value {
             PgValue::Integer(_) => Some(Type::Builtin(BuiltinType::Bigint)),
             PgValue::Numeric(_) => Some(Type::Builtin(BuiltinType::Numeric(None))),
+            PgValue::Float8(_) => Some(Type::Builtin(BuiltinType::DoublePrecision)),
             PgValue::Boolean(_) => Some(Type::Builtin(BuiltinType::Boolean)),
             PgValue::Date(_) => Some(Type::Builtin(BuiltinType::Date)),
             PgValue::Timestamp(_) => Some(Type::Builtin(BuiltinType::Timestamp(None))),
@@ -1779,8 +1780,10 @@ fn restriction<C: Context>(
     let left_scalar = left.scalar(context);
     let right_scalar = right.scalar(context);
     if !compatible(&left_scalar, &right_scalar)
-        || (matches!(left_scalar, ScalarType::Enum | ScalarType::Other | ScalarType::Array)
-            && !right_scalar.is_untyped()
+        || (matches!(
+            left_scalar,
+            ScalarType::Enum | ScalarType::Other | ScalarType::Array | ScalarType::Float
+        ) && !right_scalar.is_untyped()
             && left.ty() != right.ty())
     {
         return Restriction::Skip;
