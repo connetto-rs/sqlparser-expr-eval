@@ -36,8 +36,8 @@ pub use data_type::{builtin_type, interval_literal_type};
 pub use dialect::{EvalDialect, LengthUnit};
 pub use domain::{Evaluation, Interval, Outcomes, Unlisted, Values};
 pub use forward::{
-    ChainReadings, EvaluationSettings, ExpressionFacts, NodeFacts, OccurrenceFacts, TermFacts,
-    evaluate, evaluate_comparison, evaluate_with_facts,
+    Answerability, ChainReadings, EvaluationSettings, ExpressionFacts, NodeFacts, OccurrenceFacts,
+    TermFacts, answerability, evaluate, evaluate_comparison, evaluate_with_facts,
     fold::{Comparison, RowKinds},
 };
 pub use guarantees::{Guarantees, Subject};

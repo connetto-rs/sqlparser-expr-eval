@@ -241,6 +241,75 @@ pub trait EvalDialect {
         let _ = options;
         false
     }
+
+    /// Whether [`arithmetic`](Self::arithmetic) answers one value, `NULL` or
+    /// a raise whenever each operand is one value or `NULL` it admits.
+    fn arithmetic_settles<C: Context>(
+        &self,
+        left: &Evaluation<C::Type>,
+        op: &BinaryOperator,
+        right: &Evaluation<C::Type>,
+        options: &Self::Options,
+        context: &C,
+    ) -> bool {
+        let _ = (left, op, right, options, context);
+        false
+    }
+
+    /// Whether [`comparison`](Self::comparison) answers one outcome or a
+    /// raise whenever each operand is one value or `NULL` it admits.
+    fn comparison_settles<C: Context>(
+        &self,
+        left: &Evaluation<C::Type>,
+        op: &BinaryOperator,
+        right: &Evaluation<C::Type>,
+        options: &Self::Options,
+        context: &C,
+    ) -> bool {
+        let _ = (left, op, right, options, context);
+        false
+    }
+
+    /// Whether `left || right` answers one value, `NULL` or a raise whenever
+    /// each operand is one value or `NULL` it admits.
+    fn concat_settles<C: Context>(
+        &self,
+        left: &Evaluation<C::Type>,
+        right: &Evaluation<C::Type>,
+        options: &Self::Options,
+        context: &C,
+    ) -> bool {
+        let _ = (left, right, options, context);
+        false
+    }
+
+    /// Whether [`cast`](Self::cast) answers one value, `NULL` or a raise
+    /// whenever `source` is one value or `NULL` it admits.
+    fn cast_settles<C: Context>(
+        &self,
+        source: &Evaluation<C::Type>,
+        kind: &CastKind,
+        data_type: &DataType,
+        to: Option<&Type<C::Type>>,
+        options: &Self::Options,
+        context: &C,
+    ) -> bool {
+        let _ = (source, kind, data_type, to, options, context);
+        false
+    }
+
+    /// Whether [`named_call`](Self::named_call) answers one value, `NULL` or
+    /// a raise whenever each argument is one value or `NULL` it admits.
+    fn named_call_settles<C: Context>(
+        &self,
+        name: &str,
+        arguments: &[Evaluation<C::Type>],
+        options: &Self::Options,
+        context: &C,
+    ) -> bool {
+        let _ = (name, arguments, options, context);
+        false
+    }
 }
 
 /// What a `length`-like call counts of its argument.

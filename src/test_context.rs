@@ -202,6 +202,7 @@ pub fn strict_callee(returns: impl Into<Option<Type>>) -> Callee {
         error: true,
         inlinable: false,
         token: 0,
+        body_folds: false,
     }
 }
 
@@ -219,6 +220,7 @@ pub fn builtin_callee(builtin: Builtin, returns: impl Into<Option<Type>>) -> Cal
         error: true,
         inlinable: false,
         token: 0,
+        body_folds: false,
     }
 }
 

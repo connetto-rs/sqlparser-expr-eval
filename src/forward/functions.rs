@@ -7,8 +7,8 @@ use core::{
 };
 
 use sql_values::postgres::{
-    BuiltinType, DateTruncField, ExtractField, Float8Error, PgArray, PgFloat8, PgNumeric,
-    PgTimeZone, PgValue,
+    BuiltinType, DateTruncField, ExtractField, Float8Error, IntegerType, PgArray, PgFloat8,
+    PgNumeric, PgTimeZone, PgValue,
 };
 use sqlparser::ast::{
     Array, BinaryOperator, CaseWhen, Expr, Function, FunctionArguments, InTarget, Query,
@@ -85,7 +85,7 @@ pub(super) fn call<D: EvalDialect, C: Context>(
 /// Whether a call of `callees` always raises once the argument at `raising`
 /// does. The planner skips that argument only where it inlines the body or
 /// folds a strict call to `NULL` over another argument first.
-fn raises_with_argument<C: Context>(
+pub(super) fn raises_with_argument<C: Context>(
     context: &mut C,
     callees: &[Callee<C::Type>],
     arguments: &[&Expr],
@@ -306,6 +306,97 @@ pub(super) fn fold_builtin<C: Context>(
             fold_float8(arguments, returns, PgFloat8::checked_sqrt, true, context)
         }
         Builtin::Ceil | Builtin::Floor | Builtin::Sqrt => None,
+    }
+}
+
+/// Whether [`fold_builtin`] answers one value, `NULL` or a raise whenever each
+/// argument is one value it admits, a `NULL` one included where `reads_null`.
+pub(crate) fn builtin_settles<C: Context>(
+    builtin: Builtin,
+    arguments: &[Evaluation<C::Type>],
+    returns: Option<&Type<C::Type>>,
+    reads_null: bool,
+    context: &C,
+) -> bool {
+    let exact = |argument: &Evaluation<C::Type>| {
+        matches!(argument.scalar(context), ScalarType::Integer(_) | ScalarType::Numeric)
+    };
+    let number = |argument: &Evaluation<C::Type>| {
+        exact(argument) || scalar::is_double_precision(argument.ty(), context)
+    };
+    let text = |argument: &Evaluation<C::Type>| {
+        matches!(argument.scalar(context), ScalarType::Text(_) | ScalarType::UnknownLiteral)
+    };
+    // A `double precision` prints through `extra_float_digits`.
+    let printed = |argument: &Evaluation<C::Type>| {
+        text(argument)
+            || matches!(
+                argument.scalar(context),
+                ScalarType::Integer(_) | ScalarType::Numeric | ScalarType::Boolean
+            )
+    };
+    // The count and position parameters take an `integer`.
+    let count = |argument: &Evaluation<C::Type>| {
+        matches!(
+            argument.scalar(context),
+            ScalarType::Integer(IntegerType::Smallint | IntegerType::Integer)
+        )
+    };
+    let float = scalar::is_double_precision(returns, context);
+    let numeric = returns.map(|ty| ty.scalar(context)) == Some(ScalarType::Numeric);
+    let identity = arguments
+        .iter()
+        .map(Evaluation::collation)
+        .reduce(|left, right| TextRules::resolved(left, right).unwrap_or(TextRules::UNKNOWN))
+        .is_none_or(|rules| rules.identity_equality);
+    // Only these folds read a `NULL` argument a strict callee never runs on.
+    let null_read = matches!(builtin, Builtin::Concat | Builtin::ConcatWs | Builtin::StringToArray);
+    if reads_null && !null_read {
+        return false;
+    }
+    match (builtin, arguments) {
+        (Builtin::Abs, [argument]) => {
+            if float {
+                number(argument)
+            } else {
+                let integer = matches!(argument.scalar(context), ScalarType::Integer(_));
+                exact(argument)
+                    && (numeric
+                        || (integer
+                            && returns.map(|ty| ty.scalar(context))
+                                == Some(argument.scalar(context))))
+            }
+        }
+        (Builtin::Ceil | Builtin::Floor | Builtin::Sqrt, [argument]) => float && number(argument),
+        (Builtin::Sign | Builtin::Round | Builtin::Trunc, [argument]) => {
+            if float {
+                number(argument)
+            } else {
+                numeric && exact(argument)
+            }
+        }
+        (Builtin::Round | Builtin::Trunc, [value, scale]) => {
+            numeric && exact(value) && count(scale)
+        }
+        (Builtin::Mod, [left, right]) => exact(left) && exact(right),
+        (Builtin::Length | Builtin::OctetLength, [argument]) => text(argument),
+        (Builtin::Lower | Builtin::Upper, [argument]) => {
+            matches!(argument.scalar(context), ScalarType::Text(rules) if rules.byte_order)
+        }
+        (Builtin::Btrim, [_] | [_, _])
+        | (Builtin::StringToArray, [_, _] | [_, _, _])
+        | (Builtin::Strpos | Builtin::StartsWith, [_, _])
+        | (Builtin::Replace, [_, _, _]) => {
+            (builtin == Builtin::Btrim || identity) && arguments.iter().all(text)
+        }
+        (Builtin::Concat, _) | (Builtin::ConcatWs, [_, ..]) => arguments.iter().all(printed),
+        (Builtin::Left | Builtin::Right | Builtin::Substring, [string, start]) => {
+            text(string) && count(start)
+        }
+        (Builtin::Substring, [string, start, length]) => {
+            text(string) && count(start) && count(length)
+        }
+        _ => false,
     }
 }
 
@@ -2146,6 +2237,7 @@ mod tests {
             error: true,
             inlinable: false,
             token: 0,
+            body_folds: false,
         }
     }
 

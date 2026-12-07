@@ -2449,6 +2449,7 @@ mod tests {
             error: true,
             inlinable: false,
             token: 1,
+            body_folds: false,
         }
     }
 
