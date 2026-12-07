@@ -902,6 +902,56 @@ fn date_trunc_of_an_instant_in_a_fixed_zone_folds_as_postgresql_does() {
     }
 }
 
+/// `round` as `pg_proc` declares its `numeric` overload: strict, immutable,
+/// ordinary, and raising only where its fold does.
+fn round_callee() -> Callee<String> {
+    builtin_callee(Builtin::Round, Type::Builtin(BuiltinType::Numeric(None)))
+}
+
+/// `trunc` as `pg_proc` declares its `numeric` overload.
+fn trunc_callee() -> Callee<String> {
+    builtin_callee(Builtin::Trunc, Type::Builtin(BuiltinType::Numeric(None)))
+}
+
+/// The number `sql` always reads as under `context`, printed as PostgreSQL
+/// prints it, or `"NULL"` when it is always `NULL`.
+fn folded_number(context: Ctx, sql: &str) -> Option<String> {
+    let evaluation = read(context, sql);
+    if evaluation.is_always_null() {
+        return Some("NULL".into());
+    }
+    evaluation.constant().map(ToString::to_string)
+}
+
+#[test]
+fn round_of_constants_folds_as_postgresql_does() {
+    // Each answer is PostgreSQL 18.7's.
+    for (sql, expected) in [
+        ("round(2.5)", "3"),
+        ("round(-2.5)", "-3"),
+        ("round(2.4)", "2"),
+        ("round(0.0)", "0"),
+        ("round(1.2345, 2)", "1.23"),
+        ("round(1.235, 2)", "1.24"),
+        ("round(-1.235, 2)", "-1.24"),
+        ("round(1234.5678, -2)", "1200"),
+        ("round(1234.5678, 0)", "1235"),
+        ("round(1.5, 5)", "1.50000"),
+        ("round(9.9, -1)", "10"),
+        ("round(99999.5, -5)", "100000"),
+        ("round(5.5, -1000)", "0"),
+        ("round(5, 1)", "5.0"),
+        ("round(CAST(1.23 AS NUMERIC(5,2)), 1)", "1.2"),
+        ("round(CAST('NaN' AS NUMERIC))", "NaN"),
+        ("round(CAST('Infinity' AS NUMERIC), 2)", "Infinity"),
+        ("round(CAST(NULL AS NUMERIC))", "NULL"),
+        ("round(1.5, NULL)", "NULL"),
+    ] {
+        let context = context().with_callee("round", round_callee());
+        assert_eq!(folded_number(context, sql).as_deref(), Some(expected), "{sql}");
+    }
+}
+
 #[test]
 fn cardinality_of_a_column_stays_unknown_and_never_raises() {
     let evaluation = read(array_sizes(), "cardinality(a)");
@@ -1060,6 +1110,25 @@ fn text_search_of_constants_folds_as_postgresql_does() {
 }
 
 #[test]
+fn trunc_of_constants_folds_as_postgresql_does() {
+    // Each answer is PostgreSQL 18.7's.
+    for (sql, expected) in [
+        ("trunc(2.7)", "2"),
+        ("trunc(-2.7)", "-2"),
+        ("trunc(-0.5)", "0"),
+        ("trunc(1.2399, 2)", "1.23"),
+        ("trunc(1234.5678, -2)", "1200"),
+        ("trunc(5, 1)", "5.0"),
+        ("trunc(CAST('NaN' AS NUMERIC))", "NaN"),
+        ("trunc(CAST('-Infinity' AS NUMERIC))", "-Infinity"),
+        ("trunc(1.5, NULL)", "NULL"),
+    ] {
+        let context = context().with_callee("trunc", trunc_callee());
+        assert_eq!(folded_number(context, sql).as_deref(), Some(expected), "{sql}");
+    }
+}
+
+#[test]
 fn text_search_under_a_nondeterministic_collation_stays_unknown_and_may_raise() {
     // PostgreSQL 18.7 may refuse the call under a collation that does not
     // decide `=` by identity, so the fold names no value and may raise.
@@ -1078,6 +1147,88 @@ fn text_search_under_a_nondeterministic_collation_stays_unknown_and_may_raise() 
         assert!(evaluation.may_raise(), "{sql}");
     }
 }
+
+#[test]
+fn round_and_trunc_of_a_null_are_always_null() {
+    for (name, builtin, sql) in [
+        ("round", Builtin::Round, "round(CAST(NULL AS NUMERIC))"),
+        ("round", Builtin::Round, "round(1.5, NULL)"),
+        ("trunc", Builtin::Trunc, "trunc(CAST(NULL AS NUMERIC))"),
+        ("trunc", Builtin::Trunc, "trunc(1.5, NULL)"),
+    ] {
+        let callee = builtin_callee(builtin, Type::Builtin(BuiltinType::Numeric(None)));
+        let evaluation = read(context().with_callee(name, callee), sql);
+        assert!(evaluation.is_always_null(), "{sql}");
+    }
+}
+
+#[test]
+fn a_double_precision_round_stays_unknown_and_never_raises() {
+    let evaluation = read(
+        context().with_callee(
+            "round",
+            builtin_callee(Builtin::Round, Type::Builtin(BuiltinType::DoublePrecision)),
+        ),
+        "round(5)",
+    );
+    assert!(evaluation.constant().is_none());
+    assert!(!evaluation.may_raise());
+}
+
+#[test]
+fn round_of_a_nullable_column_may_raise_and_trunc_does_not() {
+    let nullable_numeric = || {
+        Ctx::with_columns(vec![(
+            "x".into(),
+            column(Type::Builtin(BuiltinType::Numeric(None)), true),
+        )])
+    };
+    let round = read(nullable_numeric().with_callee("round", round_callee()), "round(x)");
+    assert!(round.may_raise());
+    let trunc = read(nullable_numeric().with_callee("trunc", trunc_callee()), "trunc(x)");
+    assert!(!trunc.may_raise());
+}
+
+#[test]
+fn rounding_an_untyped_literal_may_raise() {
+    // PostgreSQL 18.7 refuses both literals at its numeric and integer inputs.
+    for sql in ["round('abc', 2)", "round(1.5, 'abc')"] {
+        let evaluation = read(context().with_callee("round", round_callee()), sql);
+        assert!(evaluation.may_raise(), "{sql}");
+        assert!(evaluation.constant().is_none(), "{sql}");
+    }
+}
+
+#[test]
+fn round_refuses_calls_no_pg_proc_overload_takes() {
+    for sql in [
+        "round(1, 2, 3)",
+        "round(CAST('1.5' AS TEXT))",
+        "round(1.5, 3000000000)",
+        "round(1.5, 2.0)",
+    ] {
+        let evaluation = read(context().with_callee("round", round_callee()), sql);
+        assert!(evaluation.constant().is_none(), "{sql}");
+    }
+}
+
+#[test]
+fn rounding_over_a_column_scale_raises_for_a_numeric_constant_alone() {
+    // A constant numeric may still carry past storage at a scale the fold
+    // cannot read.
+    let context = || {
+        Ctx::with_columns(vec![("n".into(), column(Type::Builtin(BuiltinType::Integer), false))])
+    };
+    let round = read(context().with_callee("round", round_callee()), "round(1.5, n)");
+    assert!(round.may_raise());
+    let trunc = read(context().with_callee("trunc", trunc_callee()), "trunc(1.5, n)");
+    assert!(!trunc.may_raise());
+    assert!(trunc.constant().is_none());
+    let round_of_an_integer = read(context().with_callee("round", round_callee()), "round(5, n)");
+    assert!(!round_of_an_integer.may_raise());
+    assert!(round_of_an_integer.constant().is_none());
+}
+
 const INTEGER: Type<String> = Type::Builtin(BuiltinType::Integer);
 
 /// Integers `x`, `y` and `z` that are never `NULL` and a nullable integer

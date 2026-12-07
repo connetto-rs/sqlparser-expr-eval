@@ -122,6 +122,10 @@ pub enum Builtin {
     StartsWith,
     /// `replace(text, text, text)`.
     Replace,
+    /// `round(numeric[, integer])`.
+    Round,
+    /// `trunc(numeric[, integer])`.
+    Trunc,
     /// `count`.
     Count,
 }

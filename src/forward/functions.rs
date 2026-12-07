@@ -227,6 +227,8 @@ pub(super) fn fold_builtin<C: Context>(
         Builtin::Strpos | Builtin::StartsWith | Builtin::Replace => {
             fold_text_search(builtin, arguments, returns)
         }
+        Builtin::Round => fold_round(arguments, returns, false, context),
+        Builtin::Trunc => fold_round(arguments, returns, true, context),
     }
 }
 
@@ -360,6 +362,86 @@ fn fold_abs<C: Context>(
             Some(Evaluation::known(PgValue::Numeric(numeric.abs()), returns))
         }
         _ => None,
+    }
+}
+
+/// The `round` and `trunc` folds of a numeric argument, toward zero when
+/// `truncating`.
+fn fold_round<C: Context>(
+    arguments: &[Evaluation<C::Type>],
+    returns: Option<Type<C::Type>>,
+    truncating: bool,
+    context: &C,
+) -> Option<Evaluation<C::Type>> {
+    // `PgValue` holds no float, so a float result never folds.
+    if returns.as_ref().map(|ty| ty.scalar(context)) != Some(ScalarType::Numeric) {
+        return None;
+    }
+    let (value, scale) = match arguments {
+        [value] => (value, None),
+        [value, scale] => (value, Some(scale)),
+        _ => return None,
+    };
+    let null = value.may_be_null() || scale.is_some_and(Evaluation::may_be_null);
+    // An untyped literal is read through a type's input, which may refuse it.
+    if value.scalar(context) == ScalarType::UnknownLiteral
+        || scale.is_some_and(|scale| scale.scalar(context) == ScalarType::UnknownLiteral)
+    {
+        return Some(Evaluation::new(returns, null, true, Values::Unlisted(Unlisted::any())));
+    }
+    let (numeric, carries) = match single_value(value) {
+        Some(PgValue::Numeric(numeric)) => (numeric, true),
+        Some(PgValue::Integer(integer)) => (PgNumeric::from(integer), false),
+        Some(_) => return None,
+        None => {
+            // A non-constant numeric may round past storage, an integer never
+            // does.
+            return match (truncating, value.scalar(context)) {
+                (false, ScalarType::Numeric) => {
+                    Some(Evaluation::new(returns, null, true, Values::Unlisted(Unlisted::any())))
+                }
+                _ => None,
+            };
+        }
+    };
+    let scale = match scale {
+        None => 0,
+        Some(scale) => {
+            match single_value(scale) {
+                Some(PgValue::Integer(scale)) => {
+                    match i32::try_from(scale) {
+                        Ok(scale) => scale,
+                        // A scale outside `i32` cannot reach `round(numeric,
+                        // integer)`.
+                        Err(_) => return None,
+                    }
+                }
+                Some(_) => return None,
+                None => {
+                    // Only a constant numeric may round past storage at an
+                    // unknown scale.
+                    return match (truncating, carries) {
+                        (false, true) => {
+                            Some(Evaluation::new(
+                                returns,
+                                null,
+                                true,
+                                Values::Unlisted(Unlisted::any()),
+                            ))
+                        }
+                        _ => None,
+                    };
+                }
+            }
+        }
+    };
+    if truncating {
+        return Some(Evaluation::known(PgValue::Numeric(numeric.trunc(scale)), returns));
+    }
+    match numeric.round(scale) {
+        Ok(rounded) => Some(Evaluation::known(PgValue::Numeric(rounded), returns)),
+        // Rounding up carried past what PostgreSQL stores.
+        Err(_) => Some(Evaluation::raising(returns)),
     }
 }
 
@@ -2620,6 +2702,19 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// Rounding a constant whose carry passes what PostgreSQL stores raises.
+    #[test]
+    fn rounding_a_constant_past_storage_raises() {
+        let folded = super::fold_builtin(
+            Builtin::Round,
+            &[num(&("9".repeat(131_072) + ".5"))],
+            Some(Type::Builtin(BuiltinType::Numeric(None))),
+            &ColumnContext::new(),
+        )
+        .expect("the fold answers");
+        assert!(folded.always_raises());
     }
 
     /// A decisive branch stops the `CASE` search, and so does a condition
