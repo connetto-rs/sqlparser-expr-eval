@@ -761,6 +761,17 @@ fn raises_through<Handle: Clone + Ord + Debug>(
     raises(left, right) || raises(right, left)
 }
 
+/// Whether a strict operator always raises once `raising` does beside an
+/// `other` operand that may be `NULL`, which the planner folds first only
+/// when `raising` runs late and `other` may fold to `NULL`.
+pub(super) fn raise_settles<C: Context>(
+    context: &mut C,
+    raising: &Expr,
+    other: &Expr,
+) -> Result<bool, C::Error> {
+    Ok(planner_constant(context, raising)? || !support::may_fold_to_null(context, other)?)
+}
+
 /// [`raises_through`] under the dialect, reading the operands' plans only
 /// when one always raises.
 fn strict_raises<D: EvalDialect, C: Context>(

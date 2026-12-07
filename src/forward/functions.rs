@@ -23,7 +23,7 @@ use super::{
         support,
     },
     State,
-    fold::{Compared, RowKinds, comparison_evals},
+    fold::{self, Compared, RowKinds, comparison_evals},
     forward,
 };
 
@@ -38,6 +38,7 @@ pub(super) fn call<D: EvalDialect, C: Context>(
         _ => &[],
     };
     let mut argument_evaluations: Vec<Evaluation<C::Type>> = Vec::new();
+    let mut expressions: Vec<&Expr> = Vec::with_capacity(arguments.len());
     for argument in arguments {
         let Some(argument) = support::argument_expression(argument) else {
             argument_evaluations.push(Evaluation::impossible(None));
@@ -45,6 +46,7 @@ pub(super) fn call<D: EvalDialect, C: Context>(
         };
         let evaluation = forward(state, argument)?;
         argument_evaluations.push(evaluation);
+        expressions.push(argument);
     }
     // A keyword the parser reads as a call without an argument list, such as
     // `current_user`, is the dialect's to recognise as well.
@@ -57,7 +59,58 @@ pub(super) fn call<D: EvalDialect, C: Context>(
         return Ok(evaluation);
     }
     let callees = state.context.callees(function)?;
+    if function.over.is_none()
+        && expressions.len() == argument_evaluations.len()
+        && state.dialect.strict_operators_raise_with_operands(state.options)
+        && !argument_evaluations.iter().any(Evaluation::is_impossible)
+    {
+        for (raising, argument) in argument_evaluations.iter().enumerate() {
+            if argument.always_raises()
+                && raises_with_argument(
+                    state.context,
+                    &callees,
+                    &expressions,
+                    &argument_evaluations,
+                    raising,
+                )?
+            {
+                let returns = callees.first().and_then(|callee| callee.returns.clone());
+                return Ok(Evaluation::raising(returns));
+            }
+        }
+    }
     resolved_callees(state.context, &callees, &argument_evaluations, function.over.is_some())
+}
+
+/// Whether a call of `callees` always raises once the argument at `raising`
+/// does. The planner skips that argument only where it inlines the body or
+/// folds a strict call to `NULL` over another argument first.
+fn raises_with_argument<C: Context>(
+    context: &mut C,
+    callees: &[Callee<C::Type>],
+    arguments: &[&Expr],
+    evaluations: &[Evaluation<C::Type>],
+    raising: usize,
+) -> Result<bool, C::Error> {
+    if callees.is_empty()
+        || callees.iter().any(|callee| {
+            callee.kind != CalleeKind::Normal || callee.inlinable || callee.returns_set
+        })
+    {
+        return Ok(false);
+    }
+    if callees.iter().all(|callee| callee.null_input != NullInput::Strict) {
+        return Ok(true);
+    }
+    for (position, (other, evaluation)) in arguments.iter().zip(evaluations).enumerate() {
+        if position != raising
+            && evaluation.may_be_null()
+            && !fold::raise_settles(context, arguments[raising], other)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub(super) fn resolved_callees<C: Context>(

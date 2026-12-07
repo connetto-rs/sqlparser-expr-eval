@@ -79,7 +79,7 @@ pub(super) fn name_recognised<C: Context>(
         .unwrap_or(TextRules::DEFAULT);
     match name {
         "nullif" => nullif(arguments, ty, error, context),
-        "coalesce" => coalesce(arguments, ty, error),
+        "coalesce" => Some(coalesce(arguments, ty, error)),
         _ => Some(extremum(name == "least", arguments, ty, error, context)),
     }
     .map(|evaluation| evaluation.with_collation(collation))
@@ -294,8 +294,12 @@ fn coalesce<Handle: Clone + Ord + core::fmt::Debug>(
     argument_evaluations: &[Evaluation<Handle>],
     ty: Option<Type<Handle>>,
     error: bool,
-) -> Option<Evaluation<Handle>> {
-    let first = argument_evaluations.iter().position(|evaluation| !evaluation.is_always_null())?;
+) -> Evaluation<Handle> {
+    let Some(first) =
+        argument_evaluations.iter().position(|evaluation| !evaluation.is_always_null())
+    else {
+        return Evaluation::null(ty).with_error(error);
+    };
     let evaluation = if let Some(datum) = argument_evaluations[first].constant() {
         Evaluation::known(datum.clone(), ty)
     } else {
@@ -307,7 +311,7 @@ fn coalesce<Handle: Clone + Ord + core::fmt::Debug>(
         let null = reached.iter().all(Evaluation::may_be_null);
         Evaluation::new(ty, null, error, values_hull(reached.iter()))
     };
-    Some(evaluation.with_error(error))
+    evaluation.with_error(error)
 }
 
 /// `NULLIF`: `NULL` when both constant arguments agree, the left value
@@ -451,6 +455,16 @@ mod tests {
         )
         .expect("the call resolves");
         assert_eq!(evaluation.constant(), Some(&PgValue::Integer(5)));
+    }
+
+    /// `COALESCE` over arguments that are all `NULL` is `NULL`.
+    #[test]
+    fn coalesce_of_null_arguments_is_null() {
+        let null = Evaluation::null(Some(Type::Builtin(BuiltinType::DoublePrecision)));
+        let evaluation =
+            super::name_recognised("coalesce", &[null.clone(), null], false, &ColumnContext::new())
+                .expect("the call resolves");
+        assert!(evaluation.is_always_null());
     }
 
     /// A non-constant first `COALESCE` argument takes its values, never `NULL`.

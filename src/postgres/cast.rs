@@ -40,7 +40,9 @@ pub(super) fn cast<C: Context>(
     }
     // A typed `NULL` still needs a cast between the two types.
     let mut fold_error = source.may_raise()
-        || (source.is_always_null() && cast_raises(source, to.as_ref(), context));
+        || (source.is_always_null()
+            && !cast_exists(source.scalar(context), to.as_ref(), context)
+            && cast_raises(source, to.as_ref(), context));
     let mut null = source.may_be_null();
     let values = match source.values() {
         Values::Listed(listed) => {
@@ -73,7 +75,8 @@ pub(super) fn cast<C: Context>(
             evaluation = Evaluation::raising(evaluation.ty().cloned());
         }
         Modifier::Numeric(typmod) => {
-            let raise = numeric_typmod_raises(source, typmod) || evaluation.may_raise();
+            let raise = (!source.is_always_null() && numeric_typmod_raises(source, typmod))
+                || evaluation.may_raise();
             evaluation = round_numeric(evaluation, typmod).with_error(raise);
         }
         Modifier::None => {
@@ -314,6 +317,24 @@ fn same_base<C: Context>(
         return same_base(Some(source), Some(&base), context);
     }
     false
+}
+
+/// Whether PostgreSQL has a cast from `from` to `to` among those
+/// [`cast_raises`] reads as refusing some values.
+fn cast_exists<C: Context>(from: ScalarType, to: Option<&Type<C::Type>>, context: &C) -> bool {
+    let text = from.is_text() || from == ScalarType::UnknownLiteral;
+    match to.map(|ty| ty.scalar(context)) {
+        Some(ScalarType::Integer(_) | ScalarType::Numeric | ScalarType::Float) => {
+            text || from.is_number() || from == ScalarType::Float
+        }
+        Some(ScalarType::Boolean) => {
+            text || matches!(from, ScalarType::Boolean | ScalarType::Integer(IntegerType::Integer))
+        }
+        Some(ScalarType::Date | ScalarType::Timestamp) => {
+            text || matches!(from, ScalarType::Date | ScalarType::Timestamp)
+        }
+        _ => false,
+    }
 }
 
 /// Whether casting a non-constant of the source's type to `to` can raise.
@@ -788,6 +809,43 @@ mod tests {
         // A typed `NULL` still needs a cast between the two types.
         let bigint = Evaluation::<Infallible>::null(Type::Builtin(BuiltinType::Bigint));
         assert!(cast_raises(&bigint, &Type::Builtin(BuiltinType::Boolean)));
+    }
+
+    /// A typed `NULL` takes a cast that refuses only some values.
+    #[test]
+    fn a_typed_null_takes_an_existing_cast() {
+        let null = |ty| Evaluation::<Infallible>::null(Type::Builtin(ty));
+        for (source, target, data_type) in [
+            (BuiltinType::Numeric(None), BuiltinType::Integer, DataType::Integer(None)),
+            (BuiltinType::Text, BuiltinType::Boolean, DataType::Boolean),
+            (
+                BuiltinType::DoublePrecision,
+                BuiltinType::Numeric(None),
+                DataType::Numeric(ExactNumberInfo::None),
+            ),
+            (
+                BuiltinType::Integer,
+                BuiltinType::Numeric(NumericTypmod::new(5, 2)),
+                DataType::Numeric(ExactNumberInfo::PrecisionAndScale(5, 2)),
+            ),
+        ] {
+            let cast = super::cast(
+                &null(source),
+                &CastKind::Cast,
+                &data_type,
+                Some(Type::Builtin(target)),
+                &ColumnContext::new(),
+            );
+            assert!(cast.is_always_null(), "{source:?} to {target:?}");
+        }
+        let refused = super::cast(
+            &null(BuiltinType::Bigint),
+            &CastKind::Cast,
+            &DataType::Boolean,
+            Some(Type::Builtin(BuiltinType::Boolean)),
+            &ColumnContext::new(),
+        );
+        assert!(refused.may_raise());
     }
 
     /// Only an `integer` or a `boolean` source never raises casting to boolean.
