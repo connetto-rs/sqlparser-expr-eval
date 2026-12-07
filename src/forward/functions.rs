@@ -216,6 +216,11 @@ pub(super) fn fold_builtin<C: Context>(
         Builtin::Mod => fold_mod(arguments, returns, context),
         Builtin::Sign => fold_sign(arguments, returns, context),
         Builtin::Extract => fold_extract(arguments, returns, context),
+        Builtin::Cardinality
+        | Builtin::ArrayLength
+        | Builtin::ArrayLower
+        | Builtin::ArrayUpper
+        | Builtin::ArrayNdims => fold_array_size(builtin, arguments, returns, context),
         Builtin::DateTrunc => fold_date_trunc(arguments, returns, context),
         Builtin::Left | Builtin::Right => fold_left_right(builtin, arguments, returns, context),
         Builtin::Substring => fold_substring(arguments, returns),
@@ -504,6 +509,112 @@ fn fold_sign<C: Context>(
         PgNumeric::from(1)
     };
     Some(Evaluation::known(PgValue::Numeric(sign), returns))
+}
+
+/// Which array-size answer the fold computes.
+enum ArraySize {
+    Cardinality,
+    Ndims,
+    Length,
+    Lower,
+    Upper,
+}
+
+/// The array-size folds over a constant array, `cardinality`,
+/// `array_length`, `array_lower`, `array_upper` and `array_ndims`. None of
+/// them raises, so an array the fold cannot read answers `None`, and a
+/// dimension the array lacks answers `NULL`.
+fn fold_array_size<C: Context>(
+    builtin: Builtin,
+    arguments: &[Evaluation<C::Type>],
+    returns: Option<Type<C::Type>>,
+    context: &C,
+) -> Option<Evaluation<C::Type>> {
+    let size = match builtin {
+        Builtin::Cardinality => ArraySize::Cardinality,
+        Builtin::ArrayNdims => ArraySize::Ndims,
+        Builtin::ArrayLength => ArraySize::Length,
+        Builtin::ArrayLower => ArraySize::Lower,
+        Builtin::ArrayUpper => ArraySize::Upper,
+        _ => return None,
+    };
+    let (array_argument, dimension_argument) = match size {
+        ArraySize::Cardinality | ArraySize::Ndims => (arguments.first()?, None),
+        ArraySize::Length | ArraySize::Lower | ArraySize::Upper => {
+            let [array_argument, dimension_argument] = arguments else {
+                return None;
+            };
+            (array_argument, Some(dimension_argument))
+        }
+    };
+    // An untyped literal is read through its type's input function, which
+    // may refuse it.
+    if array_argument.scalar(context) == ScalarType::UnknownLiteral {
+        return Some(Evaluation::new(
+            returns,
+            array_argument.may_be_null() || dimension_argument.is_some_and(Evaluation::may_be_null),
+            true,
+            Values::Unlisted(Unlisted::any()),
+        ));
+    }
+    if let Some(dimension_argument) = dimension_argument
+        && dimension_argument.scalar(context) == ScalarType::UnknownLiteral
+    {
+        return Some(Evaluation::new(
+            returns,
+            array_argument.may_be_null() || dimension_argument.may_be_null(),
+            true,
+            Values::Unlisted(Unlisted::any()),
+        ));
+    }
+    let PgValue::Array(array) = single_value(array_argument)? else {
+        return None;
+    };
+    let extent = match dimension_argument {
+        None => None,
+        Some(dimension_argument) => {
+            match single_value(dimension_argument) {
+                Some(PgValue::Integer(dimension)) if dimension >= 1 => {
+                    let Some(extent) = usize::try_from(dimension - 1)
+                        .ok()
+                        .and_then(|index| array.dims().get(index))
+                    else {
+                        return Some(Evaluation::null(returns));
+                    };
+                    Some(extent)
+                }
+                Some(PgValue::Integer(_)) => return Some(Evaluation::null(returns)),
+                None | Some(_) => return None,
+            }
+        }
+    };
+    match size {
+        ArraySize::Cardinality => {
+            let count = i64::try_from(array.elements().len()).ok()?;
+            Some(Evaluation::known(PgValue::Integer(count), returns))
+        }
+        ArraySize::Ndims => {
+            match array.dims().len() {
+                0 => Some(Evaluation::null(returns)),
+                dimensions => {
+                    let dimensions = i64::try_from(dimensions).ok()?;
+                    Some(Evaluation::known(PgValue::Integer(dimensions), returns))
+                }
+            }
+        }
+        ArraySize::Length => {
+            let length = i64::from(extent?.length());
+            Some(Evaluation::known(PgValue::Integer(length), returns))
+        }
+        ArraySize::Lower => {
+            let lower = i64::from(extent?.lower());
+            Some(Evaluation::known(PgValue::Integer(lower), returns))
+        }
+        ArraySize::Upper => {
+            let upper = i64::from(extent?.lower()) + i64::from(extent?.length()) - 1;
+            Some(Evaluation::known(PgValue::Integer(upper), returns))
+        }
+    }
 }
 
 /// The `extract` fold of a constant field and source, the field read as the
@@ -1692,7 +1803,7 @@ mod tests {
     use alloc::collections::BTreeSet;
     use core::ops::Bound;
 
-    use sql_values::postgres::{BuiltinType, PgNumeric, PgValue};
+    use sql_values::postgres::{BuiltinType, PgArray, PgNumeric, PgValue};
     use sqlparser::ast::{Expr, Function, FunctionArguments, ObjectName, ObjectNamePart};
 
     use crate::{
@@ -1784,6 +1895,13 @@ mod tests {
 
     fn default_text() -> Type {
         Type::Builtin(BuiltinType::Text)
+    }
+
+    fn array(values: Vec<Option<PgValue>>) -> Evaluation {
+        Evaluation::known(
+            PgValue::Array(PgArray::new(values)),
+            Some(Type::Builtin(BuiltinType::IntegerArray)),
+        )
     }
 
     /// `count` counts from zero and is never `NULL`.
@@ -2361,6 +2479,92 @@ mod tests {
         assert_eq!(
             read(context, "concat_ws(',', 'a', 'b')").constant(),
             Some(&PgValue::Text("a,b".to_string()))
+        );
+    }
+
+    /// The array-size fold refuses the arguments it cannot read and keeps
+    /// the raise of an untyped literal at either position.
+    #[test]
+    fn the_array_size_fold_refuses_what_it_cannot_read() {
+        let context = ColumnContext::new();
+        // A wrong arity names no function.
+        assert!(
+            super::fold_array_size(Builtin::Cardinality, &[], Some(int4()), &context).is_none()
+        );
+        assert!(
+            super::fold_array_size(
+                Builtin::ArrayLength,
+                &[array(vec![Some(PgValue::Integer(3))])],
+                Some(int4()),
+                &context
+            )
+            .is_none()
+        );
+        // A builtin outside the five names no fold.
+        assert!(
+            super::fold_array_size(Builtin::Length, &[text("ab")], Some(int4()), &context)
+                .is_none()
+        );
+        // An argument the fold cannot read as an array stays unknown.
+        assert!(
+            super::fold_array_size(Builtin::Cardinality, &[int_col()], Some(int4()), &context)
+                .is_none()
+        );
+        // A constant that is not an array stays unknown.
+        assert!(
+            super::fold_array_size(Builtin::Cardinality, &[int(5)], Some(int4()), &context)
+                .is_none()
+        );
+        // An untyped literal array reads through the array type's input,
+        // which may refuse it.
+        let folded = super::fold_array_size(
+            Builtin::Cardinality,
+            &[mixed_untyped()],
+            Some(int4()),
+            &context,
+        )
+        .expect("the literal keeps the raise");
+        assert!(folded.may_raise());
+        assert!(folded.constant().is_none());
+        // A literal array over a nullable dimension column keeps the
+        // column's nullability, because the functions are strict.
+        let folded = super::fold_array_size(
+            Builtin::ArrayLength,
+            &[mixed_untyped(), int_col()],
+            Some(int4()),
+            &context,
+        )
+        .expect("the literal keeps the raise");
+        assert!(folded.may_be_null());
+        assert!(folded.may_raise());
+        // An untyped literal dimension keeps the raise of the integer input.
+        let folded = super::fold_array_size(
+            Builtin::ArrayLength,
+            &[array(vec![Some(PgValue::Integer(3))]), mixed_untyped()],
+            Some(int4()),
+            &context,
+        )
+        .expect("the dimension keeps the raise");
+        assert!(folded.may_raise());
+        assert!(folded.constant().is_none());
+        // A dimension the fold cannot read stays unknown.
+        assert!(
+            super::fold_array_size(
+                Builtin::ArrayLength,
+                &[array(vec![Some(PgValue::Integer(3))]), int_col()],
+                Some(int4()),
+                &context
+            )
+            .is_none()
+        );
+        assert!(
+            super::fold_array_size(
+                Builtin::ArrayLength,
+                &[array(vec![Some(PgValue::Integer(3))]), text("1")],
+                Some(int4()),
+                &context
+            )
+            .is_none()
         );
     }
 

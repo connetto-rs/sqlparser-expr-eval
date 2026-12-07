@@ -98,6 +98,16 @@ pub enum Builtin {
     /// `extract(text, date | time | timetz | timestamp | timestamptz |
     /// interval)`.
     Extract,
+    /// `cardinality(anyarray)` counts every element over all dimensions.
+    Cardinality,
+    /// `array_length(anyarray, integer)` is the length of one dimension.
+    ArrayLength,
+    /// `array_lower(anyarray, integer)` is the lower bound of one dimension.
+    ArrayLower,
+    /// `array_upper(anyarray, integer)` is the upper bound of one dimension.
+    ArrayUpper,
+    /// `array_ndims(anyarray)` counts the dimensions.
+    ArrayNdims,
     /// `date_trunc(text, timestamp | interval | timestamptz[, text])`.
     DateTrunc,
     /// `left(text, integer)`.
