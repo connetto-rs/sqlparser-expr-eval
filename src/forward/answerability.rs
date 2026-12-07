@@ -254,9 +254,8 @@ impl<'walk, 'expression, D: EvalDialect, C: Context> Walk<'walk, 'expression, D,
         let Some(evaluations) = self.operands(operands)? else {
             return Ok(Verdict::Below);
         };
-        let Ok(evaluations) = <[&Evaluation<C::Type>; N]>::try_from(evaluations) else {
-            return Ok(Verdict::Here);
-        };
+        let evaluations: [&'walk Evaluation<C::Type>; N] =
+            core::array::from_fn(|index| evaluations[index]);
         Ok(if folds(self, evaluations)? { Verdict::Settles } else { Verdict::Here })
     }
 
@@ -327,13 +326,10 @@ impl<'walk, 'expression, D: EvalDialect, C: Context> Walk<'walk, 'expression, D,
         (raising, raising_evaluation): (&Expr, &Evaluation<C::Type>),
         (other, other_evaluation): (&Expr, &Evaluation<C::Type>),
     ) -> Result<bool, C::Error> {
-        if !raising_evaluation.may_raise() {
-            return Ok(true);
-        }
-        if !self.dialect.strict_operators_raise_with_operands(self.options) {
-            return Ok(false);
-        }
-        Ok(!other_evaluation.may_be_null() || fold::raise_settles(self.context, raising, other)?)
+        Ok(!raising_evaluation.may_raise()
+            || (self.dialect.strict_operators_raise_with_operands(self.options)
+                && (!other_evaluation.may_be_null()
+                    || fold::raise_settles(self.context, raising, other)?)))
     }
 
     /// A `CASE` settles where every branch some binding reaches settles and
@@ -370,10 +366,11 @@ impl<'walk, 'expression, D: EvalDialect, C: Context> Walk<'walk, 'expression, D,
                     Outcomes::ANY
                 }
                 // `as_condition` takes the reading it converts.
-                (None, Some(condition)) => {
-                    support::as_condition(condition.clone(), self.context).outcomes()
+                (None, condition) => {
+                    condition.map_or(Outcomes::ANY, |condition| {
+                        support::as_condition(condition.clone(), self.context).outcomes()
+                    })
                 }
-                (None, None) => Outcomes::ANY,
             };
             if outcomes.truth {
                 settles &= self.read(&when.result)?.settles;

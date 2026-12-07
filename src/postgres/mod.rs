@@ -258,14 +258,15 @@ impl EvalDialect for PostgreSqlDialect {
     ) -> bool {
         let _ = options;
         // `double precision` has no `%`, which then raises whatever the values.
-        let operator = match op {
+        let operator = matches!(
+            op,
             BinaryOperator::Plus
-            | BinaryOperator::Minus
-            | BinaryOperator::Multiply
-            | BinaryOperator::Divide => true,
-            BinaryOperator::Modulo => [left, right].iter().all(|side| exact_number(side, context)),
-            _ => false,
-        };
+                | BinaryOperator::Minus
+                | BinaryOperator::Multiply
+                | BinaryOperator::Divide
+        ) || (*op == BinaryOperator::Modulo
+            && exact_number(left, context)
+            && exact_number(right, context));
         operator && folded_number(left, context) && folded_number(right, context)
     }
 
@@ -290,19 +291,17 @@ impl EvalDialect for PostgreSqlDialect {
                 rules.identity_equality && (equality || (ordering && rules.byte_order))
             })
         };
-        if !equality && !ordering {
-            return false;
-        }
-        match (left.scalar(context), right.scalar(context)) {
-            _ if folded_number(left, context) && folded_number(right, context) => true,
-            (ScalarType::Boolean, ScalarType::Boolean) => equality,
-            (ScalarType::Text(left_rules), ScalarType::Text(right_rules)) => {
-                text(TextRules::resolved(left_rules, right_rules))
+        (equality || ordering)
+            && match (left.scalar(context), right.scalar(context)) {
+                _ if folded_number(left, context) && folded_number(right, context) => true,
+                (ScalarType::Boolean, ScalarType::Boolean) => equality,
+                (ScalarType::Text(left_rules), ScalarType::Text(right_rules)) => {
+                    text(TextRules::resolved(left_rules, right_rules))
+                }
+                (ScalarType::Text(rules), ScalarType::UnknownLiteral)
+                | (ScalarType::UnknownLiteral, ScalarType::Text(rules)) => text(Some(rules)),
+                _ => false,
             }
-            (ScalarType::Text(rules), ScalarType::UnknownLiteral)
-            | (ScalarType::UnknownLiteral, ScalarType::Text(rules)) => text(Some(rules)),
-            _ => false,
-        }
     }
 
     fn concat_settles<C: Context>(

@@ -6,13 +6,13 @@ use alloc::collections::BTreeSet;
 
 use sqlparser::{
     ast::{Expr, Function},
-    dialect::PostgreSqlDialect,
+    dialect::{GenericDialect, PostgreSqlDialect},
     parser::Parser,
 };
 use sqlparser_expr_eval::{
-    Answerability, Builtin, Callee, CalleeKind, Context, Evaluation, Guarantees, NullInput,
-    NullResult, PostgreSqlOptions, Resolved, Type, Unlisted, Values, Volatility, answerability,
-    evaluate,
+    Answerability, Builtin, Callee, CalleeKind, Context, EvalDialect, Evaluation, Guarantees,
+    NullInput, NullResult, PostgreSqlOptions, Resolved, Type, Unlisted, Values, Volatility,
+    answerability, evaluate,
     sql_values::postgres::{BuiltinType, PgArray, PgNumeric, PgValue},
 };
 
@@ -72,10 +72,11 @@ impl Context for Rule {
             return Ok(Vec::new());
         };
         let token = match name.as_str() {
-            "folding" => FOLDING,
-            "opaque" => OPAQUE,
+            "folding" | "lenient_folding" => FOLDING,
+            "opaque" | "babs" => OPAQUE,
             _ => 0,
         };
+        let kind = if name == "total" { CalleeKind::Aggregate } else { CalleeKind::Normal };
         Ok(returns
             .iter()
             .map(|returns| {
@@ -88,7 +89,7 @@ impl Context for Rule {
                     null_input,
                     NullResult::OnlyOnNullInput,
                     Volatility::Immutable,
-                    CalleeKind::Normal,
+                    kind,
                     Type::Builtin(*returns),
                     false,
                     true,
@@ -112,10 +113,12 @@ impl Context for Rule {
         let numeric = Type::Builtin(NUMERIC);
         Ok(if argument.is_always_null() {
             Some(Evaluation::null(numeric))
+        } else if argument.constant().is_some() {
+            Some(Evaluation::known(PgValue::Numeric(PgNumeric::from(1)), numeric))
         } else {
-            argument
-                .constant()
-                .map(|_| Evaluation::known(PgValue::Numeric(PgNumeric::from(1)), numeric))
+            // An opaque body reads without values as any number.
+            (callee.token == OPAQUE)
+                .then(|| Evaluation::new(numeric, false, false, Values::Unlisted(Unlisted::any())))
         })
     }
 }
@@ -152,10 +155,28 @@ const CALLEES: &[Overloads] = &[
     ("replace", Some(Builtin::Replace), &[BuiltinType::Text], None),
     ("folding", None, &[NUMERIC], None),
     ("opaque", None, &[NUMERIC], None),
+    ("lenient_folding", None, &[NUMERIC], Some(&[0])),
+    ("iabs", Some(Builtin::Abs), &[BuiltinType::Integer], None),
+    ("babs", Some(Builtin::Abs), &[NUMERIC], None),
+    ("labs", Some(Builtin::Abs), &[NUMERIC], Some(&[])),
+    ("cardinality", Some(Builtin::Cardinality), &[BuiltinType::Integer], None),
+    ("twice", None, &[NUMERIC, FLOAT], None),
+    ("total", None, &[NUMERIC], None),
 ];
 
 fn parse(sql: &str) -> Expr {
     Parser::new(&PostgreSqlDialect {}).try_with_sql(sql).unwrap().parse_expr().unwrap()
+}
+
+/// The nodes `sql` answers open at under `dialect`, written back, none when
+/// it is definite.
+fn open_under<D: EvalDialect>(sql: &str, dialect: &D, options: &D::Options) -> Vec<String> {
+    let expression = parse(sql);
+    let Ok(answer) = answerability(&expression, dialect, options, &mut scope(), &Guarantees::new());
+    match answer {
+        Answerability::Definite => Vec::new(),
+        Answerability::Open(nodes) => nodes.iter().map(ToString::to_string).collect(),
+    }
 }
 
 fn answer<'expression>(
@@ -205,6 +226,18 @@ fn masses() -> Rule {
         ("mass", FLOAT, false),
         ("previous_mass", FLOAT, false),
         ("yield", NUMERIC, false),
+    ])
+}
+
+/// A reference of each type the forms below read.
+fn scope() -> Rule {
+    Rule::declared(&[
+        ("mass", FLOAT, false),
+        ("yield", NUMERIC, false),
+        ("count", BuiltinType::Integer, false),
+        ("label", BuiltinType::Text, false),
+        ("tags", BuiltinType::TextArray, false),
+        ("x", NUMERIC, true),
     ])
 }
 
@@ -272,6 +305,88 @@ fn a_nullable_reference_settles_where_its_null_is_handled() {
 fn a_callee_settles_only_where_the_context_declares_its_body_folds() {
     assert_eq!(open_at("folding(mass) > 2", &mut masses()), Vec::<String>::new());
     assert_eq!(open_at("opaque(mass) > 2", &mut masses()), ["opaque(mass)"]);
+}
+
+#[test]
+fn a_form_the_crate_cannot_vouch_for_answers_open_at_itself() {
+    for (sql, open) in [
+        ("mass ^ 2 > 1", &["mass ^ 2"][..]),
+        ("LOCALTIMESTAMP", &["LOCALTIMESTAMP"]),
+        ("localtimestamp(2)", &["localtimestamp(2)"]),
+        ("sum(mass) OVER ()", &["sum(mass) OVER ()"]),
+        ("count(*)", &["count(*)"]),
+        ("unnamed(mass) > 1", &["unnamed(mass)"]),
+        ("total(yield) > 1", &["total(yield)"]),
+        ("twice(mass) > 1", &["twice(mass)"]),
+        ("cardinality(tags) > 1", &["cardinality(tags)"]),
+        ("CAST(label AS TEXT[])", &["CAST(label AS TEXT[])"]),
+        ("mass::molecule", &["mass::molecule"]),
+        ("label::date", &["label::DATE"]),
+    ] {
+        assert_eq!(open_at(sql, &mut scope()), open, "{sql}");
+    }
+}
+
+#[test]
+fn a_builtin_settles_only_where_its_fold_reads_every_binding() {
+    for sql in ["iabs(count) > 1", "+yield > 1", "lenient_folding(yield) > 1"] {
+        assert_eq!(open_at(sql, &mut scope()), Vec::<String>::new(), "{sql}");
+    }
+    // The context evaluates the body without vouching that it folds.
+    assert_eq!(open_at("babs(yield) > 1", &mut scope()), ["babs(yield)"]);
+    // A `NULL` argument reaches a fold that reads none, or a body that raises.
+    assert_eq!(open_at("labs(x) > 1", &mut scope()), ["labs(x)"]);
+    assert_eq!(open_at("lenient_folding(x) > 1", &mut scope()), ["lenient_folding(x)"]);
+}
+
+#[test]
+fn a_branch_no_binding_reaches_leaves_the_case_settled() {
+    let sql = "CASE WHEN mass IS NOT NULL THEN mass WHEN mass > 1 THEN length(mass::text) END > 1";
+    assert_eq!(open_at(sql, &mut scope()), Vec::<String>::new());
+    let reached = "CASE WHEN mass > 1 THEN mass WHEN mass > 0 THEN length(mass::text) END > 1";
+    assert_eq!(open_at(reached, &mut scope()), ["mass::TEXT"]);
+}
+
+#[test]
+fn an_equality_to_null_settles_as_a_null_test_where_the_setting_rewrites_it() {
+    let mut options = PostgreSqlOptions::default();
+    options.transform_null_equals = true;
+    assert_eq!(open_under("x::text = NULL", &PostgreSqlDialect {}, &options), Vec::<String>::new());
+}
+
+/// A dialect that recognises PostgreSQL's named calls and vouches for no fold.
+struct Recognising;
+
+impl EvalDialect for Recognising {
+    type Options = ();
+
+    fn named_call<C: Context>(
+        &self,
+        name: &str,
+        arguments: &[Evaluation<C::Type>],
+        options: &(),
+        context: &C,
+    ) -> Option<Evaluation<C::Type>> {
+        let () = options;
+        PostgreSqlDialect {}.named_call(name, arguments, &PostgreSqlOptions::default(), context)
+    }
+}
+
+#[test]
+fn a_dialect_vouching_for_no_fold_answers_every_operator_open() {
+    for (sql, open) in [
+        ("mass + 1 > 2", "mass + 1"),
+        ("mass = 1", "mass = 1"),
+        ("label || 'a' = 'b'", "label || 'a'"),
+        ("CAST(label AS INT) = 1", "CAST(label AS INT)"),
+    ] {
+        assert_eq!(open_under(sql, &GenericDialect {}, &()), [open], "{sql}");
+    }
+    assert_eq!(
+        open_under("coalesce(yield, 1)", &PostgreSqlDialect {}, &PostgreSqlOptions::default()),
+        Vec::<String>::new()
+    );
+    assert_eq!(open_under("coalesce(yield, 1)", &Recognising, &()), ["coalesce(yield, 1)"]);
 }
 
 /// A deterministic xorshift generator.
@@ -419,6 +534,9 @@ const CALLS: &[(&str, &[Kind], Kind)] = &[
     ("mod", &[Kind::Numeric, Kind::Numeric], Kind::Numeric),
     ("folding", &[Kind::Numeric], Kind::Numeric),
     ("opaque", &[Kind::Numeric], Kind::Numeric),
+    ("lenient_folding", &[Kind::Numeric], Kind::Numeric),
+    ("labs", &[Kind::Numeric], Kind::Numeric),
+    ("iabs", &[Kind::Int], Kind::Int),
     ("length", &[Kind::Text], Kind::Int),
     ("octet_length", &[Kind::Text], Kind::Int),
     ("strpos", &[Kind::Text, Kind::Text], Kind::Int),
