@@ -104,6 +104,19 @@ fn a_zero_divisor_answers_null_for_a_null_operand() {
     }
 }
 
+/// A strict call raises with an argument that always raises, save where the
+/// planner folds it to `NULL` over a `NULL` constant argument first.
+#[test]
+fn a_call_raises_with_an_argument_that_always_raises() {
+    let context = || integers().with_callee("mod", builtin_callee(Builtin::Mod, INTEGER));
+    for sql in ["mod(x / 0, y)", "mod(x, y / 0)", "mod(x / 0, n)"] {
+        assert!(read(context(), sql).always_raises(), "{sql}");
+    }
+    let folded = read(context(), "mod(x / 0, NULL::integer)");
+    assert!(!folded.always_raises());
+    assert!(folded.may_be_null());
+}
+
 #[test]
 fn a_zero_divisor_keeps_a_nan_dividend() {
     let numbers = || {
