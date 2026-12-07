@@ -1094,23 +1094,22 @@ pub(super) fn coerce_to<C: Context>(
         (ScalarType::UnknownLiteral, _) => {
             super::fold::reinterpret_unknown(evaluation, ty, context).with_collation(collation)
         }
-        // A listed value reads as `double precision` through the cast.
-        (_, ScalarType::Float)
+        (_, ScalarType::Float | ScalarType::Other) => {
+            // A listed value reads as `double precision` through the cast.
             if scalar::is_double_precision(ty, context)
                 && let Values::Listed(listed) = evaluation.values()
                 && let fold = scalar::cast_datums(listed, |datum| {
                     scalar::cast(datum, evaluation.ty(), ty, context)
                 })
-                && !fold.undecided =>
-        {
-            Evaluation::new(
-                ty.cloned(),
-                evaluation.may_be_null() || fold.null,
-                evaluation.may_raise() || fold.raises,
-                Values::Listed(fold.values),
-            )
-        }
-        (_, ScalarType::Float | ScalarType::Other) => {
+                && !fold.undecided
+            {
+                return Evaluation::new(
+                    ty.cloned(),
+                    evaluation.may_be_null() || fold.null,
+                    evaluation.may_raise() || fold.raises,
+                    Values::Listed(fold.values),
+                );
+            }
             Evaluation::new(
                 ty.cloned(),
                 evaluation.may_be_null(),
