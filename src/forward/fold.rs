@@ -1687,10 +1687,8 @@ fn negate<D: EvalDialect, C: Context>(
             && let Some(negated) = listed
                 .iter()
                 .map(|value| {
-                    match value {
-                        PgValue::Float8(float) => Some(PgValue::Float8(-*float)),
-                        _ => None,
-                    }
+                    let float = scalar::float8(value, ty.as_ref(), state.context).ok()?;
+                    Some(PgValue::Float8(-float))
                 })
                 .collect::<Option<BTreeSet<PgValue>>>()
         {

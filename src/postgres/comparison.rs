@@ -139,17 +139,20 @@ fn float8_values<C: Context>(
         return (None, side.scalar(context) == ScalarType::Numeric);
     };
     let mut values = BTreeSet::new();
+    let mut decided = true;
     let mut raises = false;
     for datum in listed {
         match scalar::float8(datum, side.ty(), context) {
             Ok(value) => {
                 values.insert(PgValue::Float8(value));
             }
-            Err(true) => raises = true,
-            Err(false) => return (None, true),
+            Err(raising) => {
+                decided &= raising;
+                raises = true;
+            }
         }
     }
-    (Some(values), raises)
+    (decided.then_some(values), raises)
 }
 
 /// Whether the set lists a `double precision` value.

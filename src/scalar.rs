@@ -661,16 +661,25 @@ pub(crate) fn is_double_precision<C: Context>(ty: Option<&Type<C::Type>>, contex
 }
 
 /// `datum` of type `from` read as `double precision` through PostgreSQL's
-/// cast, `Err(true)` when the cast raises and `Err(false)` when it is
-/// undecided.
+/// implicit cast, `Err(true)` when the cast raises and `Err(false)` when it
+/// is undecided or `from` has no implicit cast to `double precision`.
 pub(crate) fn float8<C: Context>(
     datum: &PgValue,
     from: Option<&Type<C::Type>>,
     context: &C,
 ) -> Result<PgFloat8, bool> {
+    let implicit = matches!(
+        from.map(|ty| ty.scalar(context)),
+        Some(
+            ScalarType::Integer(_)
+                | ScalarType::Numeric
+                | ScalarType::Float
+                | ScalarType::UnknownLiteral
+        )
+    );
     match cast(datum, from, Some(&Type::Builtin(BuiltinType::DoublePrecision)), context) {
-        Cast::Folded(PgValue::Float8(value)) => Ok(value),
-        Cast::Raises => Err(true),
+        Cast::Folded(PgValue::Float8(value)) if implicit => Ok(value),
+        Cast::Raises if implicit => Err(true),
         _ => Err(false),
     }
 }

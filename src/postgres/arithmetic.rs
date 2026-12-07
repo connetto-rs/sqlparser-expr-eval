@@ -3,7 +3,7 @@
 use alloc::collections::BTreeSet;
 use core::ops::Bound;
 
-use sql_values::postgres::{BuiltinType, IntegerType, PgFloat8, PgNumeric, PgValue};
+use sql_values::postgres::{BuiltinType, Float8Error, IntegerType, PgFloat8, PgNumeric, PgValue};
 use sqlparser::ast::BinaryOperator;
 
 use crate::{
@@ -105,6 +105,14 @@ pub(crate) fn arithmetic<C: Context>(
     Evaluation::new(ty, null, arith_error, values)
 }
 
+type Float8Operation = fn(PgFloat8, PgFloat8) -> Result<PgFloat8, Float8Error>;
+const FLOAT8_OPERATIONS: [(BinaryOperator, Float8Operation); 4] = [
+    (BinaryOperator::Plus, PgFloat8::checked_add),
+    (BinaryOperator::Minus, PgFloat8::checked_sub),
+    (BinaryOperator::Multiply, PgFloat8::checked_mul),
+    (BinaryOperator::Divide, PgFloat8::checked_div),
+];
+
 /// The fold of `left op right` into the `double precision` `ty` when both
 /// operands are constants, an integer or `numeric` operand read as `double
 /// precision` first, and `None` for another type or a non-constant operand.
@@ -118,15 +126,7 @@ fn fold_float8<C: Context>(
     if !scalar::is_double_precision(ty, context) {
         return None;
     }
-    let operation = match op {
-        BinaryOperator::Plus => PgFloat8::checked_add,
-        BinaryOperator::Minus => PgFloat8::checked_sub,
-        BinaryOperator::Multiply => PgFloat8::checked_mul,
-        BinaryOperator::Divide => PgFloat8::checked_div,
-        // PostgreSQL computes `^` through the C library's `pow`, whose last
-        // bit may differ from Rust's.
-        _ => return None,
-    };
+    let (_, operation) = FLOAT8_OPERATIONS.iter().find(|(candidate, _)| candidate == op)?;
     let (Some(left_value), Some(right_value)) = (left.constant(), right.constant()) else {
         return None;
     };
@@ -140,8 +140,7 @@ fn fold_float8<C: Context>(
                 |value| Evaluation::known(PgValue::Float8(value), ty.cloned()),
             ))
         }
-        Err(true) => Some(raising()),
-        Err(false) => None,
+        Err(raises) => raises.then(raising),
     }
 }
 

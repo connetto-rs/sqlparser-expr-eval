@@ -1240,6 +1240,7 @@ fn double_precision_folds_as_postgresql_does() {
         ("sign(5)", "1", &float),
         ("sqrt(CAST(2 AS FLOAT8))", "1.4142135623730951", &float),
         ("sqrt(2)", "1.4142135623730951", &float),
+        ("sqrt('4')", "2", &float),
     ] {
         let evaluation = read(floats(), sql);
         assert_eq!(evaluation.constant().map(pg_text).as_deref(), Some(expected), "{sql}");
@@ -1262,6 +1263,8 @@ fn a_refused_double_precision_operation_always_raises() {
         "CAST(CAST('NaN' AS FLOAT8) AS INTEGER)",
         "CAST('abc' AS FLOAT8)",
         "sqrt(CAST(-1 AS FLOAT8))",
+        "sqrt('abc')",
+        "CAST(1.5 AS FLOAT8) + CAST(1e400 AS NUMERIC)",
     ] {
         let evaluation = read(floats(), sql);
         assert_eq!(evaluation.constant(), None, "{sql}");
@@ -1274,12 +1277,13 @@ fn a_refused_double_precision_operation_always_raises() {
 
 #[test]
 fn real_power_and_double_precision_text_stay_unknown() {
-    // PostgreSQL 18.7 answers `2.5`, `1.4142135623730951` and `1e+20`, which
-    // `real` rounding, the C library's last bit and the `extra_float_digits`
-    // setting keep from a fold.
+    // PostgreSQL 18.7 answers `2.5`, `1.4142135623730951`, `4` and `1e+20`,
+    // which `real` rounding, the C library's last bit and the
+    // `extra_float_digits` setting keep from a fold.
     for sql in [
         "CAST(1.5 AS REAL) + CAST(1 AS REAL)",
         "power(CAST(2 AS FLOAT8), CAST(0.5 AS FLOAT8))",
+        "CAST(2 AS FLOAT8) ^ CAST(2 AS FLOAT8)",
         "CAST(CAST(1e20 AS FLOAT8) AS TEXT)",
     ] {
         let evaluation = read(floats(), sql);
@@ -1288,19 +1292,50 @@ fn real_power_and_double_precision_text_stay_unknown() {
 }
 
 #[test]
+fn a_double_precision_builtin_refuses_calls_no_pg_proc_overload_takes() {
+    for sql in ["ceil(1, 2)", "sqrt(CAST('4' AS TEXT))"] {
+        let evaluation = read(floats(), sql);
+        assert_eq!(evaluation.constant(), None, "{sql}");
+    }
+    // PostgreSQL 18.7 answers `1.414213562373095` through the `numeric`
+    // overload, which the evaluator does not fold.
+    let numeric = builtin_callee(Builtin::Sqrt, Type::Builtin(BuiltinType::Numeric(None)));
+    assert_eq!(read(context().with_callee("sqrt", numeric), "sqrt(2.0)").constant(), None);
+}
+
+/// The `double precision` builtins with a `double precision` column `mass`
+/// and a `real` column `weight`.
+fn measured() -> Ctx {
+    let mut context = floats();
+    context.columns.extend([
+        ("mass".into(), column(Type::Builtin(BuiltinType::DoublePrecision), false)),
+        ("weight".into(), column(Type::Builtin(BuiltinType::Real), false)),
+    ]);
+    context
+}
+
+#[test]
 fn a_double_precision_builtin_of_a_column_raises_only_where_it_refuses_a_value() {
-    let measured = || {
-        let mut context = floats();
-        context
-            .columns
-            .push(("mass".into(), column(Type::Builtin(BuiltinType::DoublePrecision), false)));
-        context
-    };
     for (sql, raises) in [("abs(mass)", false), ("round(mass)", false), ("sqrt(mass)", true)] {
         let evaluation = read(measured(), sql);
         assert_eq!(evaluation.constant(), None, "{sql}");
         assert_eq!(evaluation.may_raise(), raises, "{sql}");
     }
+}
+
+#[test]
+fn a_real_column_compares_raising_only_past_the_double_precision_range() {
+    assert!(!read(measured(), "weight < 2").may_raise());
+    // PostgreSQL 18.7 refuses `1e400` as it reads it as `double precision`.
+    assert!(read(measured(), "weight < CAST(1e400 AS NUMERIC)").may_raise());
+}
+
+#[test]
+fn double_precision_members_narrow_their_column() {
+    let guarantees =
+        restrict(measured(), "mass IN (CAST(1.5 AS FLOAT8), CAST(2 AS FLOAT8))", Outcomes::TRUE);
+    assert_eq!(outcomes_under(measured(), "-mass > -3", &guarantees), Outcomes::TRUE);
+    assert_eq!(outcomes_under(measured(), "mass = 3", &guarantees), Outcomes::FALSE);
 }
 
 #[test]
@@ -2008,6 +2043,13 @@ fn a_text_array_extremum_folds_only_under_byte_order() {
     let bytes = read(context(), "GREATEST(ARRAY['a' COLLATE \"C\"], ARRAY['B' COLLATE \"C\"])");
     let a = PgValue::Array(PgArray::new(vec![Some(PgValue::Text("a".into()))]));
     assert_eq!(bytes.constant(), Some(&a));
+}
+
+#[test]
+fn a_jsonb_extremum_never_folds() {
+    // PostgreSQL 18.7 answers `1`, as `jsonb` orders a number after a string.
+    let evaluation = read(context(), r#"GREATEST(CAST('"z"' AS JSONB), CAST('1' AS JSONB))"#);
+    assert_eq!(evaluation.constant(), None);
 }
 
 #[test]
