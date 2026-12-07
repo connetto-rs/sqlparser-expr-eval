@@ -83,7 +83,7 @@ pub enum Builtin {
     Upper,
     /// `btrim(text[, text])`.
     Btrim,
-    /// `abs` over integers and numeric.
+    /// `abs` over integers, `numeric` and `double precision`.
     Abs,
     /// `concat("any", ...)`.
     Concat,
@@ -91,7 +91,11 @@ pub enum Builtin {
     ConcatWs,
     /// `string_to_array(text, text[, text])`.
     StringToArray,
-    /// `sign(numeric)`.
+    /// `ceil(double precision)`, `ceiling(double precision)`.
+    Ceil,
+    /// `floor(double precision)`.
+    Floor,
+    /// `sign(numeric)`, `sign(double precision)`.
     Sign,
     /// `mod` over two integers of one width or two `numeric`.
     Mod,
@@ -122,10 +126,12 @@ pub enum Builtin {
     StartsWith,
     /// `replace(text, text, text)`.
     Replace,
-    /// `round(numeric[, integer])`.
+    /// `round(numeric[, integer])`, `round(double precision)`.
     Round,
-    /// `trunc(numeric[, integer])`.
+    /// `trunc(numeric[, integer])`, `trunc(double precision)`.
     Trunc,
+    /// `sqrt(double precision)`.
+    Sqrt,
     /// `count`.
     Count,
 }

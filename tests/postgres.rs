@@ -12,7 +12,7 @@ use sqlparser_expr_eval::{
     NullResult, Order, Outcomes, PostgreSqlOptions, QueryEvaluation, Relation, Rows, Subject,
     TextRules, Type, Values, Volatility, evaluate, implied,
     sql_values::postgres::{
-        BuiltinType, IntervalTypmod, PgArray, PgNumeric, PgValue, TimePrecision,
+        BuiltinType, IntervalTypmod, PgArray, PgFloat8, PgNumeric, PgValue, TimePrecision,
     },
 };
 
@@ -113,13 +113,15 @@ fn a_zero_divisor_keeps_a_nan_dividend() {
         ])
     };
     let nan = PgValue::Numeric(PgNumeric::NAN);
+    let float_nan = PgValue::Float8(PgFloat8::from(f64::NAN));
     let constant = read(numbers(), "CAST('NaN' AS numeric) / 0");
     assert_eq!(constant.constant(), Some(&nan));
-    for sql in ["amount / 0", "amount % 0", "ratio / 0"] {
+    for (sql, nan) in [("amount / 0", &nan), ("amount % 0", &nan), ("ratio / 0", &float_nan)] {
         let evaluation = read(numbers(), sql);
         assert!(evaluation.may_raise(), "{sql}");
-        assert!(evaluation.may_be(&nan), "{sql}");
+        assert!(evaluation.may_be(nan), "{sql}");
         assert!(!evaluation.may_be(&PgValue::Numeric(PgNumeric::from(1_i64))), "{sql}");
+        assert!(!evaluation.may_be(&PgValue::Float8(PgFloat8::from(1.0))), "{sql}");
     }
 }
 
@@ -795,16 +797,6 @@ fn date_trunc_of_a_constant_interval_folds_as_postgresql_does() {
 }
 
 #[test]
-fn a_double_precision_sign_never_folds() {
-    // PostgreSQL resolves `sign(5)` to `double precision`, which carries
-    // no constant value.
-    let callee = builtin_callee(Builtin::Sign, Type::Builtin(BuiltinType::DoublePrecision));
-    let evaluation = read(context().with_callee("sign", callee), "sign(5)");
-    assert_eq!(evaluation.constant(), None);
-    assert!(!evaluation.may_raise());
-}
-
-#[test]
 fn a_sign_of_an_untyped_literal_stays_unknown() {
     // PostgreSQL reads the literal through `numeric`'s input function,
     // which may refuse it.
@@ -1162,17 +1154,188 @@ fn round_and_trunc_of_a_null_are_always_null() {
     }
 }
 
-#[test]
-fn a_double_precision_round_stays_unknown_and_never_raises() {
-    let evaluation = read(
-        context().with_callee(
-            "round",
-            builtin_callee(Builtin::Round, Type::Builtin(BuiltinType::DoublePrecision)),
-        ),
-        "round(5)",
+/// The `double precision` overloads of the numeric builtins as `pg_proc`
+/// declares them, with `power`, which the evaluator does not fold.
+fn floats() -> Ctx {
+    let float = || Type::Builtin(BuiltinType::DoublePrecision);
+    let power = Callee::new(
+        None,
+        NullInput::Strict,
+        NullResult::OnlyOnNullInput,
+        Volatility::Immutable,
+        CalleeKind::Normal,
+        float(),
+        false,
+        true,
+        false,
+        0,
     );
-    assert!(evaluation.constant().is_none());
-    assert!(!evaluation.may_raise());
+    context()
+        .with_callee("abs", builtin_callee(Builtin::Abs, float()))
+        .with_callee("round", builtin_callee(Builtin::Round, float()))
+        .with_callee("ceil", builtin_callee(Builtin::Ceil, float()))
+        .with_callee("ceiling", builtin_callee(Builtin::Ceil, float()))
+        .with_callee("floor", builtin_callee(Builtin::Floor, float()))
+        .with_callee("trunc", builtin_callee(Builtin::Trunc, float()))
+        .with_callee("sign", builtin_callee(Builtin::Sign, float()))
+        .with_callee("sqrt", builtin_callee(Builtin::Sqrt, float()))
+        .with_callee("power", power)
+}
+
+/// The value as PostgreSQL's `::text` prints it.
+fn pg_text(value: &PgValue) -> String {
+    match value {
+        PgValue::Boolean(truth) => truth.to_string(),
+        value => value.to_string(),
+    }
+}
+
+#[test]
+fn double_precision_folds_as_postgresql_does() {
+    let float = Type::Builtin(BuiltinType::DoublePrecision);
+    let boolean = Type::Builtin(BuiltinType::Boolean);
+    let numeric = Type::Builtin(BuiltinType::Numeric(None));
+    // Each answer and type is PostgreSQL 18.7's.
+    for (sql, expected, ty) in [
+        ("abs(CAST(12.35 AS FLOAT8) - CAST(12.30 AS FLOAT8)) < 0.1", "true", &boolean),
+        ("CAST(0.1 AS FLOAT8) + CAST(0.2 AS FLOAT8)", "0.30000000000000004", &float),
+        ("CAST(0.1 AS FLOAT8) + CAST(0.2 AS FLOAT8) = CAST(0.3 AS FLOAT8)", "false", &boolean),
+        ("CAST(0.1 AS FLOAT8) = 0.1", "true", &boolean),
+        ("CAST(0.1 AS FLOAT8) < CAST(0.1 AS NUMERIC)", "false", &boolean),
+        ("CAST(9007199254740992 AS FLOAT8) = 9007199254740993", "true", &boolean),
+        ("CAST(2.5 AS FLOAT8) = CAST(2.5 AS NUMERIC)", "true", &boolean),
+        ("CAST(1.5 AS NUMERIC) + CAST(1 AS FLOAT8)", "2.5", &float),
+        ("5 * CAST(1.5 AS FLOAT8)", "7.5", &float),
+        ("-CAST(1.5 AS FLOAT8)", "-1.5", &float),
+        ("-CAST('Infinity' AS FLOAT8)", "-Infinity", &float),
+        ("CAST('NaN' AS FLOAT8) / 0", "NaN", &float),
+        ("CAST('Infinity' AS FLOAT8) - CAST('Infinity' AS FLOAT8)", "NaN", &float),
+        ("CAST('NaN' AS FLOAT8) > CAST('Infinity' AS FLOAT8)", "true", &boolean),
+        ("CAST('NaN' AS FLOAT8) = CAST('NaN' AS FLOAT8)", "true", &boolean),
+        ("CAST('-0' AS FLOAT8) = 0", "true", &boolean),
+        ("0 * CAST(-1 AS FLOAT8)", "-0", &float),
+        ("CAST(1 AS FLOAT8) IN (1, 2.0)", "true", &boolean),
+        ("CAST(0.1 AS FLOAT8) IN (0.1, 0.2)", "true", &boolean),
+        (
+            "CAST(0.3 AS FLOAT8) BETWEEN 0.1 AND CAST(0.1 AS FLOAT8) + CAST(0.2 AS FLOAT8)",
+            "true",
+            &boolean,
+        ),
+        ("CASE WHEN true THEN CAST(1.5 AS FLOAT8) ELSE 2 END", "1.5", &float),
+        ("CASE WHEN false THEN CAST(1.5 AS FLOAT8) ELSE 2 END", "2", &float),
+        ("CAST(CAST(0.1234567890123456789 AS FLOAT8) AS NUMERIC)", "0.123456789012346", &numeric),
+        ("CAST(CAST(2.5 AS FLOAT8) AS INTEGER)", "2", &Type::Builtin(BuiltinType::Integer)),
+        ("CAST(' 1.5 ' AS FLOAT8)", "1.5", &float),
+        ("'1.5'::float8", "1.5", &float),
+        ("FLOAT8 '1.5'", "1.5", &float),
+        ("abs(CAST(-0.5 AS FLOAT8))", "0.5", &float),
+        ("round(CAST(2.5 AS FLOAT8))", "2", &float),
+        ("round(CAST(-0.5 AS FLOAT8))", "-0", &float),
+        ("round(5)", "5", &float),
+        ("pg_catalog.ceil(CAST(-0.5 AS FLOAT8))", "-0", &float),
+        ("pg_catalog.ceiling(CAST(-0.5 AS FLOAT8))", "-0", &float),
+        ("pg_catalog.floor(CAST(-0.5 AS FLOAT8))", "-1", &float),
+        ("trunc(CAST(-1.7 AS FLOAT8))", "-1", &float),
+        ("sign(CAST(-2 AS FLOAT8))", "-1", &float),
+        ("sign(5)", "1", &float),
+        ("sqrt(CAST(2 AS FLOAT8))", "1.4142135623730951", &float),
+        ("sqrt(2)", "1.4142135623730951", &float),
+        ("sqrt('4')", "2", &float),
+    ] {
+        let evaluation = read(floats(), sql);
+        assert_eq!(evaluation.constant().map(pg_text).as_deref(), Some(expected), "{sql}");
+        assert_eq!(evaluation.ty(), Some(ty), "{sql}");
+        assert!(!evaluation.may_raise(), "{sql}");
+    }
+}
+
+#[test]
+fn a_refused_double_precision_operation_always_raises() {
+    // Each refusal is PostgreSQL 18.7's.
+    for sql in [
+        "CAST(1e308 AS FLOAT8) * 10",
+        "CAST(1e-308 AS FLOAT8) * CAST(1e-308 AS FLOAT8)",
+        "CAST(1 AS FLOAT8) / 0",
+        "CAST(1 AS FLOAT8) % 2",
+        "CAST(1e400 AS NUMERIC) = CAST(1 AS FLOAT8)",
+        "-CAST(1e400 AS NUMERIC) < CAST(1 AS FLOAT8)",
+        "CAST(CAST(1e20 AS FLOAT8) AS BIGINT)",
+        "CAST(CAST('NaN' AS FLOAT8) AS INTEGER)",
+        "CAST('abc' AS FLOAT8)",
+        "sqrt(CAST(-1 AS FLOAT8))",
+        "sqrt('abc')",
+        "CAST(1.5 AS FLOAT8) + CAST(1e400 AS NUMERIC)",
+    ] {
+        let evaluation = read(floats(), sql);
+        assert_eq!(evaluation.constant(), None, "{sql}");
+        assert!(evaluation.always_raises(), "{sql}");
+    }
+    // PostgreSQL 18.7 refuses the member as it builds the list, which the
+    // reading keeps as a possible raise.
+    assert!(read(floats(), "CAST(1.5 AS FLOAT8) IN (1, CAST(1e400 AS NUMERIC))").may_raise());
+}
+
+#[test]
+fn real_power_and_double_precision_text_stay_unknown() {
+    // PostgreSQL 18.7 answers `2.5`, `1.4142135623730951`, `4` and `1e+20`,
+    // which `real` rounding, the C library's last bit and the
+    // `extra_float_digits` setting keep from a fold.
+    for sql in [
+        "CAST(1.5 AS REAL) + CAST(1 AS REAL)",
+        "power(CAST(2 AS FLOAT8), CAST(0.5 AS FLOAT8))",
+        "CAST(2 AS FLOAT8) ^ CAST(2 AS FLOAT8)",
+        "CAST(CAST(1e20 AS FLOAT8) AS TEXT)",
+    ] {
+        let evaluation = read(floats(), sql);
+        assert_eq!(evaluation.constant(), None, "{sql}");
+    }
+}
+
+#[test]
+fn a_double_precision_builtin_refuses_calls_no_pg_proc_overload_takes() {
+    for sql in ["ceil(1, 2)", "sqrt(CAST('4' AS TEXT))"] {
+        let evaluation = read(floats(), sql);
+        assert_eq!(evaluation.constant(), None, "{sql}");
+    }
+    // PostgreSQL 18.7 answers `1.414213562373095` through the `numeric`
+    // overload, which the evaluator does not fold.
+    let numeric = builtin_callee(Builtin::Sqrt, Type::Builtin(BuiltinType::Numeric(None)));
+    assert_eq!(read(context().with_callee("sqrt", numeric), "sqrt(2.0)").constant(), None);
+}
+
+/// The `double precision` builtins with a `double precision` column `mass`
+/// and a `real` column `weight`.
+fn measured() -> Ctx {
+    let mut context = floats();
+    context.columns.extend([
+        ("mass".into(), column(Type::Builtin(BuiltinType::DoublePrecision), false)),
+        ("weight".into(), column(Type::Builtin(BuiltinType::Real), false)),
+    ]);
+    context
+}
+
+#[test]
+fn a_double_precision_builtin_of_a_column_raises_only_where_it_refuses_a_value() {
+    for (sql, raises) in [("abs(mass)", false), ("round(mass)", false), ("sqrt(mass)", true)] {
+        let evaluation = read(measured(), sql);
+        assert_eq!(evaluation.constant(), None, "{sql}");
+        assert_eq!(evaluation.may_raise(), raises, "{sql}");
+    }
+}
+
+#[test]
+fn a_real_column_compares_raising_only_past_the_double_precision_range() {
+    assert!(!read(measured(), "weight < 2").may_raise());
+    // PostgreSQL 18.7 refuses `1e400` as it reads it as `double precision`.
+    assert!(read(measured(), "weight < CAST(1e400 AS NUMERIC)").may_raise());
+}
+
+#[test]
+fn double_precision_members_narrow_their_column() {
+    let guarantees =
+        restrict(measured(), "mass IN (CAST(1.5 AS FLOAT8), CAST(2 AS FLOAT8))", Outcomes::TRUE);
+    assert_eq!(outcomes_under(measured(), "-mass > -3", &guarantees), Outcomes::TRUE);
+    assert_eq!(outcomes_under(measured(), "mass = 3", &guarantees), Outcomes::FALSE);
 }
 
 #[test]
@@ -1880,6 +2043,13 @@ fn a_text_array_extremum_folds_only_under_byte_order() {
     let bytes = read(context(), "GREATEST(ARRAY['a' COLLATE \"C\"], ARRAY['B' COLLATE \"C\"])");
     let a = PgValue::Array(PgArray::new(vec![Some(PgValue::Text("a".into()))]));
     assert_eq!(bytes.constant(), Some(&a));
+}
+
+#[test]
+fn a_jsonb_extremum_never_folds() {
+    // PostgreSQL 18.7 answers `1`, as `jsonb` orders a number after a string.
+    let evaluation = read(context(), r#"GREATEST(CAST('"z"' AS JSONB), CAST('1' AS JSONB))"#);
+    assert_eq!(evaluation.constant(), None);
 }
 
 #[test]

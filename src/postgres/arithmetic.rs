@@ -3,14 +3,14 @@
 use alloc::collections::BTreeSet;
 use core::ops::Bound;
 
-use sql_values::postgres::{BuiltinType, IntegerType, PgNumeric, PgValue};
+use sql_values::postgres::{BuiltinType, Float8Error, IntegerType, PgFloat8, PgNumeric, PgValue};
 use sqlparser::ast::BinaryOperator;
 
 use crate::{
     context::Context,
     domain::{Evaluation, Interval, Unlisted, Values},
     forward::fold::{arithmetic_type, interval_contains_zero, neg_bound},
-    scalar::{ScalarType, Type},
+    scalar::{self, ScalarType, Type},
     support::{intervals_disjoint, number_bounds},
 };
 
@@ -70,15 +70,23 @@ pub(crate) fn arithmetic<C: Context>(
                 .any(|side| side.scalar(context) == ScalarType::Numeric && !side.is_always_null());
         return Evaluation::null(ty).with_error(error || widened);
     }
+    if let Some(folded) = fold_float8(left, op, right, ty.as_ref(), context) {
+        return folded;
+    }
     // A divisor that is zero whenever it is not `NULL` decides the reading
     // before the dividend's interval does.
     if matches!(op, BinaryOperator::Divide | BinaryOperator::Modulo)
         && matches!(category, ScalarType::Integer(_) | ScalarType::Numeric | ScalarType::Float)
         && is_always_zero(right.values())
     {
-        return zero_divisor(left, ty, null, error);
+        let nan = if scalar::is_double_precision(ty.as_ref(), context) {
+            PgValue::Float8(PgFloat8::from(f64::NAN))
+        } else {
+            PgValue::Numeric(PgNumeric::NAN)
+        };
+        return zero_divisor(left, ty, nan, null, error);
     }
-    // Never folded, and a float may overflow or divide by zero.
+    // A float that is not a pair of constants may overflow or divide by zero.
     if matches!(category, ScalarType::Float | ScalarType::Unknown) {
         let error = error || category == ScalarType::Float;
         return Evaluation::new(ty, null, error, Values::Unlisted(Unlisted::any()));
@@ -97,25 +105,70 @@ pub(crate) fn arithmetic<C: Context>(
     Evaluation::new(ty, null, arith_error, values)
 }
 
+type Float8Operation = fn(PgFloat8, PgFloat8) -> Result<PgFloat8, Float8Error>;
+const FLOAT8_OPERATIONS: [(BinaryOperator, Float8Operation); 4] = [
+    (BinaryOperator::Plus, PgFloat8::checked_add),
+    (BinaryOperator::Minus, PgFloat8::checked_sub),
+    (BinaryOperator::Multiply, PgFloat8::checked_mul),
+    (BinaryOperator::Divide, PgFloat8::checked_div),
+];
+
+/// The fold of `left op right` into the `double precision` `ty` when both
+/// operands are constants, an integer or `numeric` operand read as `double
+/// precision` first, and `None` for another type or a non-constant operand.
+fn fold_float8<C: Context>(
+    left: &Evaluation<C::Type>,
+    op: &BinaryOperator,
+    right: &Evaluation<C::Type>,
+    ty: Option<&Type<C::Type>>,
+    context: &C,
+) -> Option<Evaluation<C::Type>> {
+    if !scalar::is_double_precision(ty, context) {
+        return None;
+    }
+    let (_, operation) = FLOAT8_OPERATIONS.iter().find(|(candidate, _)| candidate == op)?;
+    let (Some(left_value), Some(right_value)) = (left.constant(), right.constant()) else {
+        return None;
+    };
+    let operands = scalar::float8(left_value, left.ty(), context)
+        .and_then(|left| Ok((left, scalar::float8(right_value, right.ty(), context)?)));
+    let raising = || Evaluation::raising(ty.cloned());
+    match operands {
+        Ok((left, right)) => {
+            Some(operation(left, right).map_or_else(
+                |_| raising(),
+                |value| Evaluation::known(PgValue::Float8(value), ty.cloned()),
+            ))
+        }
+        Err(raises) => raises.then(raising),
+    }
+}
+
 /// Whether every number of the set is zero, which leaves out `NaN`.
 fn is_always_zero(values: &Values) -> bool {
     number_bounds(values) == Interval::point(PgNumeric::from(0_i64))
 }
 
 /// `left / 0` or `left % 0` of type `ty`, which raises `division by zero`
-/// on a dividend that is not `NULL`, save a `NaN` one, which answers `NaN`.
+/// on a dividend that is not `NULL`, save a `NaN` one, which answers `nan`.
 fn zero_divisor<Handle: Clone + Ord + core::fmt::Debug>(
     left: &Evaluation<Handle>,
     ty: Option<Type<Handle>>,
+    nan: PgValue,
     null: bool,
     error: bool,
 ) -> Evaluation<Handle> {
-    let is_nan = |value: &PgValue| value.as_numeric().is_some_and(|number| number.is_nan());
+    let is_nan = |value: &PgValue| {
+        match value {
+            PgValue::Numeric(number) => number.is_nan(),
+            PgValue::Float8(float) => float.value().is_nan(),
+            _ => false,
+        }
+    };
     let divides = match left.values() {
         Values::Listed(listed) => !listed.iter().all(is_nan),
         Values::Unlisted(_) => true,
     };
-    let nan = PgValue::Numeric(PgNumeric::NAN);
     let values =
         if left.may_be(&nan) { Values::Listed(BTreeSet::from([nan])) } else { Values::none() };
     Evaluation::new(ty, null, error || divides, values)
@@ -674,9 +727,10 @@ mod tests {
         assert!(result.may_raise());
     }
 
-    /// Float pairs are never folded, and may overflow or divide by zero.
+    /// Float operands that are not both constants stay unknown, and may
+    /// overflow or divide by zero.
     #[test]
-    fn float_pairs_are_never_folded() {
+    fn float_pairs_of_columns_stay_unknown() {
         let float = Evaluation::new(
             Some(Type::Builtin(BuiltinType::DoublePrecision)),
             false,
@@ -1551,7 +1605,10 @@ mod tests {
     #[test]
     fn a_zero_divisor_raises_unless_the_dividend_is_nan() {
         let float = |values: &[&str]| {
-            let values = values.iter().map(|text| PgValue::Numeric(number(text))).collect();
+            let values = values
+                .iter()
+                .map(|text| PgValue::Float8(PgFloat8::parse(text).expect("a double")))
+                .collect();
             Evaluation::new(
                 Some(Type::Builtin(BuiltinType::DoublePrecision)),
                 false,
@@ -1560,7 +1617,7 @@ mod tests {
             )
         };
         let zero = known_int(0, IntegerType::Integer);
-        let nan = PgValue::Numeric(PgNumeric::NAN);
+        let nan = PgValue::Float8(PgFloat8::from(f64::NAN));
         let result = arithmetic(
             &float(&["1.5", "2.5"]),
             &BinaryOperator::Divide,
