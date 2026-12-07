@@ -23,7 +23,7 @@ use crate::{
     context::{Builtin, Callee},
     dialect::{EvalDialect, LengthUnit, single_plain_argument},
     domain::{Evaluation, Values},
-    scalar::{ScalarType, TextRules},
+    scalar::{self, ScalarType, TextRules},
     support,
 };
 
@@ -247,6 +247,165 @@ impl EvalDialect for PostgreSqlDialect {
         let _ = options;
         true
     }
+
+    fn arithmetic_settles<C: Context>(
+        &self,
+        left: &Evaluation<C::Type>,
+        op: &BinaryOperator,
+        right: &Evaluation<C::Type>,
+        options: &PostgreSqlOptions,
+        context: &C,
+    ) -> bool {
+        let _ = options;
+        // `double precision` has no `%`, which then raises whatever the values.
+        let operator = matches!(
+            op,
+            BinaryOperator::Plus
+                | BinaryOperator::Minus
+                | BinaryOperator::Multiply
+                | BinaryOperator::Divide
+        ) || (*op == BinaryOperator::Modulo
+            && exact_number(left, context)
+            && exact_number(right, context));
+        operator && folded_number(left, context) && folded_number(right, context)
+    }
+
+    fn comparison_settles<C: Context>(
+        &self,
+        left: &Evaluation<C::Type>,
+        op: &BinaryOperator,
+        right: &Evaluation<C::Type>,
+        options: &PostgreSqlOptions,
+        context: &C,
+    ) -> bool {
+        let _ = options;
+        let equality = matches!(op, BinaryOperator::Eq | BinaryOperator::NotEq);
+        let ordering = matches!(
+            op,
+            BinaryOperator::Lt | BinaryOperator::LtEq | BinaryOperator::Gt | BinaryOperator::GtEq
+        );
+        // Text folds under a collation deciding `=` by identity, and orders
+        // only by byte.
+        let text = |rules: Option<TextRules>| {
+            rules.is_some_and(|rules| {
+                rules.identity_equality && (equality || (ordering && rules.byte_order))
+            })
+        };
+        (equality || ordering)
+            && match (left.scalar(context), right.scalar(context)) {
+                _ if folded_number(left, context) && folded_number(right, context) => true,
+                (ScalarType::Boolean, ScalarType::Boolean) => equality,
+                (ScalarType::Text(left_rules), ScalarType::Text(right_rules)) => {
+                    text(TextRules::resolved(left_rules, right_rules))
+                }
+                (ScalarType::Text(rules), ScalarType::UnknownLiteral)
+                | (ScalarType::UnknownLiteral, ScalarType::Text(rules)) => text(Some(rules)),
+                _ => false,
+            }
+    }
+
+    fn concat_settles<C: Context>(
+        &self,
+        left: &Evaluation<C::Type>,
+        right: &Evaluation<C::Type>,
+        options: &PostgreSqlOptions,
+        context: &C,
+    ) -> bool {
+        let _ = options;
+        let text = |side: &Evaluation<C::Type>| {
+            matches!(side.scalar(context), ScalarType::Text(_) | ScalarType::UnknownLiteral)
+        };
+        // A `double precision` prints through `extra_float_digits`.
+        let printed = |side: &Evaluation<C::Type>| {
+            text(side)
+                || matches!(
+                    side.scalar(context),
+                    ScalarType::Integer(_) | ScalarType::Numeric | ScalarType::Boolean
+                )
+        };
+        (text(left) || text(right)) && printed(left) && printed(right)
+    }
+
+    fn cast_settles<C: Context>(
+        &self,
+        source: &Evaluation<C::Type>,
+        kind: &CastKind,
+        data_type: &DataType,
+        to: Option<&Type<C::Type>>,
+        options: &PostgreSqlOptions,
+        context: &C,
+    ) -> bool {
+        let _ = options;
+        if !matches!(kind, CastKind::Cast | CastKind::DoubleColon)
+            || matches!(data_type, DataType::Array(_))
+        {
+            return false;
+        }
+        let Some(Type::Builtin(target)) = to else {
+            return false;
+        };
+        let source_scalar = source.scalar(context);
+        let text = matches!(source_scalar, ScalarType::Text(_) | ScalarType::UnknownLiteral);
+        match target {
+            // The fold leaves a `NaN` under a precision unread.
+            BuiltinType::Numeric(Some(_)) => matches!(source_scalar, ScalarType::Integer(_)),
+            BuiltinType::Smallint
+            | BuiltinType::Integer
+            | BuiltinType::Bigint
+            | BuiltinType::Numeric(None)
+            | BuiltinType::DoublePrecision => text || folded_number(source, context),
+            // A `double precision` prints through `extra_float_digits`.
+            BuiltinType::Text | BuiltinType::Varchar(_) => {
+                text || matches!(
+                    source_scalar,
+                    ScalarType::Integer(_) | ScalarType::Numeric | ScalarType::Boolean
+                )
+            }
+            BuiltinType::Boolean => text || source_scalar == ScalarType::Boolean,
+            _ => false,
+        }
+    }
+
+    fn named_call_settles<C: Context>(
+        &self,
+        name: &str,
+        arguments: &[Evaluation<C::Type>],
+        options: &PostgreSqlOptions,
+        context: &C,
+    ) -> bool {
+        // The arguments keep their values only when none is read as another
+        // type, as an integer is read as `double precision` beside one, and
+        // one types the untyped literals.
+        let alike = |class: &dyn Fn(&Evaluation<C::Type>) -> bool| {
+            let untyped = |argument: &Evaluation<C::Type>| {
+                argument.scalar(context) == ScalarType::UnknownLiteral
+            };
+            !arguments.iter().all(untyped)
+                && arguments.iter().all(|argument| untyped(argument) || class(argument))
+        };
+        let numbers = alike(&|argument| exact_number(argument, context))
+            || alike(&|argument| scalar::is_double_precision(argument.ty(), context));
+        let scalars = numbers
+            || alike(&|argument| argument.scalar(context) == ScalarType::Boolean)
+            || alike(&|argument| argument.scalar(context).is_text());
+        match name {
+            // Over arguments all `NULL` no argument is the first non-`NULL`.
+            "coalesce" => arguments.iter().any(|argument| !argument.may_be_null()) && scalars,
+            "nullif" => {
+                scalars
+                    && matches!(arguments, [left, right]
+                        if self.comparison_settles(left, &BinaryOperator::Eq, right, options, context))
+            }
+            "greatest" | "least" => {
+                numbers
+                    || (!arguments.is_empty()
+                        && arguments.iter().all(|argument| {
+                            matches!(argument.scalar(context), ScalarType::Text(rules) if rules.byte_order)
+                        }))
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The text `||` reads a value as, which for a `boolean` is its text cast.
@@ -255,6 +414,17 @@ fn concat_text(value: &PgValue) -> Option<alloc::string::String> {
         PgValue::Boolean(flag) => Some(if *flag { "true" } else { "false" }.into()),
         _ => value.output().map(|output| format!("{output}")),
     }
+}
+
+/// Whether `evaluation` holds an integer or a `numeric`.
+fn exact_number<C: Context>(evaluation: &Evaluation<C::Type>, context: &C) -> bool {
+    matches!(evaluation.scalar(context), ScalarType::Integer(_) | ScalarType::Numeric)
+}
+
+/// Whether `evaluation` holds a number whose every value the folds read,
+/// which leaves out `real`.
+fn folded_number<C: Context>(evaluation: &Evaluation<C::Type>, context: &C) -> bool {
+    exact_number(evaluation, context) || scalar::is_double_precision(evaluation.ty(), context)
 }
 
 #[cfg(test)]

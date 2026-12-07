@@ -965,6 +965,7 @@ mod tests {
             error: false,
             inlinable: false,
             token: 0,
+            body_folds: false,
         }
     }
 

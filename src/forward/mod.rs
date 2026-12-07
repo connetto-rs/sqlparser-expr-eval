@@ -1,5 +1,6 @@
 //! The forward pass: what an expression evaluates to over every row.
 
+mod answerability;
 mod arrays;
 mod cache;
 mod chain;
@@ -13,6 +14,7 @@ mod resolved;
 use alloc::vec::Vec;
 use core::cell::Cell;
 
+pub use answerability::{Answerability, answerability};
 pub(super) use cache::ReadCache;
 pub use chain::ChainReadings;
 pub use facts::{EvaluationSettings, ExpressionFacts, NodeFacts, OccurrenceFacts, TermFacts};

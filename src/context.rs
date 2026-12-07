@@ -137,6 +137,7 @@ pub enum Builtin {
 }
 
 /// One function a call may reach.
+#[expect(clippy::struct_excessive_bools, reason = "each flag is an independent catalog property")]
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Callee<Handle = core::convert::Infallible> {
@@ -164,6 +165,9 @@ pub struct Callee<Handle = core::convert::Infallible> {
     pub inlinable: bool,
     /// A token the context reads back in [`Context::evaluate_body`].
     pub token: usize,
+    /// Whether [`Context::evaluate_body`] answers one value, `NULL` or a raise
+    /// whenever every argument is one value or `NULL`.
+    pub body_folds: bool,
 }
 
 impl<Handle> Callee<Handle> {
@@ -196,7 +200,15 @@ impl<Handle> Callee<Handle> {
             error,
             inlinable,
             token,
+            body_folds: false,
         }
+    }
+
+    /// The callee with `body_folds` declared.
+    #[must_use]
+    pub fn with_body_folds(mut self, body_folds: bool) -> Self {
+        self.body_folds = body_folds;
+        self
     }
 
     /// Whether a call writing `arity` arguments may return `NULL` while
@@ -754,6 +766,7 @@ mod tests {
                 error: false,
                 inlinable: false,
                 token: 0,
+                body_folds: false,
             }]))
         }
     }
