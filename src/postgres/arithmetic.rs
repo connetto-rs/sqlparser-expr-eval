@@ -3,7 +3,10 @@
 use alloc::collections::BTreeSet;
 use core::ops::Bound;
 
-use sql_values::postgres::{BuiltinType, Float8Error, IntegerType, PgFloat8, PgNumeric, PgValue};
+use sql_values::postgres::{
+    BuiltinType, Float8Error, IntegerType, IntervalTypmod, PgFloat8, PgInterval, PgNumeric,
+    PgTimeZone, PgTimestamp, PgValue,
+};
 use sqlparser::ast::BinaryOperator;
 
 use crate::{
@@ -25,6 +28,9 @@ pub(crate) fn arithmetic<C: Context>(
     let error = left.may_raise() || right.may_raise();
     let null = left.may_be_null() || right.may_be_null();
     if let Some(result) = date_days(left, right, op, null, error, context) {
+        return result;
+    }
+    if let Some(result) = datetime_arithmetic(left, op, right, null, error, context) {
         return result;
     }
     // An untyped `NULL` reads as the type of a number on the other side.
@@ -50,15 +56,6 @@ pub(crate) fn arithmetic<C: Context>(
         }
         // For a type the reading does not model an operator may exist or not.
         return Evaluation::new(None, null, true, Values::Unlisted(Unlisted::any()));
-    }
-    // A `date` and a `timestamp` subtract into an `interval`, which the
-    // reading leaves open and which raises past the `interval` range, or for
-    // a date past the `timestamp` range.
-    let temporal = |ty: &ScalarType| matches!(ty, ScalarType::Date | ScalarType::Timestamp);
-    if temporal(&left.scalar(context)) && temporal(&right.scalar(context)) {
-        let interval =
-            Type::Builtin(BuiltinType::Interval(sql_values::postgres::IntervalTypmod::UNMODIFIED));
-        return Evaluation::new(interval, null, true, Values::Unlisted(Unlisted::any()));
     }
     // The operator is strict, so a `NULL` operand answers `NULL` without a
     // raise, save the widening of a `numeric` side to `double precision`
@@ -193,17 +190,14 @@ fn modelled(ty: &ScalarType) -> bool {
 
 /// Whether PostgreSQL has the arithmetic operator `op` for the pair of
 /// types. Every number pair has the four operations and `%` save for
-/// `double precision`, and a `date` and a `timestamp` subtract into an
-/// `interval`. The `date` and `integer` pairs a `date_days` reading covers
-/// are handled before this question is asked.
+/// `double precision`. The `date` and `timestamp` pairs `date_days` and
+/// `datetime_arithmetic` read are handled before this question is asked.
 fn arithmetic_has_operator(left: &ScalarType, op: &BinaryOperator, right: &ScalarType) -> bool {
     let numeric = |ty: &ScalarType| ty.is_number() || *ty == ScalarType::Float;
-    let temporal = |ty: &ScalarType| matches!(ty, ScalarType::Date | ScalarType::Timestamp);
-    if numeric(left) && numeric(right) {
-        return *op != BinaryOperator::Modulo
-            || (*left != ScalarType::Float && *right != ScalarType::Float);
-    }
-    temporal(left) && temporal(right) && *op == BinaryOperator::Minus
+    numeric(left)
+        && numeric(right)
+        && (*op != BinaryOperator::Modulo
+            || (*left != ScalarType::Float && *right != ScalarType::Float))
 }
 
 /// The day counts of every `left - right` pair of listed dates, with whether
@@ -316,6 +310,151 @@ fn date_days<C: Context>(
     }
     let values = if misfitted { Values::Unlisted(Unlisted::any()) } else { Values::Listed(values) };
     Some(Evaluation::new(Type::Builtin(BuiltinType::Date), null, raises, values))
+}
+
+/// The operand kinds of PostgreSQL's datetime and `interval` operators.
+#[derive(Clone, Copy)]
+enum Datetime {
+    Date,
+    Timestamp,
+    TimestampTz,
+    Interval,
+}
+
+impl Datetime {
+    /// The kind of the type of `side`, read through its domains.
+    fn of<C: Context>(side: &Evaluation<C::Type>, context: &C) -> Option<Self> {
+        match side.ty()?.base(context).builtin()? {
+            BuiltinType::Date => Some(Self::Date),
+            BuiltinType::Timestamp(_) => Some(Self::Timestamp),
+            BuiltinType::TimestampTz(_) => Some(Self::TimestampTz),
+            BuiltinType::Interval(_) => Some(Self::Interval),
+            _ => None,
+        }
+    }
+
+    /// The type of PostgreSQL's operator `left op right`, `None` where it
+    /// has none and for the `date - date` that counts days. A `date` meeting
+    /// a `timestamp` reads as one, and a `date` or `timestamp` meeting a
+    /// `timestamptz` reads as a `timestamptz`.
+    fn result(left: Self, op: &BinaryOperator, right: Self) -> Option<BuiltinType> {
+        use Datetime::{Date, Interval, Timestamp, TimestampTz};
+        Some(match (left, op, right) {
+            (Date, BinaryOperator::Minus, Date) => return None,
+            (
+                Date | Timestamp | TimestampTz,
+                BinaryOperator::Minus,
+                Date | Timestamp | TimestampTz,
+            ) => BuiltinType::Interval(IntervalTypmod::UNMODIFIED),
+            (Date | Timestamp, BinaryOperator::Plus | BinaryOperator::Minus, Interval)
+            | (Interval, BinaryOperator::Plus, Date | Timestamp) => BuiltinType::Timestamp(None),
+            (TimestampTz, BinaryOperator::Plus | BinaryOperator::Minus, Interval)
+            | (Interval, BinaryOperator::Plus, TimestampTz) => BuiltinType::TimestampTz(None),
+            _ => return None,
+        })
+    }
+}
+
+/// The difference of two datetimes and the shift of one by an `interval`,
+/// folded over every pair of listed values, `None` for another pair of
+/// types.
+fn datetime_arithmetic<C: Context>(
+    left: &Evaluation<C::Type>,
+    op: &BinaryOperator,
+    right: &Evaluation<C::Type>,
+    null: bool,
+    error: bool,
+    context: &C,
+) -> Option<Evaluation<C::Type>> {
+    let result = Datetime::result(Datetime::of(left, context)?, op, Datetime::of(right, context)?)?;
+    let ty = Type::Builtin(result);
+    // The operators are strict.
+    if left.is_always_null() || right.is_always_null() {
+        return Some(Evaluation::null(ty).with_error(error));
+    }
+    // An infinity, a value near the end of the range or a shift through the
+    // session `TimeZone` may raise.
+    let open = |ty| Some(Evaluation::new(ty, null, true, Values::Unlisted(Unlisted::any())));
+    let (Values::Listed(lefts), Values::Listed(rights)) = (left.values(), right.values()) else {
+        return open(ty);
+    };
+    // A shift of a `timestamptz` by an `interval` without months or days
+    // reads every zone alike.
+    let zone = matches!(result, BuiltinType::TimestampTz(_))
+        .then(|| PgTimeZone::parse("GMT").ok())
+        .flatten();
+    let mut values = BTreeSet::new();
+    let mut raises = error;
+    for left in lefts {
+        for right in rights {
+            match fold_datetime(left, op, right, zone.as_ref()) {
+                Ok(value) => {
+                    values.insert(value);
+                }
+                Err(true) => raises = true,
+                Err(false) => return open(ty),
+            }
+        }
+    }
+    Some(Evaluation::new(ty, null, raises, Values::Listed(values)))
+}
+
+/// The fold of `left op right` over two datetimes or a datetime and an
+/// `interval`, `Err(true)` when it raises and `Err(false)` when it reads the
+/// session `TimeZone`, which a `timestamptz` shift by months or days and a
+/// `timestamptz` meeting another datetime type do. `zone` stands for any
+/// zone.
+fn fold_datetime(
+    left: &PgValue,
+    op: &BinaryOperator,
+    right: &PgValue,
+    zone: Option<&PgTimeZone>,
+) -> Result<PgValue, bool> {
+    // A date past the `timestamp` range raises.
+    let timestamp = |datetime: &PgValue| datetime.as_timestamp().ok_or(true);
+    let difference = |later: PgTimestamp, earlier: PgTimestamp| {
+        PgInterval::timestamp_difference(later, earlier).map(PgValue::Interval).map_err(|_| true)
+    };
+    let shifted = |at: Result<PgTimestamp, _>| at.map(PgValue::Timestamp).map_err(|_| true);
+    let any_zone = |shift: &PgInterval| {
+        zone.filter(|_| !shift.is_finite() || (shift.months == 0 && shift.days == 0)).ok_or(false)
+    };
+    let instant = |at: Result<_, _>| at.map(PgValue::TimestampTz).map_err(|_| true);
+    match (left, op, right) {
+        (
+            PgValue::Date(_) | PgValue::Timestamp(_),
+            BinaryOperator::Minus,
+            PgValue::Date(_) | PgValue::Timestamp(_),
+        ) => difference(timestamp(left)?, timestamp(right)?),
+        (PgValue::TimestampTz(later), BinaryOperator::Minus, PgValue::TimestampTz(earlier)) => {
+            PgInterval::timestamptz_difference(*later, *earlier)
+                .map(PgValue::Interval)
+                .map_err(|_| true)
+        }
+        (
+            at @ (PgValue::Date(_) | PgValue::Timestamp(_)),
+            BinaryOperator::Plus,
+            PgValue::Interval(shift),
+        )
+        | (
+            PgValue::Interval(shift),
+            BinaryOperator::Plus,
+            at @ (PgValue::Date(_) | PgValue::Timestamp(_)),
+        ) => shifted(shift.add_to_timestamp(timestamp(at)?)),
+        (
+            at @ (PgValue::Date(_) | PgValue::Timestamp(_)),
+            BinaryOperator::Minus,
+            PgValue::Interval(shift),
+        ) => shifted(shift.subtract_from_timestamp(timestamp(at)?)),
+        (PgValue::TimestampTz(at), BinaryOperator::Plus, PgValue::Interval(shift))
+        | (PgValue::Interval(shift), BinaryOperator::Plus, PgValue::TimestampTz(at)) => {
+            instant(shift.add_to_timestamptz(*at, any_zone(shift)?))
+        }
+        (PgValue::TimestampTz(at), BinaryOperator::Minus, PgValue::Interval(shift)) => {
+            instant(shift.subtract_from_timestamptz(*at, any_zone(shift)?))
+        }
+        _ => Err(false),
+    }
 }
 
 /// The fold of a constant arithmetic operation, `Err(true)` when it raises.
@@ -900,8 +1039,8 @@ mod tests {
     }
 
     /// Two `timestamp`s, or a `date` and a `timestamp`, subtract into an
-    /// `interval`, which the reading leaves open, and which raises past the
-    /// `interval` range or for a date past the `timestamp` range.
+    /// `interval`, which an unlisted `timestamp` leaves open, and which may
+    /// raise for an infinity or past the `interval` range.
     #[test]
     fn timestamps_subtract_into_an_interval() {
         let timestamp = Evaluation::new(

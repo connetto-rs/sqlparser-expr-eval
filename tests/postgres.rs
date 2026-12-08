@@ -2610,3 +2610,101 @@ fn extract_of_a_non_numeric_result_never_folds_to_a_value() {
     assert!(evaluation.may_raise());
     assert!(evaluation.constant().is_none());
 }
+
+/// The text `sql` folds to, `"NULL"` when it is always `NULL` and `"ERROR"`
+/// when it always raises, or `None` when no constant answers.
+fn folded(sql: &str) -> Option<String> {
+    let evaluation = read(context(), sql);
+    if evaluation.is_always_null() {
+        return Some("NULL".into());
+    }
+    if evaluation.always_raises() {
+        return Some("ERROR".into());
+    }
+    evaluation.constant().map(ToString::to_string)
+}
+
+#[test]
+fn datetime_and_interval_arithmetic_of_constants_folds_as_postgresql_does() {
+    for (sql, expected) in [
+        ("TIMESTAMPTZ '2026-12-08 10:40:00+00' - TIMESTAMPTZ '2026-12-08 10:00:00+00'", "00:40:00"),
+        (
+            "TIMESTAMPTZ '2026-12-08 10:00:00+02' - TIMESTAMPTZ '2026-12-08 10:00:00+00'",
+            "-02:00:00",
+        ),
+        ("TIMESTAMP '2024-03-01 06:00' - TIMESTAMP '2024-02-28 12:00'", "1 day 18:00:00"),
+        ("DATE '2024-03-01' - TIMESTAMP '2024-02-28 12:00'", "1 day 12:00:00"),
+        ("TIMESTAMP '2024-02-28 12:00' - DATE '2024-03-01'", "-1 days -12:00:00"),
+        ("TIMESTAMP 'infinity' - TIMESTAMP '2020-01-01'", "infinity"),
+        ("TIMESTAMPTZ '2020-01-01 00:00+00' - TIMESTAMPTZ 'infinity'", "-infinity"),
+        ("TIMESTAMP 'infinity' - TIMESTAMP 'infinity'", "ERROR"),
+        ("TIMESTAMP '2024-01-31 10:00' + INTERVAL '1 month'", "2024-02-29 10:00:00"),
+        ("INTERVAL '1 day' + TIMESTAMP '2024-02-28 23:00'", "2024-02-29 23:00:00"),
+        ("TIMESTAMP '2024-03-01 00:30' - INTERVAL '1 hour'", "2024-02-29 23:30:00"),
+        ("DATE '2024-02-28' + INTERVAL '1 day 1 hour'", "2024-02-29 01:00:00"),
+        ("INTERVAL '1 hour' + DATE '2024-02-28'", "2024-02-28 01:00:00"),
+        ("DATE '2024-03-01' - INTERVAL '1 hour'", "2024-02-29 23:00:00"),
+        ("TIMESTAMP '294276-12-31 23:59:59' + INTERVAL '1 day'", "ERROR"),
+        ("TIMESTAMP 'infinity' + INTERVAL '-infinity'", "ERROR"),
+        ("TIMESTAMPTZ '2026-12-08 10:00:00+00' + INTERVAL '30 minutes'", "2026-12-08 10:30:00+00"),
+        ("INTERVAL '90 seconds' + TIMESTAMPTZ '2026-12-08 10:00:00+00'", "2026-12-08 10:01:30+00"),
+        ("TIMESTAMPTZ '2026-12-08 10:00:00+00' - INTERVAL '48 hours'", "2026-12-06 10:00:00+00"),
+        ("TIMESTAMPTZ '2026-12-08 10:00:00+00' + INTERVAL 'infinity'", "infinity"),
+        ("CAST(NULL AS timestamptz) - TIMESTAMPTZ '2026-12-08 10:00:00+00'", "NULL"),
+        ("TIMESTAMP '2026-12-08 10:00' + CAST(NULL AS interval)", "NULL"),
+    ] {
+        assert_eq!(folded(sql).as_deref(), Some(expected), "{sql}");
+    }
+}
+
+#[test]
+fn datetime_arithmetic_reading_the_session_time_zone_stays_unknown() {
+    // A month or a day added to a `timestamptz`, and a `timestamptz` meeting
+    // a `timestamp` or a `date`, read the session `TimeZone`.
+    let interval = Type::Builtin(BuiltinType::Interval(IntervalTypmod::UNMODIFIED));
+    let instant = Type::Builtin(BuiltinType::TimestampTz(None));
+    for (sql, ty) in [
+        ("TIMESTAMPTZ '2026-12-08 10:00:00+00' + INTERVAL '1 day'", &instant),
+        ("INTERVAL '1 month' + TIMESTAMPTZ '2026-12-08 10:00:00+00'", &instant),
+        ("TIMESTAMPTZ '2026-12-08 10:00:00+00' - INTERVAL '1 day'", &instant),
+        ("TIMESTAMP '2026-12-08 10:00' - TIMESTAMPTZ '2026-12-08 10:00:00+00'", &interval),
+        ("TIMESTAMPTZ '2026-12-08 10:00:00+00' - DATE '2026-12-08'", &interval),
+    ] {
+        let evaluation = read(context(), sql);
+        assert_eq!(evaluation.ty(), Some(ty), "{sql}");
+        assert!(evaluation.constant().is_none(), "{sql}");
+        assert!(evaluation.may_raise(), "{sql}");
+    }
+}
+
+#[test]
+fn elapsed_time_between_bound_instants_settles() {
+    for (now, elapsed) in [("10:40", true), ("10:20", false)] {
+        let mut bound = Ctx::with_columns(vec![
+            ("excised_at".into(), read(context(), "TIMESTAMPTZ '2026-12-08 10:00:00+00'")),
+            ("now_at".into(), read(context(), &format!("TIMESTAMPTZ '2026-12-08 {now}:00+00'"))),
+        ])
+        .with_callee(
+            "extract",
+            builtin_callee(Builtin::Extract, Type::Builtin(BuiltinType::Numeric(None))),
+        );
+        for sql in [
+            "now_at - excised_at > INTERVAL '30 minutes'",
+            "now_at > excised_at + INTERVAL '30 minutes'",
+            "now_at - INTERVAL '30 minutes' > excised_at",
+            "extract(epoch from (now_at - excised_at)) > 1800",
+        ] {
+            let evaluation = evaluate(
+                &parse(sql),
+                &PostgreSqlDialect {},
+                &PostgreSqlOptions::default(),
+                &mut bound,
+                &Guarantees::new(),
+            )
+            .expect("the context resolves");
+            assert_eq!(evaluation.constant(), Some(&PgValue::Boolean(elapsed)), "{sql}");
+            assert!(!evaluation.may_raise(), "{sql}");
+            assert!(!evaluation.may_be_null(), "{sql}");
+        }
+    }
+}
