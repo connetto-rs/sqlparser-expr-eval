@@ -340,12 +340,10 @@ impl Datetime {
     fn result(left: Self, op: &BinaryOperator, right: Self) -> Option<BuiltinType> {
         use Datetime::{Date, Interval, Timestamp, TimestampTz};
         Some(match (left, op, right) {
-            (Date, BinaryOperator::Minus, Date) => return None,
-            (
-                Date | Timestamp | TimestampTz,
-                BinaryOperator::Minus,
-                Date | Timestamp | TimestampTz,
-            ) => BuiltinType::Interval(IntervalTypmod::UNMODIFIED),
+            (Date, BinaryOperator::Minus, Timestamp | TimestampTz)
+            | (Timestamp | TimestampTz, BinaryOperator::Minus, Date | Timestamp | TimestampTz) => {
+                BuiltinType::Interval(IntervalTypmod::UNMODIFIED)
+            }
             (Date | Timestamp, BinaryOperator::Plus | BinaryOperator::Minus, Interval)
             | (Interval, BinaryOperator::Plus, Date | Timestamp) => BuiltinType::Timestamp(None),
             (TimestampTz, BinaryOperator::Plus | BinaryOperator::Minus, Interval)
