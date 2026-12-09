@@ -2539,6 +2539,15 @@ mod tests {
         );
     }
 
+    /// `ceil` of a context declaring another result is `None`.
+    #[test]
+    fn ceil_of_another_return_is_none() {
+        assert!(
+            super::fold_whole(Builtin::Ceil, &[num("2.1")], Some(int4()), &ColumnContext::new())
+                .is_none()
+        );
+    }
+
     /// `ceil` of an integer column is `None`, as an integer never carries
     /// past the range.
     #[test]
