@@ -368,14 +368,17 @@ pub(crate) fn builtin_settles<C: Context>(
                                 == Some(argument.scalar(context))))
             }
         }
-        (Builtin::Ceil | Builtin::Floor | Builtin::Sqrt, [argument]) => float && number(argument),
-        (Builtin::Sign | Builtin::Round | Builtin::Trunc, [argument]) => {
+        (
+            Builtin::Ceil | Builtin::Floor | Builtin::Sign | Builtin::Round | Builtin::Trunc,
+            [argument],
+        ) => {
             if float {
                 number(argument)
             } else {
                 numeric && exact(argument)
             }
         }
+        (Builtin::Sqrt, [argument]) => float && number(argument),
         (Builtin::Round | Builtin::Trunc, [value, scale]) => {
             numeric && exact(value) && count(scale)
         }
