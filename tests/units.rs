@@ -3,13 +3,15 @@
 //! each reference and a small unit algebra.
 
 use sqlparser::{
-    ast::{BinaryOperator, Expr, Function},
+    ast::{BinaryOperator, Expr, Function, InTarget, UnaryOperator, Value, ValueWithSpan},
     dialect::{Dialect, PostgreSqlDialect, SQLiteDialect},
     parser::{Parser, ParserError},
 };
 use sqlparser_expr_eval::{
-    Builtin, Callee, Context, EvalDialect, Measure, OperatorCoercions, OperatorDescription,
-    PostgreSqlOptions, Resolved, Type, UnitAlgebra, UnitFact, UnitRefusal, Units, infer_units,
+    ArrayCoercions, Builtin, CallCoercions, CallResolution, Callee, Coercion, Context, EvalDialect,
+    Measure, MembershipCoercions, MembershipElement, OperatorCoercions, OperatorDescription,
+    PostgreSqlOptions, RangeCoercions, Resolved, Type, UnitAlgebra, UnitFact, UnitRefusal, Units,
+    infer_units,
     sql_values::postgres::{BuiltinType, IntervalTypmod},
 };
 
@@ -234,22 +236,17 @@ const COLUMNS: &[(&str, BuiltinType, Option<&str>)] = &[
 /// A scope of [`COLUMNS`] with the functions a rule may call.
 struct Lab {
     columns: Ctx,
+    functions: Vec<(&'static str, Callee<String>)>,
     units: Vec<(String, Measure<Unit, String>)>,
-    /// Whether `+` resolves to a catalog operator and the comparisons to the
-    /// built-in ones.
+    /// Whether operators, ranges, lists, `CASE` arms and calls resolve
+    /// through the catalog this context models.
     catalog: bool,
 }
 
 impl Lab {
     fn new(catalog: bool) -> Self {
         let numeric = || Type::Builtin(NUMERIC);
-        let mut columns = Ctx::with_columns(
-            COLUMNS
-                .iter()
-                .map(|(name, ty, _)| ((*name).to_string(), column(Type::Builtin(*ty), true)))
-                .collect(),
-        );
-        for (name, builtin) in [
+        let mut functions: Vec<(&'static str, Callee<String>)> = [
             ("round", Builtin::Round),
             ("trunc", Builtin::Trunc),
             ("abs", Builtin::Abs),
@@ -261,26 +258,46 @@ impl Lab {
             ("sqrt", Builtin::Sqrt),
             ("count", Builtin::Count),
             ("length", Builtin::Length),
-        ] {
-            columns = columns.with_callee(name, builtin_callee(builtin, numeric()));
-        }
+            ("date_part", Builtin::Extract),
+        ]
+        .into_iter()
+        .map(|(name, builtin)| (name, builtin_callee(builtin, numeric())))
+        .collect();
         let mut opaque = builtin_callee(Builtin::Abs, numeric());
         opaque.builtin = None;
-        columns =
-            columns.with_callee("ucum_convert", opaque.clone()).with_callee("mystery", opaque);
+        functions.push(("ucum_convert", opaque.clone()));
+        functions.push(("mystery", opaque));
+        let mut columns = Ctx::with_columns(
+            COLUMNS
+                .iter()
+                .map(|(name, ty, _)| ((*name).to_string(), column(Type::Builtin(*ty), true)))
+                .collect(),
+        );
+        for (name, callee) in &functions {
+            columns = columns.with_callee(name, callee.clone());
+        }
         let units = COLUMNS
             .iter()
             .filter_map(|(name, _, spec)| Some(((*name).to_string(), measure((*spec)?))))
             .collect();
-        Self { columns, units, catalog }
+        Self { columns, functions, units, catalog }
     }
+}
+
+/// The catalog resolution of the operator `name`.
+fn comparison(name: &str) -> OperatorCoercions<String, core::convert::Infallible, String> {
+    OperatorCoercions { operator: name.to_string(), left: None, right: None }
+}
+
+fn is_literal(expression: &Expr) -> bool {
+    matches!(expression, Expr::Value(ValueWithSpan { value: Value::Number(..), .. }))
 }
 
 impl Context for Lab {
     type Reference = String;
     type Type = String;
     type Operator = String;
-    type Function = core::convert::Infallible;
+    type Function = String;
     type Cast = core::convert::Infallible;
     type OperatorFamily = core::convert::Infallible;
     type Error = ParserError;
@@ -293,24 +310,19 @@ impl Context for Lab {
         &mut self,
         handle: &String,
     ) -> Result<
-        Option<
-            OperatorDescription<
-                String,
-                core::convert::Infallible,
-                core::convert::Infallible,
-                String,
-            >,
-        >,
+        Option<OperatorDescription<String, String, core::convert::Infallible, String>>,
         ParserError,
     > {
-        let builtin = match handle.as_str() {
-            "<" => Some(BinaryOperator::Lt),
-            "-" => Some(BinaryOperator::Minus),
-            _ => None,
+        let (builtin, unary) = match handle.as_str() {
+            "<" => (Some(BinaryOperator::Lt), None),
+            "=" => (Some(BinaryOperator::Eq), None),
+            "-" => (Some(BinaryOperator::Minus), None),
+            "negate" => (None, Some(UnaryOperator::Minus)),
+            _ => (None, None),
         };
         Ok(Some(OperatorDescription {
             builtin,
-            unary: None,
+            unary,
             function: None,
             returns: Type::Builtin(NUMERIC),
             negator: None,
@@ -323,10 +335,104 @@ impl Context for Lab {
         expression: &Expr,
     ) -> Result<Option<OperatorCoercions<String, core::convert::Infallible, String>>, ParserError>
     {
-        let Expr::BinaryOp { op, .. } = expression else {
+        Ok(match expression {
+            Expr::BinaryOp { op: BinaryOperator::Modulo, .. }
+            | Expr::UnaryOp { op: UnaryOperator::Plus, .. } => None,
+            Expr::BinaryOp { op, .. } => Some(comparison(&op.to_string())),
+            Expr::UnaryOp { .. } => Some(comparison("negate")),
+            _ => None,
+        })
+    }
+
+    fn range_coercions(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<RangeCoercions<String, core::convert::Infallible, String>>, ParserError>
+    {
+        Ok(match expression {
+            Expr::Between { negated: false, .. } => {
+                Some(RangeCoercions { low: comparison("<"), high: comparison("<") })
+            }
+            _ => None,
+        })
+    }
+
+    /// A list of two literals or more shares one array comparison.
+    fn membership_coercions(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<MembershipCoercions<String, core::convert::Infallible, String>>, ParserError>
+    {
+        let Expr::In { target: InTarget::List(list), negated: false, .. } = expression else {
             return Ok(None);
         };
-        Ok(Some(OperatorCoercions { operator: op.to_string(), left: None, right: None }))
+        let shared = list.iter().filter(|element| is_literal(element)).count() > 1;
+        Ok(Some(MembershipCoercions {
+            array: shared.then(|| ArrayCoercions { comparison: comparison("<"), array: None }),
+            elements: list
+                .iter()
+                .map(|element| {
+                    if is_literal(element) {
+                        MembershipElement::Array(None)
+                    } else {
+                        MembershipElement::Comparison(comparison("="))
+                    }
+                })
+                .collect(),
+        }))
+    }
+
+    /// A literal arm resolves no comparison.
+    fn case_comparison(
+        &mut self,
+        expression: &Expr,
+        position: usize,
+    ) -> Result<Option<OperatorCoercions<String, core::convert::Infallible, String>>, ParserError>
+    {
+        let Expr::Case { conditions, .. } = expression else {
+            return Ok(None);
+        };
+        Ok((!is_literal(&conditions[position].condition)).then(|| comparison("=")))
+    }
+
+    /// `float8` and `text` name conversions, and the other names the
+    /// functions of the lab.
+    fn call_resolution(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<CallResolution<String, core::convert::Infallible, String>>, ParserError>
+    {
+        let Expr::Function(call) = expression else {
+            return Ok(None);
+        };
+        let name = call.name.to_string();
+        let conversion = |builtin| {
+            Some(CallResolution::Coercion(Coercion {
+                target: Type::Builtin(builtin),
+                steps: Vec::new(),
+            }))
+        };
+        Ok(match name.as_str() {
+            "float8" => conversion(BuiltinType::DoublePrecision),
+            "text" => conversion(BuiltinType::Text),
+            _ => {
+                self.functions.iter().any(|(function, _)| *function == name).then(|| {
+                    CallResolution::Function(CallCoercions {
+                        function: name,
+                        arguments: Vec::new(),
+                        parameters: None,
+                    })
+                })
+            }
+        })
+    }
+
+    fn function(&mut self, handle: &String) -> Result<Option<Callee<String>>, ParserError> {
+        Ok(self
+            .functions
+            .iter()
+            .find(|(function, _)| function == handle)
+            .map(|(_, callee)| callee.clone()))
     }
 
     fn reference(
@@ -593,6 +699,68 @@ const ROWS: &[Row] = &[
     row("NUMERIC '5' + mass", Is("g")).postgres_only(),
     row("CAST(mass AS DATE)", Nothing),
     row("CAST(mass AS mytype)", Unknown),
+    row("ucum_convert(mass, 'g', label)", Unknown),
+    row("ucum_convert(mass, 'g')", Unknown),
+    row("ucum_convert(5, 'g', 'kg')", Is("kg")),
+    row("ucum_convert(mass, 'm', 's')", Unknown).refuses(&[
+        Incommensurable("ucum_convert(mass, 'm', 's')", "m", "s"),
+        Mismatch("ucum_convert(mass, 'm', 's')", "g", "m"),
+    ]),
+    row("ceil(elapsed TO day)", Unknown),
+    row("mass IS NULL", Nothing),
+    row("label LIKE 'a%'", Nothing),
+    row("ARRAY[mass, tare]", Unknown).postgres_only(),
+    row("(SELECT 1)", Unknown),
+    row("nowhere", Unknown),
+    row("~count_col", Unknown).postgres_only(),
+    row("mass % tare", Unknown),
+    row("power(2, 3)", Free),
+    row("power(count_col, 2)", Unknown),
+    row("sqrt(4)", Free),
+    row("sqrt(count_col)", Unknown),
+    row("sqrt(mass, 2)", Unknown),
+    row("abs(count_col)", Unknown),
+    row("current_timestamp", Unknown),
+    row("nullif(mass)", Unknown),
+    row("sum(*)", Unknown),
+    row("date_part('epoch', elapsed)", Is("s")),
+    row("date_part('hour', elapsed)", Unknown),
+];
+
+/// Rows read through the catalog [`Lab`] models, where `+`, `>`, `%` and
+/// unary `+` resolve to no built-in.
+const CATALOG_ROWS: &[Row] = &[
+    row("mass + tissue_mass", Unknown),
+    row("mass - tissue_mass", Unknown)
+        .refuses(&[Mismatch("mass - tissue_mass", "g", "mg")])
+        .pairs(&[("mass", "tissue_mass")]),
+    row("mass < tissue_mass", Nothing)
+        .refuses(&[Mismatch("mass < tissue_mass", "g", "mg")])
+        .pairs(&[("mass", "tissue_mass")]),
+    row("mass > tissue_mass", Unknown),
+    row("mass % tare", Unknown),
+    row("-reading", Unknown).refuses(&[Refused::Scale("-reading", "Cel")]),
+    row("+mass", Unknown),
+    row("mass IS DISTINCT FROM tissue_mass", Nothing),
+    row("mass BETWEEN tare AND tissue_mass", Nothing)
+        .refuses(&[Mismatch("mass BETWEEN tare AND tissue_mass", "g", "mg")])
+        .pairs(&[("mass", "tare"), ("mass", "tissue_mass")]),
+    row("mass NOT BETWEEN tare AND tissue_mass", Nothing),
+    row("mass IN (tissue_mass, 5, 6)", Nothing)
+        .refuses(&[Mismatch("mass IN (tissue_mass, 5, 6)", "g", "mg")])
+        .pairs(&[("mass", "tissue_mass")]),
+    row("mass IN (tissue_mass, 5)", Nothing),
+    row("mass NOT IN (tissue_mass)", Nothing),
+    row("CASE mass WHEN tissue_mass THEN 1 END", Free)
+        .refuses(&[Mismatch("CASE mass WHEN tissue_mass THEN 1 END", "g", "mg")])
+        .pairs(&[("mass", "tissue_mass")]),
+    row("CASE mass WHEN 5 THEN 1 END", Free),
+    row("float8(mass)", Is("g")),
+    row("text(mass)", Nothing),
+    row("float8(mass, tare)", Unknown),
+    row("round(mass)", Is("g")),
+    row("unresolved(mass)", Unknown),
+    row("nullif(mass, tissue_mass)", Unknown),
 ];
 
 fn parse<D: Dialect>(dialect: &D, sql: &str) -> Expr {
@@ -644,10 +812,16 @@ fn refusal_text(refusal: &UnitRefusal<'_, Unit, String>) -> String {
     }
 }
 
-fn check_rows<D: Dialect + EvalDialect>(dialect: &D, options: &D::Options, postgres: bool) {
-    for row in ROWS.iter().filter(|row| postgres || !row.postgres_only) {
+fn check_rows<D: Dialect + EvalDialect>(
+    dialect: &D,
+    options: &D::Options,
+    postgres: bool,
+    rows: &[Row],
+    catalog: bool,
+) {
+    for row in rows.iter().filter(|row| postgres || !row.postgres_only) {
         let expression = parse(dialect, row.sql);
-        let mut context = Lab::new(false);
+        let mut context = Lab::new(catalog);
         let inference =
             infer_units(&expression, dialect, options, &mut context).expect("the context resolves");
         let sql = row.sql;
@@ -668,12 +842,17 @@ fn check_rows<D: Dialect + EvalDialect>(dialect: &D, options: &D::Options, postg
 
 #[test]
 fn rows_read_under_postgres() {
-    check_rows(&PostgreSqlDialect {}, &PostgreSqlOptions::default(), true);
+    check_rows(&PostgreSqlDialect {}, &PostgreSqlOptions::default(), true, ROWS, false);
 }
 
 #[test]
 fn rows_read_under_sqlite() {
-    check_rows(&SQLiteDialect {}, &(), false);
+    check_rows(&SQLiteDialect {}, &(), false, ROWS, false);
+}
+
+#[test]
+fn catalog_rows_read_under_postgres() {
+    check_rows(&PostgreSqlDialect {}, &PostgreSqlOptions::default(), true, CATALOG_ROWS, true);
 }
 
 #[test]
@@ -699,23 +878,4 @@ fn every_numeric_node_has_a_fact() {
     assert_eq!(inference.fact(inner).cloned(), known("g"));
     assert_eq!(inference.fact(&expression), None);
     assert!(core::ptr::eq(inference.expression(), &raw const expression));
-}
-
-#[test]
-fn catalog_operators_refuse_only_as_built_ins() {
-    let dialect = PostgreSqlDialect {};
-    let options = PostgreSqlOptions::default();
-    for (sql, refusals, pairs) in [
-        ("mass + tissue_mass", 0, 0),
-        ("mass - tissue_mass", 1, 1),
-        ("mass < tissue_mass", 1, 1),
-        ("mass > tissue_mass", 0, 0),
-    ] {
-        let expression = common::parse(sql);
-        let mut context = Lab::new(true);
-        let inference =
-            infer_units(&expression, &dialect, &options, &mut context).expect("resolves");
-        assert_eq!(inference.refusals().len(), refusals, "the refusals of {sql}");
-        assert_eq!(inference.pairs().len(), pairs, "the pairs of {sql}");
-    }
 }
