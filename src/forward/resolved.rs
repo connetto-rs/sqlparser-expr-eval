@@ -13,16 +13,22 @@ use crate::{
     Outcomes, Type, Unlisted, Values, coerce,
 };
 
+/// The result of a call or an operator the catalog does not resolve, of
+/// unknown type under the collation its text operands derive.
 fn unresolved_operands<'expression, D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     operands: impl IntoIterator<Item = &'expression Expr>,
 ) -> Result<Option<Evaluation<C::Type>>, C::Error> {
+    let mut values = Vec::new();
     for expression in operands {
-        if forward(state, expression)?.always_raises() {
+        let value = forward(state, expression)?;
+        if value.always_raises() {
             return Ok(Some(Evaluation::raising(None)));
         }
+        values.push(value);
     }
-    Ok(Some(Evaluation::unknown(None)))
+    let collation = Evaluation::derived_collation(&values, state.context);
+    Ok(Some(Evaluation::unknown(None).with_derived_collation(collation, state.context)))
 }
 
 #[expect(clippy::type_complexity, reason = "the common type accompanies its converted inputs")]

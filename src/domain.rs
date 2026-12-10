@@ -516,8 +516,9 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
     }
 
     /// The result of a call or an operator under the `collation` its
-    /// operands derive, where its type is collatable. Without one it keeps
-    /// the collation of its type.
+    /// operands derive, where its type is collatable or unknown, since a
+    /// result of unknown type may be text. Without one it keeps the
+    /// collation of its type.
     #[must_use]
     pub(crate) fn with_derived_collation<C: Context<Type = Handle>>(
         self,
@@ -525,7 +526,11 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
         context: &C,
     ) -> Self {
         match collation {
-            Some(collation) if self.collatable(context) => self.with_collation(collation),
+            Some(collation)
+                if self.collatable(context) || self.scalar(context) == ScalarType::Unknown =>
+            {
+                self.with_collation(collation)
+            }
             _ => self,
         }
     }

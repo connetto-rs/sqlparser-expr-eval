@@ -285,6 +285,28 @@ fn resolved_results_derive_their_collation() {
     }
 }
 
+/// A call no function of the catalog answers may still return text, which
+/// takes the collation its text arguments derive, as `trim(k)` over a
+/// collated `k` does in PostgreSQL 18.7.
+#[test]
+fn an_unresolved_call_derives_the_collation_of_its_text_arguments() {
+    let text = |rules| Evaluation::unknown(Type::Builtin(BuiltinType::Text)).with_collation(rules);
+    let icu = TextRules { collation: Collation::Named(1), ..TextRules::DEFAULT };
+    let mut catalog = Catalog {
+        texts: vec![("a", text(TextRules::C)), ("d", text(TextRules::DEFAULT)), ("u", text(icu))],
+        ..Catalog::default()
+    };
+    for (source, rules) in [
+        ("nosuchfn(u)", icu),
+        ("trim(u)", icu),
+        ("substring(u from 1)", icu),
+        ("nosuchfn(d, two)", TextRules::DEFAULT),
+        ("nosuchfn(a, u)", TextRules::UNKNOWN),
+    ] {
+        assert_eq!(reading(source, &mut catalog).collation(), rules, "{source}");
+    }
+}
+
 #[test]
 fn common_plans_handle_nulls_unknowns_and_errors() {
     let mut catalog =
