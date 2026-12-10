@@ -266,20 +266,14 @@ pub(super) fn collate<D: EvalDialect, C: Context>(
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let operand = forward(state, expr)?;
     let rules = TextRules { explicit: true, ..state.context.collation(collation)? };
-    let scalar = operand.scalar(state.context);
-    if scalar.is_text() || operand.is_untyped() {
-        let operand = if operand.is_untyped() {
-            operand.with_type(Type::Builtin(BuiltinType::Text))
-        } else {
-            operand
-        };
-        return Ok(operand.with_collation(rules));
+    if operand.is_untyped() {
+        return Ok(operand.with_type(Type::Builtin(BuiltinType::Text)).with_collation(rules));
     }
-    let text_array = operand
-        .ty()
-        .and_then(|ty| ty.element(state.context))
-        .is_some_and(|element| element.scalar(state.context).is_text());
-    Ok(if text_array { operand.with_collation(rules) } else { operand.with_error(true) })
+    Ok(if operand.collatable(state.context) {
+        operand.with_collation(rules)
+    } else {
+        operand.with_error(true)
+    })
 }
 
 #[cfg(test)]

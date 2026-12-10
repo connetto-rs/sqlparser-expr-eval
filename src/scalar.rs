@@ -66,7 +66,7 @@ impl TextRules {
     /// [`conflicting`](Self::conflicting) collations and an unknown
     /// collation resolve to nothing known, so both give `None`.
     #[must_use]
-    pub(crate) fn resolved(left: Self, right: Self) -> Option<Self> {
+    pub fn resolved(left: Self, right: Self) -> Option<Self> {
         let resolved = match (left.explicit, right.explicit) {
             (true, false) => left,
             (false, true) => right,
@@ -88,7 +88,7 @@ impl TextRules {
     /// compares, and it refuses two different explicit collations outright.
     /// An unknown collation may be the other one, so it conflicts with none.
     #[must_use]
-    pub(crate) fn conflicting(left: Self, right: Self) -> bool {
+    pub fn conflicting(left: Self, right: Self) -> bool {
         let known = |rules: Self| rules.collation != Collation::Unknown;
         match (left.explicit, right.explicit) {
             (false, false) => {
@@ -103,6 +103,14 @@ impl TextRules {
             (true, true) => left.collation != right.collation && known(left) && known(right),
             _ => false,
         }
+    }
+
+    /// The rules PostgreSQL derives for an expression over operands under
+    /// `rules`, each pair [`resolved`](Self::resolved) in turn and
+    /// [`UNKNOWN`](Self::UNKNOWN) from a pair that resolves to nothing known
+    /// on. `None` without operands.
+    pub(crate) fn derived(rules: impl IntoIterator<Item = Self>) -> Option<Self> {
+        rules.into_iter().reduce(|left, right| Self::resolved(left, right).unwrap_or(Self::UNKNOWN))
     }
 }
 

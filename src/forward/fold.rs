@@ -1496,7 +1496,10 @@ fn left_deep<D: EvalDialect, C: Context>(
         }
         let combined = match class {
             Class::Additive | Class::Multiplicative => arithmetic_combine(state, acc, o, right),
-            Class::Concat => concat_combine(state, &acc, &right),
+            Class::Concat => {
+                let collation = Evaluation::derived_collation([&acc, &right], state.context);
+                concat_combine(state, &acc, &right).with_derived_collation(collation, state.context)
+            }
         };
         acc = if raises {
             combined.with_null(false).with_error(true).with_values(Values::none())

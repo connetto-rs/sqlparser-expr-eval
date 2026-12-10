@@ -73,6 +73,7 @@ fn common_call<D: EvalDialect, C: Context>(
             state.context,
         )));
     }
+    let collation = Evaluation::derived_collation(&values, state.context);
     let mut result = Evaluation::impossible(target.clone());
     let mut reachable = true;
     let mut raises = false;
@@ -83,7 +84,13 @@ fn common_call<D: EvalDialect, C: Context>(
             result = result.join(&value.with_null(false));
         }
     }
-    Ok(Some(result.with_type(target).with_null(reachable).with_error(raises)))
+    Ok(Some(
+        result
+            .with_type(target)
+            .with_null(reachable)
+            .with_error(raises)
+            .with_derived_collation(collation, state.context),
+    ))
 }
 
 fn nullif<D: EvalDialect, C: Context>(
@@ -106,6 +113,7 @@ fn nullif<D: EvalDialect, C: Context>(
     let left_value = operand(state.context, left_value, resolution.left.as_ref())?;
     let right_value = forward(state, right)?;
     let right_value = operand(state.context, right_value, resolution.right.as_ref())?;
+    let collation = Evaluation::derived_collation([&left_value, &right_value], state.context);
     let comparison =
         operator_values(state, &resolution, left_value.clone(), right_value, Some((left, right)))?;
     let outcomes = comparison.outcomes();
@@ -117,7 +125,9 @@ fn nullif<D: EvalDialect, C: Context>(
     if outcomes.truth {
         value = value.with_null(true);
     }
-    Ok(Some(value.with_error(comparison.may_raise())))
+    Ok(Some(
+        value.with_error(comparison.may_raise()).with_derived_collation(collation, state.context),
+    ))
 }
 
 #[expect(
@@ -138,11 +148,14 @@ pub(super) fn evaluate<D: EvalDialect, C: Context>(
             else {
                 return unresolved_operands(state, inputs);
             };
+            let collation = Evaluation::derived_collation(&values, state.context);
             // Sub-arrays of the common array type add a dimension.
-            if element.element(state.context).is_some() {
-                return Ok(Some(super::arrays::multidimensional(&values, state.context)));
-            }
-            Ok(Some(construct_array(&values, element.array(state.context))))
+            let array = if element.element(state.context).is_some() {
+                super::arrays::multidimensional(&values, state.context)
+            } else {
+                construct_array(&values, element.array(state.context))
+            };
+            Ok(Some(array.with_derived_collation(collation, state.context)))
         }
         Expr::UnaryOp { op, expr } if *op != sqlparser::ast::UnaryOperator::Not => {
             let Some(resolution) = state.context.operator_coercions(expression)? else {
@@ -364,6 +377,7 @@ fn operator_values<D: EvalDialect, C: Context>(
         return Ok(Evaluation::unknown(None));
     };
     if let Some(builtin) = description.builtin {
+        let collation = Evaluation::derived_collation([&left, &right], state.context);
         let evaluation = match builtin {
             BinaryOperator::Eq
             | BinaryOperator::NotEq
@@ -433,7 +447,9 @@ fn operator_values<D: EvalDialect, C: Context>(
             }
             _ => Evaluation::unknown(description.returns.clone()),
         };
-        return Ok(evaluation.with_type(description.returns));
+        return Ok(evaluation
+            .with_type(description.returns)
+            .with_derived_collation(collation, state.context));
     }
     match description.function {
         Some(function) => function_value(state.context, &function, &[left, right]),
@@ -494,6 +510,7 @@ fn conditional<D: EvalDialect, C: Context>(
         None => None,
     };
     let offset = usize::from(default.is_some());
+    let collation = Evaluation::derived_collation(&results, state.context);
     let mut result = Evaluation::impossible(target.clone());
     let mut reachable = true;
     let mut raises = false;
@@ -527,7 +544,12 @@ fn conditional<D: EvalDialect, C: Context>(
     } else if reachable {
         result = result.with_null(true);
     }
-    Ok(Some(result.with_type(target).with_error(raises)))
+    Ok(Some(
+        result
+            .with_type(target)
+            .with_error(raises)
+            .with_derived_collation(collation, state.context),
+    ))
 }
 
 fn quantified<D: EvalDialect, C: Context>(
