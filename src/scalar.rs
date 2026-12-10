@@ -59,10 +59,22 @@ impl TextRules {
         explicit: false,
     };
 
+    /// No collation, which text carries where the arms of a `UNION ALL` or
+    /// the rows of a `VALUES` list carry different implicit ones. PostgreSQL
+    /// compares and folds such text under no rules until another operand
+    /// supplies a collation.
+    pub const ABSENT: TextRules = TextRules {
+        identity_equality: false,
+        byte_order: false,
+        collation: Collation::Absent,
+        explicit: false,
+    };
+
     /// The rules a comparison between `left` and `right` resolves to, the
     /// way PostgreSQL derives it. An explicit collation wins over an implicit
-    /// one, one collation resolves to itself and an implicit collation other
-    /// than the default wins over the default. Two
+    /// one, one collation resolves to itself, an implicit collation other
+    /// than the default wins over the default and any collation wins over an
+    /// [`absent`](Collation::Absent) one. Two
     /// [`conflicting`](Self::conflicting) collations and an unknown
     /// collation resolve to nothing known, so both give `None`.
     #[must_use]
@@ -73,6 +85,8 @@ impl TextRules {
             _ => {
                 match (left.collation, right.collation) {
                     (one, other) if one == other => left,
+                    (Collation::Absent, _) => right,
+                    (_, Collation::Absent) => left,
                     (Collation::Default, _) if !left.explicit => right,
                     (_, Collation::Default) if !left.explicit => left,
                     _ => return None,
@@ -129,6 +143,8 @@ pub enum Collation {
     /// A collation the context cannot identify, which shares no order with
     /// any other.
     Unknown,
+    /// No collation, which [`TextRules::ABSENT`] describes.
+    Absent,
 }
 
 /// An exact built-in identity or a catalog-owned type handle.
@@ -1235,6 +1251,25 @@ mod tests {
         assert_eq!(TextRules::resolved(default, TextRules::C), Some(TextRules::C));
         assert_eq!(TextRules::resolved(TextRules::C, TextRules::C), Some(TextRules::C));
         assert_eq!(TextRules::resolved(named(1), TextRules::C), None);
+    }
+
+    /// PostgreSQL 18.7 leaves the column of a `UNION ALL` whose arms carry
+    /// different implicit collations without one, and decides `x ILIKE u`
+    /// over it by `u`'s.
+    #[test]
+    fn an_absent_collation_gives_way_to_any_other() {
+        let named = TextRules { collation: Collation::Named(1), ..TextRules::DEFAULT };
+        let explicit = TextRules { explicit: true, ..TextRules::C };
+        let absent = TextRules::ABSENT;
+        for rules in [TextRules::DEFAULT, TextRules::C, named, explicit] {
+            assert_eq!(TextRules::resolved(absent, rules), Some(rules), "{rules:?}");
+            assert_eq!(TextRules::resolved(rules, absent), Some(rules), "{rules:?}");
+            assert!(!TextRules::conflicting(absent, rules), "{rules:?}");
+        }
+        assert_eq!(TextRules::resolved(absent, TextRules::UNKNOWN), None);
+        assert_eq!(TextRules::resolved(absent, absent), Some(absent));
+        assert_eq!(TextRules::derived([absent, named, absent]), Some(named));
+        assert!(!absent.identity_equality && !absent.byte_order);
     }
 
     #[test]

@@ -285,6 +285,33 @@ fn resolved_results_derive_their_collation() {
     }
 }
 
+/// Text without a collation, as a conflicting `UNION ALL` column carries in
+/// PostgreSQL 18.7, takes the collation of any operand beside it and keeps
+/// none over nothing else.
+#[test]
+fn an_absent_collation_gives_way_to_its_operands() {
+    let text = |rules| Evaluation::unknown(Type::Builtin(BuiltinType::Text)).with_collation(rules);
+    let icu = TextRules { collation: Collation::Named(1), ..TextRules::DEFAULT };
+    let mut catalog = Catalog {
+        texts: vec![
+            ("x", text(TextRules::ABSENT)),
+            ("u", text(icu)),
+            ("d", text(TextRules::DEFAULT)),
+        ],
+        operator: Some(operator(BinaryOperator::StringConcat, BuiltinType::Text)),
+        callee: Some(callee(None, BuiltinType::Text)),
+        ..Catalog::default()
+    };
+    for (source, rules) in [
+        ("x || u", icu),
+        ("x || d", TextRules::DEFAULT),
+        ("x || x", TextRules::ABSENT),
+        ("nosuchfn(x, u)", icu),
+    ] {
+        assert_eq!(reading(source, &mut catalog).collation(), rules, "{source}");
+    }
+}
+
 /// A call no function of the catalog answers may still return text, which
 /// takes the collation its text arguments derive, as `trim(k)` over a
 /// collated `k` does in PostgreSQL 18.7.
