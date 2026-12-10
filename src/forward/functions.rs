@@ -318,10 +318,11 @@ pub(super) fn fold_builtin<C: Context>(
             let operation = if builtin == Builtin::Ceil { PgFloat8::ceil } else { PgFloat8::floor };
             fold_float8(arguments, returns, |value| Ok(operation(value)), false, context)
         }
+        Builtin::Ceil | Builtin::Floor => fold_whole(builtin, arguments, returns, context),
         Builtin::Sqrt if scalar::is_double_precision(returns.as_ref(), context) => {
             fold_float8(arguments, returns, PgFloat8::checked_sqrt, true, context)
         }
-        Builtin::Ceil | Builtin::Floor | Builtin::Sqrt => None,
+        Builtin::Sqrt => None,
     }
 }
 
@@ -380,14 +381,17 @@ pub(crate) fn builtin_settles<C: Context>(
                                 == Some(argument.scalar(context))))
             }
         }
-        (Builtin::Ceil | Builtin::Floor | Builtin::Sqrt, [argument]) => float && number(argument),
-        (Builtin::Sign | Builtin::Round | Builtin::Trunc, [argument]) => {
+        (
+            Builtin::Ceil | Builtin::Floor | Builtin::Sign | Builtin::Round | Builtin::Trunc,
+            [argument],
+        ) => {
             if float {
                 number(argument)
             } else {
                 numeric && exact(argument)
             }
         }
+        (Builtin::Sqrt, [argument]) => float && number(argument),
         (Builtin::Round | Builtin::Trunc, [value, scale]) => {
             numeric && exact(value) && count(scale)
         }
@@ -658,6 +662,56 @@ fn fold_round<C: Context>(
     match numeric.round(scale) {
         Ok(rounded) => Some(Evaluation::known(PgValue::Numeric(rounded), returns)),
         // Rounding up carried past what PostgreSQL stores.
+        Err(_) => Some(Evaluation::raising(returns)),
+    }
+}
+
+/// The `ceil` and `floor` folds of a single numeric argument.
+fn fold_whole<C: Context>(
+    builtin: Builtin,
+    arguments: &[Evaluation<C::Type>],
+    returns: Option<Type<C::Type>>,
+    context: &C,
+) -> Option<Evaluation<C::Type>> {
+    let [argument] = arguments else {
+        return None;
+    };
+    if returns.as_ref().map(|ty| ty.scalar(context)) != Some(ScalarType::Numeric) {
+        return None;
+    }
+    // An untyped literal is read through the numeric input, which may
+    // refuse it.
+    if argument.scalar(context) == ScalarType::UnknownLiteral {
+        return Some(Evaluation::new(
+            returns,
+            argument.may_be_null(),
+            true,
+            Values::Unlisted(Unlisted::any()),
+        ));
+    }
+    let Some(datum) = single_value(argument) else {
+        // An integer is already whole, so it never carries past the range.
+        if matches!(argument.scalar(context), ScalarType::Integer(_)) {
+            return None;
+        }
+        return Some(Evaluation::new(
+            returns,
+            argument.may_be_null(),
+            true,
+            Values::Unlisted(Unlisted::any()),
+        ));
+    };
+    let numeric = match datum {
+        PgValue::Numeric(numeric) => numeric,
+        PgValue::Integer(integer) => PgNumeric::from(integer),
+        _ => return None,
+    };
+    let whole = match builtin {
+        Builtin::Ceil => numeric.ceil(),
+        _ => numeric.floor(),
+    };
+    match whole {
+        Ok(whole) => Some(Evaluation::known(PgValue::Numeric(whole), returns)),
         Err(_) => Some(Evaluation::raising(returns)),
     }
 }
@@ -2479,6 +2533,91 @@ mod tests {
             super::fold_mod(&[int(7), int(3), int(3)], Some(int4()), &ColumnContext::new())
                 .is_none()
         );
+    }
+
+    /// `ceil` of another arity or of a non-numeric constant is `None`.
+    #[test]
+    fn ceil_of_another_arity_or_value_is_none() {
+        let numeric = || Some(Type::Builtin(BuiltinType::Numeric(None)));
+        assert!(super::fold_whole(Builtin::Ceil, &[], numeric(), &ColumnContext::new()).is_none());
+        assert!(
+            super::fold_whole(Builtin::Ceil, &[text("x")], numeric(), &ColumnContext::new())
+                .is_none()
+        );
+    }
+
+    /// `ceil` of a context declaring another result is `None`.
+    #[test]
+    fn ceil_of_another_return_is_none() {
+        assert!(
+            super::fold_whole(Builtin::Ceil, &[num("2.1")], Some(int4()), &ColumnContext::new())
+                .is_none()
+        );
+    }
+
+    /// `ceil` of an integer column is `None`, as an integer never carries
+    /// past the range.
+    #[test]
+    fn ceil_of_an_integer_column_is_none() {
+        assert!(
+            super::fold_whole(
+                Builtin::Ceil,
+                &[int_col()],
+                Some(Type::Builtin(BuiltinType::Numeric(None))),
+                &ColumnContext::new()
+            )
+            .is_none()
+        );
+    }
+
+    /// `ceil` of an untyped literal stays unknown and may raise.
+    #[test]
+    fn ceil_of_an_untyped_literal_may_raise() {
+        let folded = super::fold_whole(
+            Builtin::Ceil,
+            &[mixed_untyped()],
+            Some(Type::Builtin(BuiltinType::Numeric(None))),
+            &ColumnContext::new(),
+        )
+        .expect("the builtin folds");
+        assert!(folded.may_raise());
+        assert!(folded.constant().is_none());
+    }
+
+    /// `ceil` of a constant integer folds, as a context may declare a
+    /// numeric result for an integer it coerced.
+    #[test]
+    fn ceil_of_a_constant_integer_folds() {
+        let folded = super::fold_whole(
+            Builtin::Ceil,
+            &[int(5)],
+            Some(Type::Builtin(BuiltinType::Numeric(None))),
+            &ColumnContext::new(),
+        )
+        .expect("the builtin folds");
+        assert_eq!(
+            folded.constant(),
+            Some(&PgValue::Numeric(PgNumeric::parse("5").expect("a number")))
+        );
+    }
+
+    /// `ceil` of a value whose step carries past what PostgreSQL stores
+    /// raises.
+    #[test]
+    fn ceil_of_a_carrying_value_raises() {
+        // PostgreSQL 18.7 errors on the same step.
+        let carrying = PgNumeric::parse(&("9".repeat(131_072) + ".5")).expect("a numeric");
+        let folded = super::fold_whole(
+            Builtin::Ceil,
+            &[Evaluation::known(
+                PgValue::Numeric(carrying),
+                Some(Type::Builtin(BuiltinType::Numeric(None))),
+            )],
+            Some(Type::Builtin(BuiltinType::Numeric(None))),
+            &ColumnContext::new(),
+        )
+        .expect("the builtin folds");
+        assert!(folded.always_raises());
     }
 
     /// `concat` joins the constant arguments.

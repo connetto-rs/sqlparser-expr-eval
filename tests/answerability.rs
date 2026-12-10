@@ -133,6 +133,8 @@ const CALLEES: &[Overloads] = &[
     ("nabs", Some(Builtin::Abs), &[NUMERIC], None),
     ("ceil", Some(Builtin::Ceil), &[FLOAT, NUMERIC], None),
     ("floor", Some(Builtin::Floor), &[FLOAT], None),
+    ("nceil", Some(Builtin::Ceil), &[NUMERIC], None),
+    ("nfloor", Some(Builtin::Floor), &[NUMERIC], None),
     ("sqrt", Some(Builtin::Sqrt), &[FLOAT], None),
     ("round", Some(Builtin::Round), &[NUMERIC, FLOAT], None),
     ("fround", Some(Builtin::Round), &[FLOAT], None),
@@ -241,10 +243,12 @@ fn scope() -> Rule {
     ])
 }
 
-const REQUESTED: [(&str, &[&str]); 8] = [
+const REQUESTED: [(&str, &[&str]); 10] = [
     ("abs(mass - previous_mass) < 0.1", &[]),
     ("ceil(mass) = 2", &[]),
     ("ceil(yield) = 3", &[]),
+    ("nceil(yield) = 3", &[]),
+    ("nfloor(yield) = 2", &[]),
     ("1 / (mass - 1.25) > 0", &[]),
     ("mass::text = '1.25'", &["mass::TEXT"]),
     ("mass > (SELECT 1)", &["(SELECT 1)"]),

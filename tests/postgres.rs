@@ -2390,6 +2390,43 @@ fn the_extract_call_form_parses_as_an_ordinary_function() {
 }
 
 #[test]
+fn pg_catalog_ceil_and_floor_parse_as_function_calls() {
+    for sql in ["pg_catalog.ceil(2.1)", "pg_catalog.ceiling(2.1)", "pg_catalog.floor(-2.1)"] {
+        assert!(matches!(parse(sql), Expr::Function(_)), "{sql}");
+    }
+}
+
+/// `ceil` and `ceiling` as `pg_proc` declares them, folding to numeric.
+fn ceil_callee() -> Callee<String> {
+    builtin_callee(Builtin::Ceil, Type::Builtin(BuiltinType::Numeric(None)))
+}
+
+/// `floor` as `pg_proc` declares it, folding to numeric.
+fn floor_callee() -> Callee<String> {
+    builtin_callee(Builtin::Floor, Type::Builtin(BuiltinType::Numeric(None)))
+}
+
+/// The nullable numeric `value`, with `ceil` and `ceiling` folded as
+/// `Builtin::Ceil`.
+fn ceiled() -> Ctx {
+    Ctx::with_columns(vec![(
+        "value".into(),
+        column(Type::Builtin(BuiltinType::Numeric(None)), true),
+    )])
+    .with_callee("ceil", ceil_callee())
+    .with_callee("ceiling", ceil_callee())
+}
+
+/// The nullable numeric `value`, with `floor` folded as `Builtin::Floor`.
+fn floored() -> Ctx {
+    Ctx::with_columns(vec![(
+        "value".into(),
+        column(Type::Builtin(BuiltinType::Numeric(None)), true),
+    )])
+    .with_callee("floor", floor_callee())
+}
+
+#[test]
 fn extract_source_literals_read_as_constants() {
     for (sql, expected) in [
         ("DATE '2026-12-06'", "Date"),
@@ -2658,6 +2695,31 @@ fn datetime_and_interval_arithmetic_of_constants_folds_as_postgresql_does() {
 }
 
 #[test]
+fn ceil_and_floor_of_constants_fold_as_postgresql_does() {
+    // Each answer is PostgreSQL 18.7's.
+    for (sql, expected) in [
+        ("pg_catalog.ceil(2.1)", "3"),
+        ("pg_catalog.ceil(-2.1)", "-2"),
+        ("pg_catalog.ceil(-0.5)", "0"),
+        ("pg_catalog.ceil(2.0)", "2"),
+        ("pg_catalog.ceiling(2.1)", "3"),
+        ("pg_catalog.ceil(CAST('NaN' AS NUMERIC))", "NaN"),
+        ("pg_catalog.ceil(CAST(NULL AS NUMERIC))", "NULL"),
+    ] {
+        assert_eq!(folded_number(ceiled(), sql).as_deref(), Some(expected), "{sql}");
+    }
+    for (sql, expected) in [
+        ("pg_catalog.floor(2.9)", "2"),
+        ("pg_catalog.floor(-2.1)", "-3"),
+        ("pg_catalog.floor(-0.5)", "-1"),
+        ("pg_catalog.floor(2.50)", "2"),
+        ("pg_catalog.floor(CAST('-Infinity' AS NUMERIC))", "-Infinity"),
+    ] {
+        assert_eq!(folded_number(floored(), sql).as_deref(), Some(expected), "{sql}");
+    }
+}
+
+#[test]
 fn datetime_arithmetic_reading_the_session_time_zone_stays_unknown() {
     // A month or a day added to a `timestamptz`, and a `timestamptz` meeting
     // a `timestamp` or a `date`, read the session `TimeZone`.
@@ -2706,5 +2768,18 @@ fn elapsed_time_between_bound_instants_settles() {
             assert!(!evaluation.may_raise(), "{sql}");
             assert!(!evaluation.may_be_null(), "{sql}");
         }
+    }
+}
+
+#[test]
+fn ceil_and_floor_of_a_nullable_numeric_column_may_raise() {
+    // A column value the fold never sees stays unknown and may raise.
+    for (sql, context) in
+        [("pg_catalog.ceil(value)", ceiled()), ("pg_catalog.floor(value)", floored())]
+    {
+        let evaluation = read(context, sql);
+        assert!(evaluation.may_raise(), "{sql}");
+        assert!(evaluation.may_be_null(), "{sql}");
+        assert!(evaluation.constant().is_none(), "{sql}");
     }
 }
