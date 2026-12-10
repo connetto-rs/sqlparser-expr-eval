@@ -256,6 +256,6 @@ impl<Handle: Clone + Ord + Debug, Cast> Collector<Handle, Cast> {
     }
 }
 
-pub(super) fn address(expression: &Expr) -> usize {
+pub(crate) fn address(expression: &Expr) -> usize {
     core::ptr::from_ref(expression).addr()
 }

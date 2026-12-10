@@ -232,9 +232,10 @@ fn refine_callee<C: Context>(
     Ok(evaluation.with_error(argument_error || raises))
 }
 
-/// Whether running `callee` may raise, a builtin only where its fold does.
+/// Whether running `callee` may raise, a folding builtin only where its fold
+/// does.
 fn callee_raises<Handle: Clone + Ord + Debug>(callee: &Callee<Handle>, folded_error: bool) -> bool {
-    callee.error && (callee.builtin.is_none() || folded_error)
+    callee.error && (callee.builtin.is_none_or(|builtin| !builtin.folds()) || folded_error)
 }
 
 /// Whether an argument the callee answers `NULL` for passes `test`.
@@ -322,7 +323,12 @@ pub(super) fn fold_builtin<C: Context>(
         Builtin::Sqrt if scalar::is_double_precision(returns.as_ref(), context) => {
             fold_float8(arguments, returns, PgFloat8::checked_sqrt, true, context)
         }
-        Builtin::Sqrt => None,
+        Builtin::Sqrt
+        | Builtin::Min
+        | Builtin::Max
+        | Builtin::Avg
+        | Builtin::Sum
+        | Builtin::Power => None,
     }
 }
 
