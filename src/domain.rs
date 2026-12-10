@@ -491,6 +491,45 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
         self
     }
 
+    /// Whether its type carries a collation, as text and arrays of text do.
+    pub(crate) fn collatable<C: Context<Type = Handle>>(&self, context: &C) -> bool {
+        self.scalar(context).is_text()
+            || self
+                .ty
+                .as_ref()
+                .and_then(|ty| ty.element(context))
+                .is_some_and(|element| element.scalar(context).is_text())
+    }
+
+    /// The collation PostgreSQL derives for a call or an operator over
+    /// `operands` from their collatable ones, `None` without one.
+    pub(crate) fn derived_collation<'o, C: Context<Type = Handle>>(
+        operands: impl IntoIterator<Item = &'o Self>,
+        context: &C,
+    ) -> Option<TextRules>
+    where
+        Handle: 'o,
+    {
+        TextRules::derived(
+            operands.into_iter().filter(|operand| operand.collatable(context)).map(Self::collation),
+        )
+    }
+
+    /// The result of a call or an operator under the `collation` its
+    /// operands derive, where its type is collatable. Without one it keeps
+    /// the collation of its type.
+    #[must_use]
+    pub(crate) fn with_derived_collation<C: Context<Type = Handle>>(
+        self,
+        collation: Option<TextRules>,
+        context: &C,
+    ) -> Self {
+        match collation {
+            Some(collation) if self.collatable(context) => self.with_collation(collation),
+            _ => self,
+        }
+    }
+
     /// The non-`NULL` values it may take.
     #[must_use]
     pub fn values(&self) -> &Values {

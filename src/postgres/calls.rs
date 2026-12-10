@@ -72,17 +72,13 @@ pub(super) fn name_recognised<C: Context>(
                 .is_some_and(|element| element.scalar(context).is_text())
         });
     let error = error || unsure || text_arrays || arguments.iter().any(Evaluation::may_raise);
-    let collation = arguments
-        .iter()
-        .map(Evaluation::collation)
-        .reduce(|left, right| if left == right { left } else { TextRules::UNKNOWN })
-        .unwrap_or(TextRules::DEFAULT);
+    let collation = Evaluation::derived_collation(arguments, context);
     match name {
         "nullif" => nullif(arguments, ty, error, context),
         "coalesce" => Some(coalesce(arguments, ty, error)),
         _ => Some(extremum(name == "least", arguments, ty, error, context)),
     }
-    .map(|evaluation| evaluation.with_collation(collation))
+    .map(|evaluation| evaluation.with_derived_collation(collation, context))
 }
 
 /// The SQL value functions, keywords PostgreSQL reads as a value of a fixed
@@ -350,10 +346,7 @@ pub(crate) fn extremum<C: Context>(
     if non_null.is_empty() {
         return Evaluation::null(ty).with_error(error);
     }
-    let collation = non_null
-        .iter()
-        .map(|evaluation| evaluation.collation())
-        .reduce(|left, right| if left == right { left } else { TextRules::UNKNOWN })
+    let collation = Evaluation::derived_collation(non_null.iter().copied(), context)
         .unwrap_or(TextRules::DEFAULT);
     let evaluation = Evaluation::impossible(ty).with_collation(collation);
     // The extremum requires constants with a modelled order.
@@ -627,7 +620,7 @@ mod tests {
             super::name_recognised("greatest", &[default, bytewise], false, &ColumnContext::new())
                 .expect("resolves");
         assert_eq!(call.ty().cloned(), Some(Type::Builtin(BuiltinType::Text)));
-        assert_eq!(call.collation(), TextRules::UNKNOWN);
+        assert_eq!(call.collation(), TextRules::C);
         assert!(call.may_raise());
     }
 

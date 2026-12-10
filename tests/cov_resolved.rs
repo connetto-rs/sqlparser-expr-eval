@@ -23,6 +23,7 @@ struct Catalog {
     query: Option<QueryEvaluation<u32>>,
     override_root: bool,
     convert_root: bool,
+    texts: Vec<(&'static str, Evaluation<u32>)>,
 }
 
 impl Context for Catalog {
@@ -39,9 +40,12 @@ impl Context for Catalog {
         expression: &Expr,
     ) -> Result<Option<Resolved<String, u32>>, Infallible> {
         Ok(if let Expr::Identifier(identifier) = expression {
+            let text = self.texts.iter().find(|(name, _)| *name == identifier.value);
             Some(Resolved {
                 reference: identifier.value.clone(),
-                evaluation: if identifier.value == "two" {
+                evaluation: if let Some((_, text)) = text {
+                    text.clone()
+                } else if identifier.value == "two" {
                     Evaluation::known(PgValue::Integer(2), Type::Builtin(BuiltinType::Integer))
                 } else {
                     Evaluation::unknown(Type::Builtin(BuiltinType::Integer)).with_error(false)
@@ -245,6 +249,40 @@ fn binary_catalog_semantics() {
     description.builtin = None;
     catalog.operator = Some(description);
     assert!(reading("1 + 2", &mut catalog).may_raise());
+}
+
+/// A result resolved through the catalog takes the collation PostgreSQL
+/// derives from its text operands: `||` directly and through the operator's
+/// function, `COALESCE`, `NULLIF`, `CASE` and `ARRAY`.
+#[test]
+fn resolved_results_derive_their_collation() {
+    let text = |rules| Evaluation::unknown(Type::Builtin(BuiltinType::Text)).with_collation(rules);
+    let icu = TextRules { collation: Collation::Named(1), ..TextRules::DEFAULT };
+    let mut catalog = Catalog {
+        texts: vec![("a", text(TextRules::C)), ("d", text(TextRules::DEFAULT)), ("u", text(icu))],
+        operator: Some(operator(BinaryOperator::StringConcat, BuiltinType::Text)),
+        common: Some(common(BuiltinType::Text, 2)),
+        ..Catalog::default()
+    };
+    let mut through_function = operator(BinaryOperator::StringConcat, BuiltinType::Text);
+    through_function.builtin = None;
+    through_function.function = Some(1);
+    for description in [catalog.operator.clone(), Some(through_function)] {
+        catalog.operator = description;
+        catalog.callee = Some(callee(None, BuiltinType::Text));
+        assert_eq!(reading("a || d", &mut catalog).collation(), TextRules::C);
+        assert_eq!(reading("a || u", &mut catalog).collation(), TextRules::UNKNOWN);
+    }
+    catalog.operator = Some(operator(BinaryOperator::Eq, BuiltinType::Boolean));
+    for (source, rules) in [
+        ("COALESCE(a, d)", TextRules::C),
+        ("COALESCE(a, u)", TextRules::UNKNOWN),
+        ("NULLIF(d, a)", TextRules::C),
+        ("CASE WHEN two = 2 THEN a ELSE d END", TextRules::C),
+        ("ARRAY[d, a]", TextRules::C),
+    ] {
+        assert_eq!(reading(source, &mut catalog).collation(), rules, "{source}");
+    }
 }
 
 #[test]

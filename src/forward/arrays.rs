@@ -238,11 +238,7 @@ fn finish<C: Context>(
 }
 
 fn array_collation<H: Clone + Ord + core::fmt::Debug>(elements: &[Evaluation<H>]) -> TextRules {
-    elements
-        .iter()
-        .map(Evaluation::collation)
-        .reduce(|left, right| TextRules::resolved(left, right).unwrap_or(TextRules::UNKNOWN))
-        .unwrap_or(TextRules::DEFAULT)
+    TextRules::derived(elements.iter().map(Evaluation::collation)).unwrap_or(TextRules::DEFAULT)
 }
 
 /// The arrays the elements make, one per choice of a value or a `NULL` for

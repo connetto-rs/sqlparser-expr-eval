@@ -75,7 +75,10 @@ pub(super) fn call<D: EvalDialect, C: Context>(
                 )?
             {
                 let returns = callees.first().and_then(|callee| callee.returns.clone());
-                return Ok(Evaluation::raising(returns));
+                let collation = Evaluation::derived_collation(&argument_evaluations, state.context);
+                return Ok(
+                    Evaluation::raising(returns).with_derived_collation(collation, state.context)
+                );
             }
         }
     }
@@ -113,7 +116,20 @@ pub(super) fn raises_with_argument<C: Context>(
     Ok(true)
 }
 
+/// The evaluation of a call of `callees` over `argument_evaluations`, under
+/// the collation they derive where its result is collatable.
 pub(super) fn resolved_callees<C: Context>(
+    context: &mut C,
+    callees: &[Callee<C::Type>],
+    argument_evaluations: &[Evaluation<C::Type>],
+    window: bool,
+) -> Result<Evaluation<C::Type>, C::Error> {
+    let collation = Evaluation::derived_collation(argument_evaluations, context);
+    Ok(callee_values(context, callees, argument_evaluations, window)?
+        .with_derived_collation(collation, context))
+}
+
+fn callee_values<C: Context>(
     context: &mut C,
     callees: &[Callee<C::Type>],
     argument_evaluations: &[Evaluation<C::Type>],
@@ -344,10 +360,7 @@ pub(crate) fn builtin_settles<C: Context>(
     };
     let float = scalar::is_double_precision(returns, context);
     let numeric = returns.map(|ty| ty.scalar(context)) == Some(ScalarType::Numeric);
-    let identity = arguments
-        .iter()
-        .map(Evaluation::collation)
-        .reduce(|left, right| TextRules::resolved(left, right).unwrap_or(TextRules::UNKNOWN))
+    let identity = TextRules::derived(arguments.iter().map(Evaluation::collation))
         .is_none_or(|rules| rules.identity_equality);
     // Only these folds read a `NULL` argument a strict callee never runs on.
     let null_read = matches!(builtin, Builtin::Concat | Builtin::ConcatWs | Builtin::StringToArray);
@@ -708,10 +721,7 @@ fn fold_string_to_array<Handle: Clone + Ord + Debug>(
     if string.is_always_null() {
         return Some(Evaluation::null(returns));
     }
-    let rules = arguments
-        .iter()
-        .map(Evaluation::collation)
-        .reduce(|left, right| TextRules::resolved(left, right).unwrap_or(TextRules::UNKNOWN))
+    let rules = TextRules::derived(arguments.iter().map(Evaluation::collation))
         .unwrap_or(TextRules::DEFAULT);
     if !rules.identity_equality {
         return None;
@@ -1155,10 +1165,7 @@ fn fold_text_search<Handle: Clone + Ord + Debug>(
     arguments: &[Evaluation<Handle>],
     returns: Option<Type<Handle>>,
 ) -> Option<Evaluation<Handle>> {
-    let rules = arguments
-        .iter()
-        .map(Evaluation::collation)
-        .reduce(|left, right| TextRules::resolved(left, right).unwrap_or(TextRules::UNKNOWN))
+    let rules = TextRules::derived(arguments.iter().map(Evaluation::collation))
         .unwrap_or(TextRules::DEFAULT);
     if !rules.identity_equality {
         return Some(Evaluation::new(
@@ -2165,7 +2172,7 @@ mod tests {
         context::{Builtin, Callee, CalleeKind, NullInput, NullResult, Rows, Volatility},
         domain::{Evaluation, Interval, Unlisted, Values},
         scalar::{ScalarType, TextRules, Type},
-        test_context::{ColumnContext, builtin_callee, parse, read},
+        test_context::{ColumnContext, builtin_callee, parse, read, strict_callee},
     };
 
     fn int(value: i64) -> Evaluation {
@@ -3656,6 +3663,56 @@ mod tests {
                 .with_column("left_text", text("a").with_collation(left_rules))
                 .with_column("right_text", member.with_collation(right_rules));
             assert!(read(context, "left_text = ANY (ARRAY[right_text])").may_raise());
+        }
+    }
+
+    /// A call or an operator of a text result takes the collation
+    /// PostgreSQL derives from its text arguments, two different implicit
+    /// ones leaving none.
+    #[test]
+    fn results_take_the_collation_their_text_arguments_derive() {
+        let posix = TextRules { collation: crate::scalar::Collation::Named(0), ..TextRules::C };
+        let icu = TextRules { collation: crate::scalar::Collation::Named(1), ..TextRules::DEFAULT };
+        let column = |rules| text_len(Bound::Unbounded, Bound::Unbounded).with_collation(rules);
+        let text_type = || Some(Type::Builtin(BuiltinType::Text));
+        let context = || {
+            ColumnContext::new()
+                .with_column("a", column(TextRules::C))
+                .with_column("b", column(posix))
+                .with_column("d", column(TextRules::DEFAULT))
+                .with_column("u", column(icu))
+                .with_column("i", int_col())
+                .with_callee("lower", builtin_callee(Builtin::Lower, text_type()))
+                .with_callee("f", strict_callee(text_type()))
+                .with_callee(
+                    "max",
+                    callee(
+                        None,
+                        NullInput::Strict,
+                        NullResult::AnyInput,
+                        CalleeKind::Aggregate,
+                        text_type(),
+                    ),
+                )
+        };
+        for (sql, rules) in [
+            ("lower(a)", TextRules::C),
+            ("lower(d)", TextRules::DEFAULT),
+            ("f(i)", TextRules::DEFAULT),
+            ("f(i, a)", TextRules::C),
+            ("f(d, a)", TextRules::C),
+            ("f(a, u)", TextRules::UNKNOWN),
+            ("f(a, b)", TextRules::UNKNOWN),
+            ("max(a)", TextRules::C),
+            ("a || d", TextRules::C),
+            ("a || i", TextRules::C),
+            ("a || u", TextRules::UNKNOWN),
+            ("lower(a || u)", TextRules::UNKNOWN),
+            ("coalesce(a, d)", TextRules::C),
+            ("coalesce(a, u)", TextRules::UNKNOWN),
+            ("CASE WHEN i = 1 THEN a ELSE d END", TextRules::C),
+        ] {
+            assert_eq!(read(context(), sql).collation(), rules, "{sql}");
         }
     }
 }
