@@ -17,6 +17,7 @@ use core::cell::Cell;
 pub use answerability::{Answerability, answerability};
 pub(super) use cache::ReadCache;
 pub use chain::ChainReadings;
+pub(crate) use facts::address;
 pub use facts::{EvaluationSettings, ExpressionFacts, NodeFacts, OccurrenceFacts, TermFacts};
 use sqlparser::ast::Expr;
 

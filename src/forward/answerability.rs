@@ -471,6 +471,7 @@ impl<'walk, 'expression, D: EvalDialect, C: Context> Walk<'walk, 'expression, D,
                 && !callees.iter().all(|callee| callee.null_input.nulls_at(position))
         });
         if let Some(builtin) = first.builtin
+            && builtin.folds()
             && callees.iter().all(|callee| callee.builtin == Some(builtin))
         {
             for callee in callees {
@@ -495,6 +496,8 @@ impl<'walk, 'expression, D: EvalDialect, C: Context> Walk<'walk, 'expression, D,
             && arguments.iter().enumerate().any(|(position, argument)| {
                 argument.may_be_null() && callee.null_input.nulls_at(position)
             });
-        Ok(callee.builtin.is_none() && callee.body_folds && !nulled_raise)
+        Ok(callee.builtin.is_none_or(|builtin| !builtin.folds())
+            && callee.body_folds
+            && !nulled_raise)
     }
 }

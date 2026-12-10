@@ -69,8 +69,9 @@ pub enum CalleeKind {
     Window,
 }
 
-/// The PostgreSQL built-in functions whose results the evaluator folds, each
-/// read as raising only where its fold does.
+/// The PostgreSQL built-in functions the evaluator recognises. Each one with a
+/// fold is read as raising only where its fold does, and the others as any
+/// declared function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Builtin {
     /// `length(text)`, `char_length`, `character_length`: characters.
@@ -134,6 +135,23 @@ pub enum Builtin {
     Sqrt,
     /// `count`.
     Count,
+    /// `min`, the aggregate and SQLite's function of several arguments.
+    Min,
+    /// `max`, the aggregate and SQLite's function of several arguments.
+    Max,
+    /// `avg`.
+    Avg,
+    /// `sum`.
+    Sum,
+    /// `power` and `pow`.
+    Power,
+}
+
+impl Builtin {
+    /// Whether the evaluator folds the builtin's values.
+    pub(crate) const fn folds(self) -> bool {
+        !matches!(self, Self::Min | Self::Max | Self::Avg | Self::Sum | Self::Power)
+    }
 }
 
 /// One function a call may reach.

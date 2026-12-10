@@ -25,6 +25,7 @@ mod site;
 mod support;
 #[cfg(test)]
 mod test_context;
+mod units;
 
 pub use backward::{implied, implied_comparison};
 pub use coercion::coerce;
@@ -55,3 +56,4 @@ pub use resolution_effects::coercion_volatility;
 pub use scalar::{Collation, ScalarType, TextRules, Type};
 pub use site::Site;
 pub use sql_values;
+pub use units::{Measure, UnitAlgebra, UnitFact, UnitInference, UnitRefusal, Units, infer_units};

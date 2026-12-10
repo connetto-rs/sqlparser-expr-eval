@@ -10,6 +10,8 @@ Reads a [`sqlparser`](https://docs.rs/sqlparser) expression into what it can eva
 
 An [`EvalDialect`] carries engine settings in `Options`. A [`Context`] resolves columns, calls, collations, domain checks and subqueries. [`builtin_type`] resolves PostgreSQL type syntax to a [`BuiltinType`](sql_values::postgres::BuiltinType) with its modifiers. [`Type`] preserves built-in identities and caller-owned catalog handles, while [`ScalarType`] exposes evaluation categories.
 
+[`infer_units`] reads the unit of measure of every number an expression reads and computes, from the units a [`Units`] context gives its references and the [`UnitAlgebra`] it computes with. It reports each comparison or sum of numbers in different units with the node and both units, and lists the pairs of references that operators compare or add.
+
 ```rust
 use sqlparser::{
     ast::{Expr, Function, FunctionArguments, Ident, ObjectName, ObjectNamePart},
