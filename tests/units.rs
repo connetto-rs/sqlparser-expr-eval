@@ -879,3 +879,47 @@ fn every_numeric_node_has_a_fact() {
     assert_eq!(inference.fact(&expression), None);
     assert!(core::ptr::eq(inference.expression(), &raw const expression));
 }
+
+/// A [`Lab`] that names no function a unit conversion.
+struct Unconverting(Lab);
+
+impl Context for Unconverting {
+    type Reference = String;
+    type Type = String;
+    type Operator = String;
+    type Function = String;
+    type Cast = core::convert::Infallible;
+    type OperatorFamily = core::convert::Infallible;
+    type Error = ParserError;
+
+    fn reference(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<Resolved<String, String>>, ParserError> {
+        self.0.reference(expression)
+    }
+
+    fn callees(&mut self, call: &Function) -> Result<Vec<Callee<String>>, ParserError> {
+        self.0.callees(call)
+    }
+}
+
+impl Units for Unconverting {
+    type Unit = Unit;
+    type Kind = String;
+
+    fn unit(&mut self, reference: &String) -> Result<Option<Measure<Unit, String>>, ParserError> {
+        self.0.unit(reference)
+    }
+}
+
+#[test]
+fn a_call_converts_no_unit_unless_the_context_says_so() {
+    let dialect = PostgreSqlDialect {};
+    let expression = parse(&dialect, "ucum_convert(tissue_mass, 'g', 'kg')");
+    let mut context = Unconverting(Lab::new(false));
+    let inference = infer_units(&expression, &dialect, &PostgreSqlOptions::default(), &mut context)
+        .expect("the context resolves");
+    assert_eq!(inference.fact(&expression), Some(&UnitFact::Unknown));
+    assert_eq!(inference.refusals().len(), 0, "no refusal");
+}
