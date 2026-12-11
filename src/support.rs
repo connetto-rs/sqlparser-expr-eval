@@ -469,6 +469,46 @@ pub(crate) fn row_fields<'a, D: EvalDialect>(
     }
 }
 
+/// The fields of `left` and `right` when both are row constructors, as
+/// [`row_fields`] reads them.
+pub(crate) fn row_operands<'a, D: EvalDialect>(
+    dialect: &D,
+    options: &D::Options,
+    left: &'a Expr,
+    right: &'a Expr,
+) -> Option<(Vec<&'a Expr>, Vec<&'a Expr>)> {
+    Some((row_fields(dialect, options, left)?, row_fields(dialect, options, right)?))
+}
+
+/// [`row_operands`] of `left op right` where `op` is `=` or `<>`, the row
+/// comparisons read field by field.
+pub(crate) fn row_equality_operands<'a, D: EvalDialect>(
+    dialect: &D,
+    options: &D::Options,
+    left: &'a Expr,
+    op: &BinaryOperator,
+    right: &'a Expr,
+) -> Option<(Vec<&'a Expr>, Vec<&'a Expr>)> {
+    if !matches!(op, BinaryOperator::Eq | BinaryOperator::NotEq) {
+        return None;
+    }
+    row_operands(dialect, options, left, right)
+}
+
+/// Whether `expression` compares two operands spelled as row constructors
+/// by `=`, `<>` or `IS [NOT] DISTINCT FROM`, a `ROW(...)` call counted
+/// whatever the dialect reads it as.
+pub(crate) fn spelled_row_comparison(expression: &Expr) -> bool {
+    let spelled =
+        |operand: &Expr| matches!(unnest(operand), Expr::Tuple(_)) || is_row_call(operand);
+    match expression {
+        Expr::BinaryOp { left, op: BinaryOperator::Eq | BinaryOperator::NotEq, right }
+        | Expr::IsDistinctFrom(left, right)
+        | Expr::IsNotDistinctFrom(left, right) => spelled(left) && spelled(right),
+        _ => false,
+    }
+}
+
 /// Whether `expression` is spelled `ROW(...)`, which may build a row in a
 /// dialect that does not say how it reads the call.
 pub(crate) fn is_row_call(expression: &Expr) -> bool {

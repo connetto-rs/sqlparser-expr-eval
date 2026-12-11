@@ -291,7 +291,9 @@ pub(crate) enum Narrowing {
     Operator(BinaryOperator),
 }
 
-pub(crate) fn narrowing<C: crate::Context>(
+pub(crate) fn narrowing<D: crate::EvalDialect, C: crate::Context>(
+    dialect: &D,
+    options: &D::Options,
     context: &mut C,
     expression: &sqlparser::ast::Expr,
 ) -> Result<Narrowing, C::Error> {
@@ -300,11 +302,23 @@ pub(crate) fn narrowing<C: crate::Context>(
         return Ok(Narrowing::Structural);
     }
     let operator = match expression {
-        Expr::BinaryOp { op, .. } if !matches!(op, BinaryOperator::And | BinaryOperator::Or) => {
-            let Some(resolution) = context.operator_coercions(expression)? else {
-                return Ok(Narrowing::Unsupported);
-            };
-            preserving_operator(context, &resolution)?
+        Expr::BinaryOp { left, op, right }
+            if !matches!(op, BinaryOperator::And | BinaryOperator::Or) =>
+        {
+            if let Some((fields, other)) =
+                crate::support::row_equality_operands(dialect, options, left, op, right)
+            {
+                if fields.len() == other.len() {
+                    row_operator(context, expression, op, fields.len())?
+                } else {
+                    None
+                }
+            } else {
+                let Some(resolution) = context.operator_coercions(expression)? else {
+                    return Ok(Narrowing::Unsupported);
+                };
+                preserving_operator(context, &resolution)?
+            }
         }
         Expr::AnyOp { right, .. } | Expr::AllOp { right, .. } => {
             quantified_operator(context, expression, right)?
@@ -318,6 +332,32 @@ pub(crate) fn narrowing<C: crate::Context>(
         }
     };
     Ok(operator.map_or(Narrowing::Unsupported, Narrowing::Operator))
+}
+
+/// `written`, the operator of a row `=` or `<>` over `width` field pairs,
+/// where the catalog resolves it to a value-preserving `written` for each
+/// pair.
+fn row_operator<C: crate::Context>(
+    context: &mut C,
+    expression: &sqlparser::ast::Expr,
+    written: &BinaryOperator,
+    width: usize,
+) -> Result<Option<BinaryOperator>, C::Error> {
+    let Some(comparisons) = context.row_coercions(expression)? else {
+        return Ok(None);
+    };
+    if comparisons.len() != width {
+        return Ok(None);
+    }
+    for comparison in &comparisons {
+        let Some(comparison) = comparison else {
+            return Ok(None);
+        };
+        if !comparison_preserves(context, comparison, written)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(written.clone()))
 }
 
 fn quantified_operator<C: crate::Context>(
@@ -510,6 +550,7 @@ pub(crate) mod tests {
     pub(crate) struct Catalog {
         pub(crate) operator: Option<OperatorCoercions<u32, u32, u32>>,
         pub(crate) quantified: Option<QuantifiedCoercions<u32, u32, u32>>,
+        pub(crate) row: Option<Vec<Option<OperatorCoercions<u32, u32, u32>>>>,
         pub(crate) membership: Option<MembershipCoercions<u32, u32, u32>>,
         pub(crate) range: Option<RangeCoercions<u32, u32, u32>>,
         pub(crate) pattern: Option<PatternCoercions<u32, u32, u32, u32>>,
@@ -559,6 +600,13 @@ pub(crate) mod tests {
             _: &Expr,
         ) -> Result<Option<MembershipCoercions<u32, u32, u32>>, Self::Error> {
             Ok(self.membership.clone())
+        }
+
+        fn row_coercions(
+            &mut self,
+            _: &Expr,
+        ) -> Result<Option<Vec<Option<OperatorCoercions<u32, u32, u32>>>>, Self::Error> {
+            Ok(self.row.clone())
         }
 
         fn range_coercions(
@@ -680,7 +728,44 @@ pub(crate) mod tests {
 
     /// Checks whether a predicate can narrow its inputs.
     fn safe(context: &mut Catalog, text: &str) -> bool {
-        !matches!(narrowing(context, &parse(text)).expect("catalog"), Narrowing::Unsupported)
+        let options = crate::PostgreSqlOptions::default();
+        !matches!(
+            narrowing(&PostgreSqlDialect {}, &options, context, &parse(text)).expect("catalog"),
+            Narrowing::Unsupported
+        )
+    }
+
+    #[test]
+    fn row_narrowing_requires_a_preserving_written_operator_per_field() {
+        let mut context = Catalog { operator: Some(comparison()), ..Catalog::default() };
+        for expression in ["(1, 2) = (3, 4)", "ROW(1, 2) = ROW(3, 4)"] {
+            for (row, expected) in [
+                (None, false),
+                (Some(vec![Some(comparison()), Some(comparison())]), true),
+                (Some(vec![Some(comparison())]), false),
+                (Some(vec![Some(comparison()), None]), false),
+                (
+                    Some(vec![
+                        Some(comparison()),
+                        Some(OperatorCoercions { operator: 2, ..comparison() }),
+                    ]),
+                    false,
+                ),
+                (
+                    Some(vec![
+                        Some(comparison()),
+                        Some(OperatorCoercions { left: Some(conversion(3)), ..comparison() }),
+                    ]),
+                    false,
+                ),
+            ] {
+                context.row = row;
+                assert_eq!(safe(&mut context, expression), expected, "{expression}");
+            }
+        }
+        context.row = Some(vec![Some(comparison()), Some(comparison())]);
+        assert!(!safe(&mut context, "(1, 2) <> (3, 4)"));
+        assert!(!safe(&mut context, "(1, 2) = (3, 4, 5)"));
     }
 
     #[test]

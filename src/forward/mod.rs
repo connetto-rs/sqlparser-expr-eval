@@ -10,6 +10,7 @@ pub(crate) mod fold;
 mod functions;
 mod literals;
 mod resolved;
+mod rows;
 
 use alloc::vec::Vec;
 use core::cell::Cell;
@@ -161,7 +162,8 @@ pub(super) fn comparison_reading<D: EvalDialect, C: Context>(
 /// Flattened chain interiors combine uncorrelated child readings and may be
 /// weaker than standalone evaluation.
 ///
-/// Context-answered, skipped and depth-limited occurrences have no entry.
+/// Context-answered, skipped and depth-limited occurrences have no entry, nor
+/// have the row constructors a row comparison reads field by field.
 /// A zero correlation budget still collects leave-one-out readings.
 ///
 /// # Errors

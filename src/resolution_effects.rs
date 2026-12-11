@@ -19,6 +19,11 @@ pub(crate) fn volatility<C: Context>(
             op: sqlparser::ast::UnaryOperator::Minus | sqlparser::ast::UnaryOperator::Plus,
             expr,
         } if crate::syntax::signed_number(expr, true).is_some() => Volatility::Immutable,
+        _ if crate::support::spelled_row_comparison(expression) => {
+            context
+                .row_coercions(expression)?
+                .map_or(Ok(Volatility::Volatile), |comparisons| fields(context, &comparisons))?
+        }
         Expr::BinaryOp { .. }
         | Expr::UnaryOp { .. }
         | Expr::IsDistinctFrom(_, _)
@@ -110,14 +115,7 @@ pub(crate) fn volatility<C: Context>(
                             (comparison, elements, array)
                         }
                         crate::QuantifiedCoercions::Row(comparisons) => {
-                            let mut result = Volatility::Immutable;
-                            for comparison in comparisons {
-                                result = result.max(match comparison {
-                                    Some(comparison) => operator(context, &comparison)?,
-                                    None => Volatility::Volatile,
-                                });
-                            }
-                            return Ok(result);
+                            return fields(context, &comparisons);
                         }
                     };
                     let mut result =
@@ -213,6 +211,22 @@ fn operator<C: Context>(
     Ok(operator_handle(context, &resolution.operator)?
         .max(optional(context, resolution.left.as_ref())?)
         .max(optional(context, resolution.right.as_ref())?))
+}
+
+/// The volatility of one comparison per field, an unproved field volatile.
+#[expect(clippy::type_complexity, reason = "field plans carry the context's catalog handles")]
+fn fields<C: Context>(
+    context: &mut C,
+    comparisons: &[Option<OperatorCoercions<C::Operator, C::Cast, C::Type>>],
+) -> Result<Volatility, C::Error> {
+    let mut result = Volatility::Immutable;
+    for comparison in comparisons {
+        result = result.max(match comparison {
+            Some(comparison) => operator(context, comparison)?,
+            None => Volatility::Volatile,
+        });
+    }
+    Ok(result)
 }
 
 fn optional<C: Context>(
@@ -387,6 +401,44 @@ mod tests {
                 volatility(&mut context, &parse("1 = ANY(ARRAY[2, 3])")).expect("catalog"),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn row_comparison_effects_include_every_field() {
+        let mut context = Catalog { operator: Some(comparison()), ..Catalog::default() };
+        for (row, expected) in [
+            (None, Volatility::Volatile),
+            (Some(vec![Some(comparison()), Some(comparison())]), Volatility::Immutable),
+            (
+                Some(vec![
+                    Some(comparison()),
+                    Some(OperatorCoercions { operator: 3, ..comparison() }),
+                ]),
+                Volatility::Stable,
+            ),
+            (
+                Some(vec![
+                    Some(comparison()),
+                    Some(OperatorCoercions { left: Some(conversion(3)), ..comparison() }),
+                ]),
+                Volatility::Stable,
+            ),
+            (Some(vec![Some(comparison()), None]), Volatility::Volatile),
+        ] {
+            context.row = row;
+            for expression in [
+                "(1, 2) = (3, 4)",
+                "ROW(1, 2) <> ROW(3, 4)",
+                "(1, 2) IS DISTINCT FROM (3, 4)",
+                "(1, 2) IS NOT DISTINCT FROM (3, 4)",
+            ] {
+                assert_eq!(
+                    volatility(&mut context, &parse(expression)).expect("catalog"),
+                    expected,
+                    "{expression}"
+                );
+            }
         }
     }
 

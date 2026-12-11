@@ -371,6 +371,13 @@ impl<'expression, D: EvalDialect, C: Units> Walk<'expression, '_, D, C> {
             Expr::UnaryOp { op, expr } => self.unary(expression, *op, expr)?,
             Expr::BinaryOp { left, op, right } => self.binary(expression, left, op, right)?,
             Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => {
+                if let Some((left_fields, right_fields)) =
+                    support::row_operands(self.dialect, self.options, left, right)
+                {
+                    let equals = BinaryOperator::Eq;
+                    self.row(expression, [left, right], &left_fields, &right_fields, &equals)?;
+                    return Ok(None);
+                }
                 let facts = [node(self, left)?, node(self, right)?];
                 if self.compares(expression, &BinaryOperator::Eq)? {
                     self.agree(expression, facts);
@@ -541,6 +548,12 @@ impl<'expression, D: EvalDialect, C: Units> Walk<'expression, '_, D, C> {
         written: &BinaryOperator,
         right: &'expression Expr,
     ) -> Result<Fact<C>, C::Error> {
+        if let Some((left_fields, right_fields)) =
+            support::row_equality_operands(self.dialect, self.options, left, written, right)
+        {
+            self.row(expression, [left, right], &left_fields, &right_fields, written)?;
+            return Ok(None);
+        }
         let left_fact = node(self, left)?;
         let right_fact = node(self, right)?;
         if matches!(written, BinaryOperator::And | BinaryOperator::Or) {
@@ -567,6 +580,55 @@ impl<'expression, D: EvalDialect, C: Units> Walk<'expression, '_, D, C> {
             }
             _ => Some(UnitFact::Unknown),
         })
+    }
+
+    /// A comparison of the rows `operands`, whose field pairs agree where
+    /// the operator each pair compares by is a built-in comparison.
+    fn row(
+        &mut self,
+        expression: &'expression Expr,
+        operands: [&'expression Expr; 2],
+        left: &[&'expression Expr],
+        right: &[&'expression Expr],
+        written: &BinaryOperator,
+    ) -> Result<(), C::Error> {
+        for operand in operands {
+            node(self, operand)?;
+        }
+        if left.len() != right.len() {
+            return Ok(());
+        }
+        let comparisons = if self.context.has_catalog() {
+            match self.context.row_coercions(expression)? {
+                Some(comparisons) if comparisons.len() == left.len() => Some(comparisons),
+                _ => return Ok(()),
+            }
+        } else {
+            None
+        };
+        for (position, (left, right)) in left.iter().zip(right).enumerate() {
+            let compares = match comparisons.as_ref().map(|comparisons| &comparisons[position]) {
+                None => is_comparison(written),
+                Some(Some(comparison)) => self.compares_with(comparison)?,
+                Some(None) => false,
+            };
+            if compares {
+                let facts = [self.recorded(left), self.recorded(right)];
+                self.agree(expression, facts);
+                self.pair(left, right);
+            }
+        }
+        Ok(())
+    }
+
+    /// The fact the walk recorded for `expression`.
+    fn recorded(&self, expression: &Expr) -> Fact<C> {
+        let address = address(expression);
+        self.facts
+            .iter()
+            .rev()
+            .find(|(occurrence, _)| *occurrence == address)
+            .map(|(_, fact)| fact.clone())
     }
 
     /// The sum or the difference of two operands of one unit.

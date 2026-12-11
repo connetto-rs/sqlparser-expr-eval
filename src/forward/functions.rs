@@ -2198,6 +2198,22 @@ pub(super) fn is_distinct<D: EvalDialect, C: Context>(
     right: &Expr,
     negated: bool,
 ) -> Result<Evaluation<C::Type>, C::Error> {
+    match support::row_operands(state.dialect, state.options, left, right) {
+        Some((left_fields, right_fields)) => {
+            super::rows::distinct(state, &left_fields, &right_fields, negated)
+        }
+        None => value_distinct(state, left, right, negated),
+    }
+}
+
+/// `x IS [NOT] DISTINCT FROM y` over the values of `x` and `y`, a row
+/// constructor read whole.
+pub(super) fn value_distinct<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    left: &Expr,
+    right: &Expr,
+    negated: bool,
+) -> Result<Evaluation<C::Type>, C::Error> {
     let left = forward(state, left)?;
     let right = forward(state, right)?;
     if left.is_impossible() || right.is_impossible() {

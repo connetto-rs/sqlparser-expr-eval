@@ -306,6 +306,20 @@ fn a_nullable_reference_settles_where_its_null_is_handled() {
 }
 
 #[test]
+fn a_row_comparison_settles_where_each_field_comparison_does() {
+    for sql in [
+        "(mass, count) = (1.5, 2)",
+        "ROW(count, label) <> ROW(3, 'a')",
+        "(count, label) IS DISTINCT FROM (2, 'b')",
+        "(count, label) IS NOT DISTINCT FROM (3, label)",
+        "(mass, count) = (1.5, 2, 3)",
+    ] {
+        assert_eq!(open_at(sql, &mut scope()), Vec::<String>::new(), "{sql}");
+    }
+    assert_eq!(open_at("(mass, count) = (opaque(mass), 2)", &mut scope()), ["opaque(mass)"]);
+}
+
+#[test]
 fn a_callee_settles_only_where_the_context_declares_its_body_folds() {
     assert_eq!(open_at("folding(mass) > 2", &mut masses()), Vec::<String>::new());
     assert_eq!(open_at("opaque(mass) > 2", &mut masses()), ["opaque(mass)"]);

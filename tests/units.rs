@@ -382,6 +382,33 @@ impl Context for Lab {
         }))
     }
 
+    /// Each field compares by the written operator, `=` under
+    /// `IS [NOT] DISTINCT FROM`, and a parenthesised field resolves none.
+    fn row_coercions(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<
+        Option<Vec<Option<OperatorCoercions<String, core::convert::Infallible, String>>>>,
+        ParserError,
+    > {
+        let (operator, left) = match expression {
+            Expr::BinaryOp { left, op, .. } => (op.to_string(), left),
+            Expr::IsDistinctFrom(left, _) | Expr::IsNotDistinctFrom(left, _) => {
+                ("=".to_string(), left)
+            }
+            _ => return Ok(None),
+        };
+        let Expr::Tuple(fields) = left.as_ref() else {
+            return Ok(None);
+        };
+        Ok(Some(
+            fields
+                .iter()
+                .map(|field| (!matches!(field, Expr::Nested(_))).then(|| comparison(&operator)))
+                .collect(),
+        ))
+    }
+
     /// A literal arm resolves no comparison.
     fn case_comparison(
         &mut self,
@@ -609,6 +636,16 @@ const ROWS: &[Row] = &[
     row("mass IS DISTINCT FROM tissue_mass", Nothing)
         .refuses(&[Mismatch("mass IS DISTINCT FROM tissue_mass", "g", "mg")])
         .pairs(&[("mass", "tissue_mass")]),
+    row("(mass, duration) = (tissue_mass, 6)", Nothing)
+        .refuses(&[Mismatch("(mass, duration) = (tissue_mass, 6)", "g", "mg")])
+        .pairs(&[("mass", "tissue_mass")]),
+    row("(mass, tare) IS NOT DISTINCT FROM (tissue_mass, mass)", Nothing)
+        .refuses(&[Mismatch("(mass, tare) IS NOT DISTINCT FROM (tissue_mass, mass)", "g", "mg")])
+        .pairs(&[("mass", "tare"), ("mass", "tissue_mass")]),
+    row("ROW(mass) <> ROW(tissue_mass)", Nothing)
+        .refuses(&[Mismatch("ROW(mass) <> ROW(tissue_mass)", "g", "mg")])
+        .pairs(&[("mass", "tissue_mass")])
+        .postgres_only(),
     row("round(reading)", Is("Cel")),
     row("round(mass, 2)", Is("g")),
     row("trunc(mass)", Is("g")),
@@ -742,6 +779,16 @@ const CATALOG_ROWS: &[Row] = &[
     row("-reading", Unknown).refuses(&[Refused::Scale("-reading", "Cel")]),
     row("+mass", Unknown),
     row("mass IS DISTINCT FROM tissue_mass", Nothing),
+    row("(mass, duration) = (tissue_mass, 6)", Nothing)
+        .refuses(&[Mismatch("(mass, duration) = (tissue_mass, 6)", "g", "mg")])
+        .pairs(&[("mass", "tissue_mass")]),
+    row("(mass, duration) IS DISTINCT FROM (tissue_mass, 6)", Nothing)
+        .refuses(&[Mismatch("(mass, duration) IS DISTINCT FROM (tissue_mass, 6)", "g", "mg")])
+        .pairs(&[("mass", "tissue_mass")]),
+    row("(mass, duration) <> (tissue_mass, 6)", Nothing),
+    row("((mass), duration) = (tissue_mass, 6)", Nothing),
+    row("ROW(mass, duration) = ROW(tissue_mass, 6)", Nothing),
+    row("(mass, duration) = (tissue_mass, 6, 7)", Nothing),
     row("mass BETWEEN tare AND tissue_mass", Nothing)
         .refuses(&[Mismatch("mass BETWEEN tare AND tissue_mass", "g", "mg")])
         .pairs(&[("mass", "tare"), ("mass", "tissue_mass")]),

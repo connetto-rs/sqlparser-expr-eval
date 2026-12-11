@@ -188,6 +188,11 @@ impl<'walk, 'expression, D: EvalDialect, C: Context> Walk<'walk, 'expression, D,
                 })
             }
             Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => {
+                if let Some((left_fields, right_fields)) =
+                    support::row_operands(self.dialect, self.options, left, right)
+                {
+                    return self.row(&left_fields, &right_fields);
+                }
                 self.settled_operands(&[left, right], |walk, [left, right]| {
                     Ok(!left.may_raise()
                         && !right.may_raise()
@@ -279,6 +284,11 @@ impl<'walk, 'expression, D: EvalDialect, C: Context> Walk<'walk, 'expression, D,
         op: &BinaryOperator,
         right: &'expression Expr,
     ) -> Result<Verdict, C::Error> {
+        if let Some((left_fields, right_fields)) =
+            support::row_equality_operands(self.dialect, self.options, left, op, right)
+        {
+            return self.row(&left_fields, &right_fields);
+        }
         if *op == BinaryOperator::Eq
             && let Some(operand) = self.dialect.null_equals_operand(left, right, self.options)
         {
@@ -317,6 +327,30 @@ impl<'walk, 'expression, D: EvalDialect, C: Context> Walk<'walk, 'expression, D,
                 && walk.raise_settles((left, left_evaluation), (right, right_evaluation))?
                 && walk.raise_settles((right, right_evaluation), (left, left_evaluation))?)
         })
+    }
+
+    /// A comparison of rows of `left` and `right` fields settles where each
+    /// field pair compares settled operands that never raise, and rows of
+    /// different widths always raise.
+    fn row(
+        &mut self,
+        left: &[&'expression Expr],
+        right: &[&'expression Expr],
+    ) -> Result<Verdict, C::Error> {
+        if left.len() != right.len() {
+            return Ok(Verdict::Settles);
+        }
+        let operands: Vec<&'expression Expr> = left.iter().chain(right).copied().collect();
+        let Some(evaluations) = self.operands(&operands)? else {
+            return Ok(Verdict::Below);
+        };
+        let (left, right) = evaluations.split_at(left.len());
+        let settles = left.iter().zip(right).all(|(left, right)| {
+            !left.may_raise()
+                && !right.may_raise()
+                && self.comparison_settles(left, &BinaryOperator::Eq, right)
+        });
+        Ok(if settles { Verdict::Settles } else { Verdict::Here })
     }
 
     /// Whether a strict operator always raises in every binding where its
