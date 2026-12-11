@@ -56,7 +56,7 @@ pub(super) fn comparison<C: Context>(
                 Some(kind)
                     if matches!(
                         kind.catalog_name(),
-                        "timestamptz" | "time" | "timetz" | "interval"
+                        "uuid" | "timestamptz" | "time" | "timetz" | "interval"
                     ) =>
                 {
                     ordered_values(left.values(), right.values(), ValueOrder::Values, op)
@@ -854,6 +854,48 @@ mod tests {
             assert!(result.rows.may_be_true(), "{target}");
             assert!(!result.rows.may_be_false(), "{target}");
             assert!(!result.error, "{target}");
+        }
+    }
+
+    /// Two `uuid` values under each operator, as PostgreSQL 18 answers
+    /// them, spelled in upper case and without hyphens, and against an
+    /// untyped literal, a `NULL` and a column.
+    #[test]
+    fn uuid_constants_compare_as_postgres_orders_them() {
+        const UUID: &str = "6f1c2b3a-0d4e-4f5a-8b6c-7d8e9f0a1b2c";
+        let operators = ["=", "<>", "<", "<=", ">", ">="];
+        for (left, right, answers) in [
+            (UUID, UUID, [true, false, false, true, false, true]),
+            (UUID, "6F1C2B3A-0D4E-4F5A-8B6C-7D8E9F0A1B2C", [true, false, false, true, false, true]),
+            (UUID, "6f1c2b3a0d4e4f5a8b6c7d8e9f0a1b2c", [true, false, false, true, false, true]),
+            (UUID, "6f1c2b3a-0d4e-4f5a-8b6c-7d8e9f0a1b2d", [false, true, true, true, false, false]),
+            (
+                "00000000-0000-0000-0000-0000000000ff",
+                "01000000-0000-0000-0000-000000000000",
+                [false, true, true, true, false, false],
+            ),
+        ] {
+            for (operator, answer) in operators.into_iter().zip(answers) {
+                for condition in [
+                    format!("'{left}'::uuid {operator} '{right}'::uuid"),
+                    format!("'{left}'::uuid {operator} '{right}'"),
+                ] {
+                    let result = read(ColumnContext::new(), &condition);
+                    assert_eq!(result.may_be_true(), answer, "{condition}");
+                    assert_eq!(result.may_be_false(), !answer, "{condition}");
+                    assert!(!result.may_raise(), "{condition} never raises");
+                }
+            }
+        }
+        for operator in operators {
+            let condition = format!("'{UUID}'::uuid {operator} NULL::uuid");
+            let result = read(ColumnContext::new(), &condition);
+            assert!(result.is_always_null(), "{condition}");
+            assert!(!result.may_raise(), "{condition} never raises");
+            let condition = format!("p {operator} '{UUID}'::uuid");
+            let result = read(typed_columns(), &condition);
+            assert!(result.may_be_true() && result.may_be_false(), "{condition}");
+            assert!(!result.may_raise(), "{condition} never raises");
         }
     }
 
