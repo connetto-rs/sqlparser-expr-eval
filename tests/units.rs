@@ -383,7 +383,7 @@ impl Context for Lab {
     }
 
     /// Each field compares by the written operator, `=` under
-    /// `IS [NOT] DISTINCT FROM`.
+    /// `IS [NOT] DISTINCT FROM`, and a parenthesised field resolves none.
     fn row_coercions(
         &mut self,
         expression: &Expr,
@@ -401,7 +401,12 @@ impl Context for Lab {
         let Expr::Tuple(fields) = left.as_ref() else {
             return Ok(None);
         };
-        Ok(Some(fields.iter().map(|_| Some(comparison(&operator))).collect()))
+        Ok(Some(
+            fields
+                .iter()
+                .map(|field| (!matches!(field, Expr::Nested(_))).then(|| comparison(&operator)))
+                .collect(),
+        ))
     }
 
     /// A literal arm resolves no comparison.
@@ -781,6 +786,9 @@ const CATALOG_ROWS: &[Row] = &[
         .refuses(&[Mismatch("(mass, duration) IS DISTINCT FROM (tissue_mass, 6)", "g", "mg")])
         .pairs(&[("mass", "tissue_mass")]),
     row("(mass, duration) <> (tissue_mass, 6)", Nothing),
+    row("((mass), duration) = (tissue_mass, 6)", Nothing),
+    row("ROW(mass, duration) = ROW(tissue_mass, 6)", Nothing),
+    row("(mass, duration) = (tissue_mass, 6, 7)", Nothing),
     row("mass BETWEEN tare AND tissue_mass", Nothing)
         .refuses(&[Mismatch("mass BETWEEN tare AND tissue_mass", "g", "mg")])
         .pairs(&[("mass", "tare"), ("mass", "tissue_mass")]),

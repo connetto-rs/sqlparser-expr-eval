@@ -976,6 +976,10 @@ fn row_comparison_plans_apply_each_field_conversion() {
         let unanswered = read_under(sql, &mut Catalog);
         assert!(unanswered.constant().is_none() && unanswered.may_raise(), "{sql}");
     }
+    let unequal = read_under("('1', '2') = (1, 2, 3)", &mut RowCatalog { missing: false });
+    assert!(unequal.always_raises());
+    let miscounted = read_under("('1', '2', '3') = (1, 2, 3)", &mut RowCatalog { missing: false });
+    assert!(miscounted.constant().is_none() && !miscounted.always_raises());
 }
 
 #[test]

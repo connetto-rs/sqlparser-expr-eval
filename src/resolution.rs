@@ -765,6 +765,7 @@ pub(crate) mod tests {
         }
         context.row = Some(vec![Some(comparison()), Some(comparison())]);
         assert!(!safe(&mut context, "(1, 2) <> (3, 4)"));
+        assert!(!safe(&mut context, "(1, 2) = (3, 4, 5)"));
     }
 
     #[test]

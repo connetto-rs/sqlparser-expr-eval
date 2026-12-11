@@ -555,10 +555,7 @@ fn shape<D: EvalDialect, C: Context>(
             if let Some((left_fields, right_fields)) =
                 support::row_equality_operands(state.dialect, state.options, left, op, right)
             {
-                let Some(op) = CmpOp::of(operator) else {
-                    return Ok(());
-                };
-                return row_comparison(state, &left_fields, &right_fields, op, outcomes);
+                return row_comparison(state, &left_fields, &right_fields, operator, outcomes);
             }
             if !state.context.has_catalog()
                 && *operator == BinaryOperator::Eq
@@ -1464,17 +1461,14 @@ fn row_comparison<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     left: &[&Expr],
     right: &[&Expr],
-    op: CmpOp,
+    op: &BinaryOperator,
     outcomes: Outcomes,
 ) -> Result<(), C::Error> {
-    let field = match op {
-        CmpOp::Eq if outcomes.truth => Outcomes::TRUE,
-        CmpOp::NotEq if outcomes.falsity => Outcomes::FALSE,
+    let (op, field) = match op {
+        BinaryOperator::Eq if outcomes.truth => (CmpOp::Eq, Outcomes::TRUE),
+        BinaryOperator::NotEq if outcomes.falsity => (CmpOp::NotEq, Outcomes::FALSE),
         _ => return Ok(()),
     };
-    if left.len() != right.len() {
-        return Ok(());
-    }
     for (left, right) in left.iter().zip(right) {
         comparison(state, left, right, op, field)?;
     }
@@ -1492,7 +1486,7 @@ fn row_distinct<D: EvalDialect, C: Context>(
     outcomes: Outcomes,
 ) -> Result<(), C::Error> {
     let same = if negated { outcomes.truth } else { outcomes.falsity };
-    if !same || left.len() != right.len() {
+    if !same {
         return Ok(());
     }
     for (left, right) in left.iter().zip(right) {
@@ -3297,11 +3291,25 @@ mod tests {
             let guarantees = implied_with(row_context(Rows::ONE), &parse(sql), outcomes);
             assert!(!guarantees.is_impossible(), "{sql} {outcomes:?}");
             for field in ["o", "k"] {
-                let open = guarantees
-                    .reference(&field.to_string())
-                    .is_none_or(|held| held.may_be_null() && held.may_be(&PgValue::Integer(3)));
-                assert!(open, "{sql} {outcomes:?} {field}");
+                assert!(
+                    guarantees.reference(&field.to_string()).is_none(),
+                    "{sql} {outcomes:?} {field}"
+                );
             }
+        }
+    }
+
+    /// A comparison of rows of different widths raises, so it takes no
+    /// outcome.
+    #[test]
+    fn a_comparison_of_rows_of_different_widths_takes_no_outcome() {
+        for (sql, outcomes) in [
+            ("(o, k) = (1, 5, 6)", Outcomes::TRUE),
+            ("(o, k) <> (1, 5, 6)", Outcomes::FALSE),
+            ("(o, k) IS NOT DISTINCT FROM (1, 5, 6)", Outcomes::TRUE),
+        ] {
+            let guarantees = implied_with(row_context(Rows::ONE), &parse(sql), outcomes);
+            assert!(guarantees.is_impossible(), "{sql} {outcomes:?}");
         }
     }
 
