@@ -511,6 +511,30 @@ pub trait Context {
         Ok(None)
     }
 
+    /// Resolves a comparison between two row constructors at its original
+    /// occurrence, one field comparison per field pair in written order with
+    /// `None` for an unproved field.
+    ///
+    /// The comparison is `=` or `<>`, each field compared by the operator of
+    /// that name, or `IS [NOT] DISTINCT FROM`, each field compared by `=`.
+    ///
+    /// # Errors
+    /// Returns the catalog's resolution error.
+    #[expect(
+        clippy::type_complexity,
+        reason = "resolution preserves distinct catalog handle kinds"
+    )]
+    fn row_coercions(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<
+        Option<Vec<Option<crate::OperatorCoercions<Self::Operator, Self::Cast, Self::Type>>>>,
+        Self::Error,
+    > {
+        let _ = expression;
+        Ok(None)
+    }
+
     /// Resolves a range comparison at its original occurrence.
     ///
     /// # Errors

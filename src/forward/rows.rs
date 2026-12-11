@@ -1,0 +1,179 @@
+//! Comparisons between two row constructors, read field by field as
+//! PostgreSQL rewrites them.
+
+use sql_values::postgres::BuiltinType;
+use sqlparser::ast::{BinaryOperator, Expr};
+
+use super::{State, fold, forward, functions, resolved};
+use crate::{Context, EvalDialect, Evaluation, Outcomes, Type, support};
+
+/// The field readings of a row comparison combined under `AND` or `OR`.
+struct Chain {
+    and: bool,
+    outcomes: Outcomes,
+    error: bool,
+    deciding: bool,
+}
+
+impl Chain {
+    fn new(and: bool) -> Self {
+        let outcomes = if and { Outcomes::TRUE } else { Outcomes::FALSE };
+        Self { and, outcomes, error: false, deciding: false }
+    }
+
+    fn push<Handle: Clone + Ord + core::fmt::Debug>(&mut self, field: &Evaluation<Handle>) {
+        let outcomes = field.outcomes();
+        let combine = if self.and { support::and_outcomes_set } else { support::or_outcomes_set };
+        self.outcomes = combine(self.outcomes, outcomes);
+        self.deciding |= if self.and { outcomes.falsity } else { outcomes.truth };
+        self.error |= field.may_raise();
+    }
+
+    /// The combined reading, where a field that decides the chain may run
+    /// first and spare the engine a field that would raise.
+    fn finish<Handle: Clone + Ord + core::fmt::Debug>(self) -> Evaluation<Handle> {
+        let decided = if self.and { Outcomes::FALSE } else { Outcomes::TRUE };
+        let outcomes = if self.deciding { self.outcomes.union(decided) } else { self.outcomes };
+        Evaluation::condition(outcomes, self.error)
+    }
+}
+
+/// `(left, ...) op (right, ...)` for `op` `=` or `<>`, each field pair
+/// compared by `op`, under `AND` for `=` and `OR` for `<>`.
+pub(super) fn comparison<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    left: &[&Expr],
+    op: &BinaryOperator,
+    right: &[&Expr],
+) -> Result<Evaluation<C::Type>, C::Error> {
+    if left.len() != right.len() {
+        return Ok(Evaluation::raising(Type::Builtin(BuiltinType::Boolean)));
+    }
+    let mut chain = Chain::new(*op == BinaryOperator::Eq);
+    for (left, right) in left.iter().zip(right) {
+        chain.push(&fold::comparison(state, left, op, right)?);
+    }
+    Ok(chain.finish())
+}
+
+/// [`comparison`] through the operator and the conversions the catalog
+/// resolves for each field pair of `occurrence`.
+pub(super) fn resolved<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    occurrence: &Expr,
+    left: &[&Expr],
+    op: &BinaryOperator,
+    right: &[&Expr],
+) -> Result<Option<Evaluation<C::Type>>, C::Error> {
+    if left.len() != right.len() {
+        return Ok(Some(Evaluation::raising(Type::Builtin(BuiltinType::Boolean))));
+    }
+    let Some(comparisons) = state.context.row_coercions(occurrence)? else {
+        return resolved::unresolved_operands(state, left.iter().chain(right).copied());
+    };
+    if comparisons.len() != left.len() {
+        return Ok(Some(Evaluation::unknown(Type::Builtin(BuiltinType::Boolean))));
+    }
+    let mut chain = Chain::new(*op == BinaryOperator::Eq);
+    for ((left, right), comparison) in left.iter().zip(right).zip(&comparisons) {
+        let left_value = forward(state, left)?;
+        let right_value = forward(state, right)?;
+        let field = match comparison {
+            Some(comparison) => {
+                resolved::operator(state, comparison, left_value, right_value, Some((left, right)))?
+            }
+            None => Evaluation::unknown(Type::Builtin(BuiltinType::Boolean)),
+        };
+        chain.push(&field);
+    }
+    Ok(Some(chain.finish()))
+}
+
+/// `(left, ...) IS [NOT] DISTINCT FROM (right, ...)`, each field pair read
+/// `IS DISTINCT FROM` under `OR`, which `IS NOT DISTINCT FROM` negates.
+pub(super) fn distinct<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    left: &[&Expr],
+    right: &[&Expr],
+    negated: bool,
+) -> Result<Evaluation<C::Type>, C::Error> {
+    if left.len() != right.len() {
+        return Ok(Evaluation::raising(Type::Builtin(BuiltinType::Boolean)));
+    }
+    let mut chain = Chain::new(false);
+    for (left, right) in left.iter().zip(right) {
+        chain.push(&functions::value_distinct(state, left, right, false)?);
+    }
+    let distinct = chain.finish();
+    Ok(if negated {
+        Evaluation::condition(support::not_outcomes(distinct.outcomes()), distinct.may_raise())
+    } else {
+        distinct
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use sql_values::postgres::BuiltinType;
+
+    use crate::{
+        domain::{Evaluation, Outcomes},
+        scalar::Type,
+        test_context::{ColumnContext, read},
+    };
+
+    /// The non-`NULL` integer columns `a` to `d`, none of which raises.
+    fn integers() -> ColumnContext {
+        ["a", "b", "c", "d"].into_iter().fold(ColumnContext::new(), |context, name| {
+            context.with_column(
+                name,
+                Evaluation::unknown(Type::Builtin(BuiltinType::Integer))
+                    .with_null(false)
+                    .with_error(false),
+            )
+        })
+    }
+
+    #[test]
+    fn a_row_comparison_reads_as_its_field_comparisons() {
+        for (row, fields) in [
+            ("(a, b) = (c, d)", "(a = c) AND (b = d)"),
+            ("(a, b) <> (c, d)", "(a <> c) OR (b <> d)"),
+            ("(a, b) = (a, b)", "(a = a) AND (b = b)"),
+            ("(a, b) <> (a, b)", "(a <> a) OR (b <> b)"),
+            ("ROW(a) = ROW(c)", "a = c"),
+            ("(a, b, c) = (b, c, d)", "(a = b) AND (b = c) AND (c = d)"),
+            ("(1, NULL) = (2, a)", "(1 = 2) AND (NULL = a)"),
+            ("(1, NULL) = (1, a)", "(1 = 1) AND (NULL = a)"),
+            ("(1, NULL) <> (2, a)", "(1 <> 2) OR (NULL <> a)"),
+            ("(a, 1 / 0) = (c, 1)", "(a = c) AND (1 / 0 = 1)"),
+            (
+                "(a, b) IS DISTINCT FROM (c, NULL)",
+                "a IS DISTINCT FROM c OR b IS DISTINCT FROM NULL",
+            ),
+            (
+                "(a, NULL) IS NOT DISTINCT FROM (a, NULL)",
+                "NOT (a IS DISTINCT FROM a OR NULL IS DISTINCT FROM NULL)",
+            ),
+        ] {
+            let (row_reading, field_reading) = (read(integers(), row), read(integers(), fields));
+            assert_eq!(row_reading.outcomes(), field_reading.outcomes(), "{row}");
+            assert_eq!(row_reading.may_raise(), field_reading.may_raise(), "{row}");
+        }
+        let equal = read(integers(), "(a, b) = (a, b)");
+        assert_eq!(equal.outcomes(), Outcomes::TRUE);
+        assert!(!equal.may_raise());
+    }
+
+    #[test]
+    fn rows_of_different_widths_always_raise() {
+        for row in [
+            "(a, b) = (c, d, a)",
+            "ROW(a) <> (c, d)",
+            "(a, b) IS DISTINCT FROM (c, d, a)",
+            "(a, b, c) IS NOT DISTINCT FROM (c, d)",
+        ] {
+            assert!(read(integers(), row).always_raises(), "{row}");
+        }
+    }
+}

@@ -15,7 +15,7 @@ use crate::{
 
 /// The result of a call or an operator the catalog does not resolve, of
 /// unknown type under the collation its text operands derive.
-fn unresolved_operands<'expression, D: EvalDialect, C: Context>(
+pub(super) fn unresolved_operands<'expression, D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     operands: impl IntoIterator<Item = &'expression Expr>,
 ) -> Result<Option<Evaluation<C::Type>>, C::Error> {
@@ -199,6 +199,11 @@ pub(super) fn evaluate<D: EvalDialect, C: Context>(
         Expr::BinaryOp { left, op, right }
             if !matches!(op, BinaryOperator::And | BinaryOperator::Or) =>
         {
+            if let Some((left_fields, right_fields)) =
+                crate::support::row_equality_operands(state.dialect, state.options, left, op, right)
+            {
+                return super::rows::resolved(state, expression, &left_fields, op, &right_fields);
+            }
             let Some(resolution) = state.context.operator_coercions(expression)? else {
                 return unresolved_operands(state, [left.as_ref(), right.as_ref()]);
             };

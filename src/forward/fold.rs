@@ -853,6 +853,11 @@ pub(super) fn binary<D: EvalDialect, C: Context>(
     op: &BinaryOperator,
     right: &Expr,
 ) -> Result<Evaluation<C::Type>, C::Error> {
+    if let Some((left_fields, right_fields)) =
+        support::row_equality_operands(state.dialect, state.options, left, op, right)
+    {
+        return super::rows::comparison(state, &left_fields, op, &right_fields);
+    }
     match op {
         BinaryOperator::Eq => {
             if let Some(operand) = state.dialect.null_equals_operand(left, right, state.options) {

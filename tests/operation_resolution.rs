@@ -871,7 +871,28 @@ impl Context for RowCatalog {
         >,
         Self::Error,
     > {
-        Catalog.operator(handle)
+        let mut description = Catalog.operator(handle)?;
+        if *handle == NOT_EQUAL
+            && let Some(description) = description.as_mut()
+        {
+            description.builtin = Some(sqlparser::ast::BinaryOperator::NotEq);
+        }
+        Ok(description)
+    }
+
+    fn row_coercions(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<
+        Option<Vec<Option<OperatorCoercions<Self::Operator, Self::Cast, Self::Type>>>>,
+        Self::Error,
+    > {
+        let operator = match expression {
+            Expr::BinaryOp { op: sqlparser::ast::BinaryOperator::NotEq, .. } => NOT_EQUAL,
+            _ => 1,
+        };
+        let field = || OperatorCoercions { operator, left: Some(integer_input()), right: None };
+        Ok(Some(vec![Some(field()), (!self.missing).then(field)]))
     }
 
     fn quantified_coercions(
@@ -911,6 +932,49 @@ impl Context for RowCatalog {
             ),
             false,
         ))
+    }
+}
+
+const NOT_EQUAL: u32 = 6;
+
+/// `sql` read under PostgreSQL through `context`.
+fn read_under<C: Context<Reference = &'static str, Type = u32, Error = Infallible>>(
+    sql: &str,
+    context: &mut C,
+) -> sqlparser_expr_eval::Evaluation<u32> {
+    let dialect = PostgreSqlDialect {};
+    let expression = Parser::new(&dialect)
+        .try_with_sql(sql)
+        .expect("SQL parses")
+        .parse_expr()
+        .expect("expression parses");
+    let Ok(evaluation) = evaluate(
+        &expression,
+        &dialect,
+        &sqlparser_expr_eval::PostgreSqlOptions::default(),
+        context,
+        &Guarantees::new(),
+    );
+    evaluation
+}
+
+#[test]
+fn row_comparison_plans_apply_each_field_conversion() {
+    for (sql, expected) in [
+        ("('1', '2') = (1, 2)", true),
+        ("ROW('1', '2') = ROW(1, 2)", true),
+        ("('1', '2') <> (1, 2)", false),
+        ("('1', '3') = (1, 2)", false),
+        ("('1', '3') <> (1, 2)", true),
+    ] {
+        let evaluation = read_under(sql, &mut RowCatalog { missing: false });
+        assert_eq!(evaluation.constant(), Some(&PgValue::Boolean(expected)), "{sql}");
+        assert!(!evaluation.may_raise(), "{sql}");
+    }
+    for sql in ["('1', '2') = (1, 2)", "('1', '2') <> (1, 2)"] {
+        assert!(read_under(sql, &mut RowCatalog { missing: true }).constant().is_none(), "{sql}");
+        let unanswered = read_under(sql, &mut Catalog);
+        assert!(unanswered.constant().is_none() && unanswered.may_raise(), "{sql}");
     }
 }
 

@@ -490,7 +490,12 @@ fn single_node<D: EvalDialect, C: Context>(
 ) -> Result<(), C::Error> {
     // A shape that may not narrow its inputs still takes no outcome its
     // reading rules out.
-    let operator = match crate::resolution::narrowing(state.context, expression)? {
+    let operator = match crate::resolution::narrowing(
+        state.dialect,
+        state.options,
+        state.context,
+        expression,
+    )? {
         crate::resolution::Narrowing::Unsupported => {
             refute(state, evaluation, outcomes);
             return Ok(());
@@ -547,6 +552,14 @@ fn shape<D: EvalDialect, C: Context>(
         }
         Expr::BinaryOp { left, op, right } => {
             let operator = selected_operator.unwrap_or(op);
+            if let Some((left_fields, right_fields)) =
+                support::row_equality_operands(state.dialect, state.options, left, op, right)
+            {
+                let Some(op) = CmpOp::of(operator) else {
+                    return Ok(());
+                };
+                return row_comparison(state, &left_fields, &right_fields, op, outcomes);
+            }
             if !state.context.has_catalog()
                 && *operator == BinaryOperator::Eq
                 && let Some(operand) = state.dialect.null_equals_operand(left, right, state.options)
@@ -598,8 +611,15 @@ fn shape<D: EvalDialect, C: Context>(
         Expr::IsNotTrue(inner) => boolean_value(state, inner, true, true, outcomes),
         Expr::IsFalse(inner) => boolean_value(state, inner, false, false, outcomes),
         Expr::IsNotFalse(inner) => boolean_value(state, inner, false, true, outcomes),
-        Expr::IsDistinctFrom(left, right) => distinct(state, left, right, false, outcomes),
-        Expr::IsNotDistinctFrom(left, right) => distinct(state, left, right, true, outcomes),
+        Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => {
+            let negated = matches!(expression, Expr::IsNotDistinctFrom(..));
+            match support::row_operands(state.dialect, state.options, left, right) {
+                Some((left_fields, right_fields)) => {
+                    row_distinct(state, &left_fields, &right_fields, negated, outcomes)
+                }
+                None => distinct(state, left, right, negated, outcomes),
+            }
+        }
         Expr::Case { operand, conditions, else_result, .. } => {
             case(
                 state,
@@ -1435,6 +1455,50 @@ fn boolean_value<D: EvalDialect, C: Context>(
         (false, false) => Outcomes::NOT_FALSE,
     };
     node(state, inner, operand)
+}
+
+/// The inputs of `(left, ...) op (right, ...)` taking one outcome, for `op`
+/// `=` or `<>`. Every field pair takes the outcome of a `TRUE` `=` or a
+/// `FALSE` `<>`, while any one pair may decide the other outcomes.
+fn row_comparison<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    left: &[&Expr],
+    right: &[&Expr],
+    op: CmpOp,
+    outcomes: Outcomes,
+) -> Result<(), C::Error> {
+    let field = match op {
+        CmpOp::Eq if outcomes.truth => Outcomes::TRUE,
+        CmpOp::NotEq if outcomes.falsity => Outcomes::FALSE,
+        _ => return Ok(()),
+    };
+    if left.len() != right.len() {
+        return Ok(());
+    }
+    for (left, right) in left.iter().zip(right) {
+        comparison(state, left, right, op, field)?;
+    }
+    Ok(())
+}
+
+/// The inputs of `(left, ...) IS [NOT] DISTINCT FROM (right, ...)` taking
+/// one outcome. Every field pair is not distinct where the rows are not,
+/// while any one pair may make them distinct.
+fn row_distinct<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    left: &[&Expr],
+    right: &[&Expr],
+    negated: bool,
+    outcomes: Outcomes,
+) -> Result<(), C::Error> {
+    let same = if negated { outcomes.truth } else { outcomes.falsity };
+    if !same || left.len() != right.len() {
+        return Ok(());
+    }
+    for (left, right) in left.iter().zip(right) {
+        distinct(state, left, right, true, Outcomes::TRUE)?;
+    }
+    Ok(())
 }
 
 /// The inputs of `x IS [NOT] DISTINCT FROM y` when the predicate is true.
@@ -3200,6 +3264,53 @@ mod tests {
                 assert!(open, "{sql} {outcomes:?} {field}");
             }
         }
+    }
+
+    /// A row comparison whose outcome every field comparison takes narrows
+    /// each field.
+    #[test]
+    fn a_row_comparison_every_field_takes_narrows_each_field() {
+        for (sql, outcomes) in [
+            ("(o, k) = (1, 5)", Outcomes::TRUE),
+            ("ROW(o, k) = ROW(1, 5)", Outcomes::TRUE),
+            ("(o, k) <> (1, 5)", Outcomes::FALSE),
+            ("(o, k) IS NOT DISTINCT FROM (1, 5)", Outcomes::TRUE),
+            ("(o, k) IS DISTINCT FROM (1, 5)", Outcomes::FALSE),
+        ] {
+            let guarantees = implied_with(row_context(Rows::ONE), &parse(sql), outcomes);
+            assert!(holds_only(column(&guarantees, "o"), &[1]), "{sql}");
+            assert!(holds_only(column(&guarantees, "k"), &[5]), "{sql}");
+        }
+    }
+
+    /// A row comparison any one field may decide narrows no field.
+    #[test]
+    fn a_row_comparison_one_field_decides_narrows_no_field() {
+        for (sql, outcomes) in [
+            ("(o, k) = (1, 5)", Outcomes::FALSE),
+            ("(o, k) = (1, 5)", Outcomes::NULL),
+            ("(o, k) <> (1, 5)", Outcomes::TRUE),
+            ("(o, k) <> (1, 5)", Outcomes::NULL),
+            ("(o, k) IS DISTINCT FROM (1, 5)", Outcomes::TRUE),
+            ("(o, k) IS NOT DISTINCT FROM (1, 5)", Outcomes::FALSE),
+        ] {
+            let guarantees = implied_with(row_context(Rows::ONE), &parse(sql), outcomes);
+            assert!(!guarantees.is_impossible(), "{sql} {outcomes:?}");
+            for field in ["o", "k"] {
+                let open = guarantees
+                    .reference(&field.to_string())
+                    .is_none_or(|held| held.may_be_null() && held.may_be(&PgValue::Integer(3)));
+                assert!(open, "{sql} {outcomes:?} {field}");
+            }
+        }
+    }
+
+    /// A row comparison narrows the terms that follow it in a conjunction.
+    #[test]
+    fn a_row_comparison_narrows_the_conjuncts_after_it() {
+        let evaluation =
+            crate::test_context::read(row_context(Rows::ONE), "(o, k) = (1, 5) AND o = 3");
+        assert!(!evaluation.may_be_true());
     }
 
     /// A row membership narrows the terms that follow it in a conjunction.
