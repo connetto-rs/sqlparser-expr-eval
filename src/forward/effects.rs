@@ -2,19 +2,17 @@ use alloc::vec;
 
 use sqlparser::ast::{Expr, FunctionArguments, InTarget};
 
-use crate::{CalleeKind, Context, Volatility, resolution_effects, support};
+use crate::{CalleeKind, Context, Volatility, resolution_effects, support, syntax};
 
 pub(super) fn node<C: Context>(context: &mut C, expression: &Expr) -> Result<Volatility, C::Error> {
-    if support::is_reference(expression) {
+    if syntax::is_reference(expression) {
         return Ok(Volatility::Volatile);
     }
     match expression {
         Expr::Interval(interval) if !matches!(interval.value.as_ref(), Expr::Value(_)) => {
             Ok(Volatility::Volatile)
         }
-        Expr::Function(call) if support::plain_arguments(call).is_none() => {
-            Ok(Volatility::Volatile)
-        }
+        Expr::Function(call) if syntax::plain_arguments(call).is_none() => Ok(Volatility::Volatile),
         Expr::Cast { .. } => Ok(Volatility::Immutable),
         Expr::Function(call) if !context.has_catalog() => {
             if matches!(call.args, FunctionArguments::None) {
@@ -81,7 +79,7 @@ pub(super) fn skipped<C: Context>(
         if depth >= super::DEPTH_LIMIT {
             return Ok(Volatility::Volatile);
         }
-        let expression = support::unnest(expression);
+        let expression = syntax::unnest(expression);
         if support::resolve_reference(context, expression)?.is_some() {
             continue;
         }
@@ -96,10 +94,10 @@ pub(super) fn skipped<C: Context>(
         match expression {
             Expr::Function(call) => {
                 pending.extend(
-                    support::plain_arguments(call)
+                    syntax::plain_arguments(call)
                         .into_iter()
                         .flatten()
-                        .filter_map(support::argument_expression)
+                        .filter_map(syntax::argument_expression)
                         .map(|argument| (argument, child_depth)),
                 );
             }

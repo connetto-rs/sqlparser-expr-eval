@@ -7,7 +7,7 @@ use sql_values::postgres::{BuiltinType, PgArray, PgNumeric, PgValue};
 use sqlparser::ast::{
     BinaryOperator, CastKind, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList,
     FunctionArguments, InTarget, ObjectName, Query, SetExpr, Statement, TableFactor,
-    TableFunctionArgs, Value, ValueWithSpan, Visit, Visitor,
+    TableFunctionArgs, Value, Visit, Visitor,
 };
 
 use super::{
@@ -17,34 +17,8 @@ use super::{
     forward::DEPTH_LIMIT,
     guarantees::Subject,
     scalar::{ScalarType, Type},
+    syntax::{argument_expression, is_reference, plain_arguments, unnest},
 };
-
-/// The numeric literal and sign under a chain of minuses.
-pub(crate) fn signed_number(expression: &Expr, mut negated: bool) -> Option<(&str, bool)> {
-    let mut node = unnest(expression);
-    while let Expr::UnaryOp { op: sqlparser::ast::UnaryOperator::Minus, expr } = node {
-        negated = !negated;
-        node = unnest(expr);
-    }
-    match node {
-        Expr::Value(ValueWithSpan { value: Value::Number(number, _), .. }) => {
-            Some((number, negated))
-        }
-        _ => None,
-    }
-}
-
-/// Whether the expression is one the context could resolve: an identifier, a
-/// compound identifier or a positional parameter.
-#[must_use]
-pub(crate) fn is_reference(expression: &Expr) -> bool {
-    matches!(
-        expression,
-        Expr::Identifier(_)
-            | Expr::CompoundIdentifier(_)
-            | Expr::Value(ValueWithSpan { value: Value::Placeholder(_), .. })
-    )
-}
 
 /// Resolves `expression` through the context when it is a reference,
 /// `None` otherwise.
@@ -435,28 +409,6 @@ fn push_call_arguments<'a, C: Context>(
     Ok(admitted)
 }
 
-/// The arguments of `call` when it is a plain call, one with no window,
-/// filter, ordered set, `KEEP` clause, parameters, `DISTINCT` or argument
-/// clause, whose every argument is an expression.
-pub(crate) fn plain_arguments(call: &Function) -> Option<&[FunctionArg]> {
-    let arguments = match &call.args {
-        FunctionArguments::None => &[][..],
-        FunctionArguments::List(list)
-            if list.clauses.is_empty() && list.duplicate_treatment.is_none() =>
-        {
-            &list.args[..]
-        }
-        _ => return None,
-    };
-    let plain = call.over.is_none()
-        && call.filter.is_none()
-        && call.keep.is_none()
-        && call.within_group.is_empty()
-        && matches!(call.parameters, FunctionArguments::None)
-        && arguments.iter().all(|argument| argument_expression(argument).is_some());
-    plain.then_some(arguments)
-}
-
 /// Whether the planner may fold `expression` to a `NULL` constant, which a
 /// tree of run-time references, non-`NULL` literals, casts, unary operators
 /// and comparison, arithmetic and `||` operators never does.
@@ -499,15 +451,6 @@ pub(crate) fn may_fold_to_null<C: Context>(
         }
     }
     Ok(false)
-}
-
-/// `expression` without the parentheses around it.
-#[must_use]
-pub(crate) fn unnest(mut expression: &Expr) -> &Expr {
-    while let Expr::Nested(inner) = expression {
-        expression = inner;
-    }
-    expression
 }
 
 /// The fields of a row constructor, `(a, b)` or a `ROW(...)` call the
@@ -561,33 +504,6 @@ fn row_call_fields(call: &Function) -> Option<Vec<&Expr>> {
             }
         })
         .collect()
-}
-
-/// The terms of the flat left-nested `AND` or `OR` chain of `left` and
-/// `right`, read left to right, stopping at a different operator.
-#[must_use]
-pub(crate) fn and_or_terms<'a>(
-    left: &'a Expr,
-    right: &'a Expr,
-    and: bool,
-) -> alloc::vec::Vec<&'a Expr> {
-    let op =
-        if and { sqlparser::ast::BinaryOperator::And } else { sqlparser::ast::BinaryOperator::Or };
-    let mut terms = alloc::vec::Vec::new();
-    let (mut chain_left, mut chain_right) = (unnest(left), unnest(right));
-    loop {
-        terms.push(chain_right);
-        let Expr::BinaryOp { left, op: inner, right } = chain_left else {
-            break;
-        };
-        if *inner != op {
-            break;
-        }
-        (chain_left, chain_right) = (unnest(left), unnest(right));
-    }
-    terms.push(chain_left);
-    terms.reverse();
-    terms
 }
 
 /// The evaluation narrowed to the values and the `NULL` possibility that
@@ -772,18 +688,6 @@ pub(crate) fn call_arguments(function: &Function) -> Vec<Option<Expr>> {
     list.args.iter().map(|argument| argument_expression(argument).cloned()).collect()
 }
 
-/// The expression an argument passes, positionally or by name, `None` for a
-/// wildcard or another form.
-#[must_use]
-pub(crate) fn argument_expression(argument: &FunctionArg) -> Option<&Expr> {
-    match argument {
-        FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))
-        | FunctionArg::Named { arg: FunctionArgExpr::Expr(expr), .. }
-        | FunctionArg::ExprNamed { arg: FunctionArgExpr::Expr(expr), .. } => Some(expr),
-        _ => None,
-    }
-}
-
 /// The numeric value of a character count, `None` past `i64`.
 #[must_use]
 pub(crate) fn count_numeric(count: u64) -> Option<PgNumeric> {
@@ -908,16 +812,14 @@ mod tests {
         parser::Parser,
     };
 
-    use super::{
-        and_outcomes, intervals_disjoint, is_reference, not_outcomes, number_bounds, or_outcomes,
-        unnest,
-    };
+    use super::{and_outcomes, intervals_disjoint, not_outcomes, number_bounds, or_outcomes};
     use crate::{
         PostgreSqlOptions,
         context::{Callee, CalleeKind, Context, NullInput, NullResult, Resolved, Volatility},
         domain::{Evaluation, Interval, Outcomes, Unlisted, Values},
         guarantees::Subject,
         scalar::Type,
+        syntax::{is_reference, unnest},
         test_context::{ColumnContext, parse, strict_callee},
     };
 

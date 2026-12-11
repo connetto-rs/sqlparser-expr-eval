@@ -11,7 +11,7 @@ use super::{
         dialect::EvalDialect,
         domain::{Evaluation, Unlisted, Values},
         scalar::{ScalarType, TextRules, Type},
-        support,
+        syntax,
     },
     State, forward,
     functions::{coerce_to, joined_type},
@@ -73,7 +73,7 @@ pub(super) fn cast_constructor<D: EvalDialect, C: Context>(
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let mut elements = Vec::with_capacity(array.elem.len());
     for item in &array.elem {
-        elements.push(match support::unnest(item) {
+        elements.push(match syntax::unnest(item) {
             Expr::Array(inner) => cast_constructor(state, kind, inner, array_data_type, element)?,
             item => {
                 let source = forward(state, item)?;
@@ -102,7 +102,7 @@ pub(super) fn pushed_cast<D: EvalDialect, C: Context>(
     operand: &Expr,
     data_type: &DataType,
 ) -> Result<Option<Evaluation<C::Type>>, C::Error> {
-    let constructor = support::unnest(operand);
+    let constructor = syntax::unnest(operand);
     let (
         Expr::Array(array),
         Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, format: None, .. },
@@ -168,7 +168,7 @@ fn pushed_elements<D: EvalDialect, C: Context>(
     let mut readings = Vec::with_capacity(array.elem.len());
     let mut multidimensional = false;
     for item in &array.elem {
-        readings.push(if let Expr::Array(inner) = support::unnest(item) {
+        readings.push(if let Expr::Array(inner) = syntax::unnest(item) {
             multidimensional = true;
             let Some(reading) = pushed(state, item, inner, base, element)? else {
                 return Ok(None);
@@ -206,7 +206,7 @@ fn pushed_elements<D: EvalDialect, C: Context>(
         plans.push((!plan.steps.is_empty()).then_some(plan));
     }
     if let Some(facts) = state.facts.as_mut() {
-        facts.pushed_casts.push((super::facts::address(support::unnest(written)), plans));
+        facts.pushed_casts.push((super::facts::address(syntax::unnest(written)), plans));
     }
     Ok(Some(finish(&elements, Some(base.clone()), false, state.context)))
 }

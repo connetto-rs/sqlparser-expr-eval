@@ -26,7 +26,7 @@ use super::{
     relation::Relation,
     resolution::{Coercion, CommonTypeKind},
     scalar::{ScalarType, Type},
-    support,
+    support, syntax,
 };
 
 /// The dialect and its settings, the context, the guarantees narrowed so
@@ -423,7 +423,7 @@ fn restrict_subject<D: EvalDialect, C: Context>(
         impossible(state);
         return Ok(());
     }
-    let expression = support::unnest(expression);
+    let expression = syntax::unnest(expression);
     // A value-preserving text cast holds exactly its operand's values, so a
     // restriction on the cast is a restriction on the operand's subject.
     let expression = if let Expr::Cast { kind, expr: operand, data_type, .. } = expression
@@ -540,10 +540,10 @@ fn shape<D: EvalDialect, C: Context>(
 ) -> Result<(), C::Error> {
     match expression {
         Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
-            and_or(state, &support::and_or_terms(left, right, true), true, outcomes)
+            and_or(state, &syntax::and_or_terms(left, right, true), true, outcomes)
         }
         Expr::BinaryOp { left, op: BinaryOperator::Or, right } => {
-            and_or(state, &support::and_or_terms(left, right, false), false, outcomes)
+            and_or(state, &syntax::and_or_terms(left, right, false), false, outcomes)
         }
         Expr::BinaryOp { left, op, right } => {
             let operator = selected_operator.unwrap_or(op);
@@ -1149,7 +1149,7 @@ fn any_all<D: EvalDialect, C: Context>(
     let Some(op) = CmpOp::of(op) else {
         return Ok(());
     };
-    let other = match support::unnest(right) {
+    let other = match syntax::unnest(right) {
         Expr::Subquery(subquery) => {
             if let Some(fields) = support::row_fields(state.dialect, state.options, left) {
                 return row_subquery(state, &fields, subquery, op, family, outcomes);
@@ -1489,7 +1489,7 @@ fn comparison<D: EvalDialect, C: Context>(
     outcomes: Outcomes,
 ) -> Result<(), C::Error> {
     let family = Family::Single;
-    let (left, right) = (support::unnest(left), support::unnest(right));
+    let (left, right) = (syntax::unnest(left), syntax::unnest(right));
     if outcomes.null {
         let branches = [side_null_branch(state, left)?, side_null_branch(state, right)?];
         merge(state, Vec::from(branches));
@@ -1632,7 +1632,7 @@ fn side_null_branch<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     side: &Expr,
 ) -> Result<Guarantees<C::Reference, C::Type>, C::Error> {
-    let side = support::unnest(side);
+    let side = syntax::unnest(side);
     let side_evaluation = forward_of(state, side)?;
     if !side_evaluation.may_be_null() {
         return Ok(Guarantees::impossible());
@@ -2228,7 +2228,7 @@ fn length_argument<'e, D: EvalDialect, C: Context>(
     else {
         return Ok(None);
     };
-    Ok(argument_at(call, position).map(|argument| (support::unnest(argument), unit)))
+    Ok(argument_at(call, position).map(|argument| (syntax::unnest(argument), unit)))
 }
 
 /// The argument expression at `position` of a call, `None` where an
@@ -2237,7 +2237,7 @@ fn argument_at(call: &Function, position: usize) -> Option<&Expr> {
     let FunctionArguments::List(list) = &call.args else {
         return None;
     };
-    list.args.get(position).and_then(support::argument_expression)
+    list.args.get(position).and_then(syntax::argument_expression)
 }
 
 /// Restricts the argument a length-like `side` counts to the lengths that

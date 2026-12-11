@@ -13,7 +13,7 @@ use crate::{
     Builtin, CallResolution, Callee, Context, EvalDialect, Guarantees, MembershipElement,
     OperatorCoercions, ScalarType, Type,
     forward::{DEPTH_LIMIT, address},
-    support,
+    support, syntax,
 };
 
 /// The units of measure an inference computes with.
@@ -339,14 +339,14 @@ fn measure_or_one<C: Units>(fact: Fact<C>) -> Option<Measured<C>> {
 
 /// The constant integer `expression` spells, possibly signed.
 fn constant_integer(expression: &Expr) -> Option<i32> {
-    let (text, negated) = support::signed_number(expression, false)?;
+    let (text, negated) = syntax::signed_number(expression, false)?;
     let magnitude: i32 = text.parse().ok()?;
     if negated { magnitude.checked_neg() } else { Some(magnitude) }
 }
 
 /// The text of a quoted literal.
 fn quoted_text(expression: &Expr) -> Option<&str> {
-    match support::unnest(expression) {
+    match syntax::unnest(expression) {
         Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(text), .. }) => Some(text),
         _ => None,
     }
@@ -523,7 +523,7 @@ impl<'expression, D: EvalDialect, C: Units> Walk<'expression, '_, D, C> {
         };
         Ok(match operator {
             Some(UnaryOperator::Plus) => fact,
-            Some(UnaryOperator::Minus) if support::signed_number(inner, false).is_some() => {
+            Some(UnaryOperator::Minus) if syntax::signed_number(inner, false).is_some() => {
                 Some(UnitFact::Free)
             }
             Some(UnaryOperator::Minus | UnaryOperator::PGAbs) => {
@@ -721,7 +721,7 @@ impl<'expression, D: EvalDialect, C: Units> Walk<'expression, '_, D, C> {
     /// are, when both are.
     fn pair(&mut self, left: &Expr, right: &Expr) {
         let reference = |expression: &Expr| {
-            let address = address(support::unnest(expression));
+            let address = address(syntax::unnest(expression));
             self.references
                 .iter()
                 .find(|(occurrence, _)| *occurrence == address)
@@ -872,7 +872,7 @@ impl<'expression, D: EvalDialect, C: Units> Walk<'expression, '_, D, C> {
             _ => &[],
         };
         let written: Vec<&'expression Expr> =
-            arguments.iter().filter_map(support::argument_expression).collect();
+            arguments.iter().filter_map(syntax::argument_expression).collect();
         let complete = written.len() == arguments.len();
         let mut facts = Vec::with_capacity(written.len());
         for argument in &written {

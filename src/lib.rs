@@ -23,6 +23,7 @@ mod resolution_effects;
 mod scalar;
 mod site;
 mod support;
+pub mod syntax;
 #[cfg(test)]
 mod test_context;
 mod units;

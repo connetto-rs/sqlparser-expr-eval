@@ -339,10 +339,10 @@ fn quantified_operator<C: crate::Context>(
         QuantifiedElements::Whole => {}
         QuantifiedElements::Constructor(conversions)
         | QuantifiedElements::PushedCast(conversions) => {
-            let mut constructor = crate::support::unnest(right);
+            let mut constructor = crate::syntax::unnest(right);
             if matches!(elements, QuantifiedElements::PushedCast(_)) {
                 let Expr::Cast { expr, .. } = constructor else { return Ok(None) };
-                constructor = crate::support::unnest(expr);
+                constructor = crate::syntax::unnest(expr);
             }
             let Expr::Array(array) = constructor else { return Ok(None) };
             if array.elem.len() != conversions.len() {

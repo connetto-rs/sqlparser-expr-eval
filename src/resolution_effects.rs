@@ -18,7 +18,7 @@ pub(crate) fn volatility<C: Context>(
         Expr::UnaryOp {
             op: sqlparser::ast::UnaryOperator::Minus | sqlparser::ast::UnaryOperator::Plus,
             expr,
-        } if crate::support::signed_number(expr, true).is_some() => Volatility::Immutable,
+        } if crate::syntax::signed_number(expr, true).is_some() => Volatility::Immutable,
         Expr::BinaryOp { .. }
         | Expr::UnaryOp { .. }
         | Expr::IsDistinctFrom(_, _)
@@ -33,11 +33,11 @@ pub(crate) fn volatility<C: Context>(
         Expr::Function(call) => {
             match crate::support::simple_name(&call.name).as_deref() {
                 Some(name @ ("coalesce" | "greatest" | "least")) => {
-                    let Some(arguments) = crate::support::plain_arguments(call) else {
+                    let Some(arguments) = crate::syntax::plain_arguments(call) else {
                         return Ok(Volatility::Volatile);
                     };
                     let inputs: alloc::vec::Vec<&Expr> =
-                        arguments.iter().filter_map(crate::support::argument_expression).collect();
+                        arguments.iter().filter_map(crate::syntax::argument_expression).collect();
                     let kind = match name {
                         "greatest" => crate::CommonTypeKind::Greatest,
                         "least" => crate::CommonTypeKind::Least,

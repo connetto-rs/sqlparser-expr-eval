@@ -20,7 +20,7 @@ use super::{
         dialect::EvalDialect,
         domain::{Evaluation, Interval, Outcomes, Unlisted, Values},
         scalar::{self, ScalarType, TextRules, Type},
-        support,
+        support, syntax,
     },
     State,
     fold::{self, Compared, RowKinds, comparison_evals},
@@ -40,7 +40,7 @@ pub(super) fn call<D: EvalDialect, C: Context>(
     let mut argument_evaluations: Vec<Evaluation<C::Type>> = Vec::new();
     let mut expressions: Vec<&Expr> = Vec::with_capacity(arguments.len());
     for argument in arguments {
-        let Some(argument) = support::argument_expression(argument) else {
+        let Some(argument) = syntax::argument_expression(argument) else {
             argument_evaluations.push(Evaluation::impossible(None));
             continue;
         };
@@ -1657,7 +1657,7 @@ pub(super) fn any_all<D: EvalDialect, C: Context>(
     right: &Expr,
     is_any: bool,
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    if let Expr::Subquery(subquery) = support::unnest(right)
+    if let Expr::Subquery(subquery) = syntax::unnest(right)
         && let Some(fields) = support::row_fields(state.dialect, state.options, left)
     {
         return row_subquery(state, &fields, op, subquery, is_any, None);
@@ -1679,7 +1679,7 @@ fn value_any_all<D: EvalDialect, C: Context>(
         return Ok(Evaluation::impossible(Type::Builtin(BuiltinType::Boolean)));
     }
     let (value_null, value_has_values) = (value.may_be_null(), !value.values().is_empty());
-    let (cmp, members, error) = match support::unnest(right) {
+    let (cmp, members, error) = match syntax::unnest(right) {
         Expr::Subquery(subquery) => {
             let SubqueryOperand { compared: cmp, column, rows } =
                 match subquery_comparison(state, value, op, subquery, left)? {

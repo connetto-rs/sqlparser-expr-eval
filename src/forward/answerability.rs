@@ -15,7 +15,7 @@ use crate::{
     domain::{Evaluation, Outcomes},
     guarantees::Guarantees,
     scalar::ScalarType,
-    support,
+    support, syntax,
 };
 
 /// Whether every binding of an expression's references settles it.
@@ -83,7 +83,7 @@ struct Walk<'walk, 'expression, D: EvalDialect, C: Context> {
 
 impl<'walk, 'expression, D: EvalDialect, C: Context> Walk<'walk, 'expression, D, C> {
     fn read(&mut self, expression: &'expression Expr) -> Result<Reading<'walk, C::Type>, C::Error> {
-        let node = support::unnest(expression);
+        let node = syntax::unnest(expression);
         // The pass leaves no reading on a node past its depth limit or below
         // one the context answers.
         let facts: &'walk ExpressionFacts<'expression, C::Type, C::Cast> = self.facts;
@@ -129,7 +129,7 @@ impl<'walk, 'expression, D: EvalDialect, C: Context> Walk<'walk, 'expression, D,
         node: &'expression Expr,
         evaluation: &Evaluation<C::Type>,
     ) -> Result<Verdict, C::Error> {
-        if support::is_reference(node) {
+        if syntax::is_reference(node) {
             let resolved = self.context.reference(node)?.is_some();
             return Ok(if resolved { Verdict::Settles } else { Verdict::Here });
         }
@@ -408,7 +408,7 @@ impl<'walk, 'expression, D: EvalDialect, C: Context> Walk<'walk, 'expression, D,
             return Ok(Verdict::Here);
         }
         let Some(expressions) =
-            list.args.iter().map(support::argument_expression).collect::<Option<Vec<_>>>()
+            list.args.iter().map(syntax::argument_expression).collect::<Option<Vec<_>>>()
         else {
             return Ok(Verdict::Here);
         };
