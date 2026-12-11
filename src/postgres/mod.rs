@@ -24,7 +24,6 @@ use crate::{
     dialect::{EvalDialect, LengthUnit, single_plain_argument},
     domain::{Evaluation, Values},
     scalar::{self, ScalarType, TextRules},
-    support,
 };
 
 /// The settings of the PostgreSQL dialect that change its answers.
@@ -196,7 +195,7 @@ impl EvalDialect for PostgreSqlDialect {
         }
         let null_literal = |expr: &Expr| {
             matches!(
-                support::unnest(expr),
+                crate::syntax::unnest(expr),
                 Expr::Value(value) if matches!(value.value, Value::Null)
             )
         };

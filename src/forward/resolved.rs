@@ -56,11 +56,11 @@ fn common_call<D: EvalDialect, C: Context>(
     function: &sqlparser::ast::Function,
     kind: crate::CommonTypeKind,
 ) -> Result<Option<Evaluation<C::Type>>, C::Error> {
-    let Some(arguments) = crate::support::plain_arguments(function) else {
+    let Some(arguments) = crate::syntax::plain_arguments(function) else {
         return Ok(Some(Evaluation::unknown(None)));
     };
     let inputs: Vec<&Expr> =
-        arguments.iter().filter_map(crate::support::argument_expression).collect();
+        arguments.iter().filter_map(crate::syntax::argument_expression).collect();
     let Some((target, values)) = common(state, kind, &inputs)? else {
         let count = if kind == crate::CommonTypeKind::Coalesce { 1 } else { inputs.len() };
         return unresolved_operands(state, inputs.iter().copied().take(count));
@@ -104,10 +104,10 @@ fn nullif<D: EvalDialect, C: Context>(
     expression: &Expr,
     function: &sqlparser::ast::Function,
 ) -> Result<Option<Evaluation<C::Type>>, C::Error> {
-    let mut inputs = crate::support::plain_arguments(function)
+    let mut inputs = crate::syntax::plain_arguments(function)
         .into_iter()
         .flatten()
-        .map(crate::support::argument_expression);
+        .map(crate::syntax::argument_expression);
     let (Some(Some(left)), Some(Some(right)), None) = (inputs.next(), inputs.next(), inputs.next())
     else {
         return Ok(Some(Evaluation::unknown(None)));
@@ -234,7 +234,7 @@ pub(super) fn evaluate<D: EvalDialect, C: Context>(
             let Some(resolution) = state.context.call_resolution(expression)? else {
                 return unresolved_operands(
                     state,
-                    arguments.iter().filter_map(crate::support::argument_expression),
+                    arguments.iter().filter_map(crate::syntax::argument_expression),
                 );
             };
             let resolution = match resolution {
@@ -243,7 +243,7 @@ pub(super) fn evaluate<D: EvalDialect, C: Context>(
                     let [argument] = arguments.as_slice() else {
                         return Ok(Some(Evaluation::unknown(None)));
                     };
-                    let Some(expression) = crate::support::argument_expression(argument) else {
+                    let Some(expression) = crate::syntax::argument_expression(argument) else {
                         return Ok(Some(Evaluation::unknown(None)));
                     };
                     let value = forward(state, expression)?;
@@ -254,7 +254,7 @@ pub(super) fn evaluate<D: EvalDialect, C: Context>(
             let Some(callee) = state.context.function(&resolution.function)? else {
                 return unresolved_operands(
                     state,
-                    arguments.iter().filter_map(crate::support::argument_expression),
+                    arguments.iter().filter_map(crate::syntax::argument_expression),
                 );
             };
             if arguments.len() != resolution.arguments.len() {
@@ -262,8 +262,7 @@ pub(super) fn evaluate<D: EvalDialect, C: Context>(
             }
             let mut values = Vec::with_capacity(arguments.len());
             for (argument, conversion) in arguments.iter().zip(&resolution.arguments) {
-                let value = if let Some(expression) = crate::support::argument_expression(argument)
-                {
+                let value = if let Some(expression) = crate::syntax::argument_expression(argument) {
                     forward(state, expression)?
                 } else if callee.kind == crate::CalleeKind::Aggregate
                     && matches!(
@@ -572,7 +571,7 @@ fn quantified<D: EvalDialect, C: Context>(
         crate::QuantifiedCoercions::Scalar { comparison, elements, array } => {
             // A subquery is compared row by row with its column, never read
             // as an array.
-            if let Expr::Subquery(query) = crate::support::unnest(right) {
+            if let Expr::Subquery(query) = crate::syntax::unnest(right) {
                 let comparisons = [Some(comparison)];
                 return functions::row_subquery(
                     state,
@@ -587,7 +586,7 @@ fn quantified<D: EvalDialect, C: Context>(
             (comparison, elements, array)
         }
         crate::QuantifiedCoercions::Row(comparisons) => {
-            let Expr::Subquery(query) = crate::support::unnest(right) else {
+            let Expr::Subquery(query) = crate::syntax::unnest(right) else {
                 return unresolved_operands(state, [left, right]);
             };
             return row_quantified(state, left, compare_op, query, any, &comparisons).map(Some);
@@ -598,12 +597,12 @@ fn quantified<D: EvalDialect, C: Context>(
         crate::QuantifiedElements::Whole => forward(state, right)?,
         crate::QuantifiedElements::Constructor(conversions)
         | crate::QuantifiedElements::PushedCast(conversions) => {
-            let mut constructor = crate::support::unnest(right);
+            let mut constructor = crate::syntax::unnest(right);
             if matches!(elements, crate::QuantifiedElements::PushedCast(_)) {
                 let Expr::Cast { expr, .. } = constructor else {
                     return Ok(Some(Evaluation::unknown(None)));
                 };
-                constructor = crate::support::unnest(expr);
+                constructor = crate::syntax::unnest(expr);
             }
             let Expr::Array(array) = constructor else {
                 return Ok(Some(Evaluation::unknown(None)));

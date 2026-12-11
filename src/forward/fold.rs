@@ -14,7 +14,7 @@ use super::{
         domain::{Evaluation, Interval, Outcomes, Unlisted, Values},
         guarantees::Guarantees,
         scalar::{self, Ordered, ScalarType, TextRules, Type, ValueOrder},
-        support,
+        support, syntax,
     },
     State, forward,
 };
@@ -805,7 +805,7 @@ fn related<D: EvalDialect, C: Context>(
         state.context,
     );
     let mut compared = comparison_evals(state, left_evaluation, op, right_evaluation);
-    let (left, right) = (support::unnest(left), support::unnest(right));
+    let (left, right) = (syntax::unnest(left), syntax::unnest(right));
     let (Some(order), Some(operator)) = (order, CmpOp::of(op).map(CmpOp::relation)) else {
         return Ok(compared);
     };
@@ -874,7 +874,7 @@ pub(super) fn binary<D: EvalDialect, C: Context>(
         }
         BinaryOperator::And | BinaryOperator::Or => {
             let and = *op == BinaryOperator::And;
-            and_or(state, &support::and_or_terms(left, right, and), [left, right], and)
+            and_or(state, &syntax::and_or_terms(left, right, and), [left, right], and)
         }
         BinaryOperator::PGRegexMatch | BinaryOperator::PGRegexNotMatch => {
             let subject = forward(state, left)?;
@@ -1015,7 +1015,7 @@ fn record_chain_aliases<Handle, Cast>(
             Expr::Nested(inner) => {
                 facts.aliases.push((
                     super::facts::address(node),
-                    super::facts::address(support::unnest(inner)),
+                    super::facts::address(syntax::unnest(inner)),
                 ));
                 pending.push(inner);
             }
@@ -1045,7 +1045,7 @@ pub(super) fn record_chain<'expression, D: EvalDialect, C: Context>(
                 if let Some(facts) = state.facts.as_mut() {
                     facts.aliases.push((
                         super::facts::address(node),
-                        super::facts::address(support::unnest(inner)),
+                        super::facts::address(syntax::unnest(inner)),
                     ));
                 }
                 pending.push((inner, false));
@@ -1231,9 +1231,9 @@ pub(super) fn folded_chain<D: EvalDialect, C: Context>(
     let mut flat = Vec::with_capacity(terms.len());
     let mut pending: Vec<&Expr> = terms.iter().rev().copied().collect();
     while let Some(term) = pending.pop() {
-        match support::unnest(term) {
+        match syntax::unnest(term) {
             Expr::BinaryOp { left, op: inner, right } if *inner == op => {
-                pending.extend(support::and_or_terms(left, right, and).into_iter().rev());
+                pending.extend(syntax::and_or_terms(left, right, and).into_iter().rev());
             }
             term => flat.push((term, false)),
         }
@@ -1293,7 +1293,7 @@ fn folding_may_raise<D: EvalDialect, C: Context>(
 ) -> Result<bool, C::Error> {
     let mut stack = vec![expression];
     while let Some(node) = stack.pop() {
-        if support::is_reference(node) {
+        if syntax::is_reference(node) {
             continue;
         }
         match node {
@@ -1461,7 +1461,7 @@ fn left_deep<D: EvalDialect, C: Context>(
     let mut spine = left;
     triples.push((op, spine, right));
     loop {
-        let node = support::unnest(spine);
+        let node = syntax::unnest(spine);
         let Expr::BinaryOp { left: l, op: o, right: r } = node else {
             break;
         };
@@ -1478,7 +1478,7 @@ fn left_deep<D: EvalDialect, C: Context>(
     let mut acc = forward(state, spine)?;
     for (o, l, r) in triples.iter().rev() {
         if let Some(facts) = state.facts.as_mut()
-            && let Expr::BinaryOp { op: operator, .. } = support::unnest(l)
+            && let Expr::BinaryOp { op: operator, .. } = syntax::unnest(l)
             && chain_class(operator) == Some(class)
         {
             facts.record_nested(l, &acc, state.volatility);
@@ -1658,7 +1658,7 @@ pub(super) fn signed_literal<D: EvalDialect, C: Context>(
 ) -> Option<Evaluation<C::Type>> {
     // A minus chain over a number literal folds into the literal, typed the
     // way PostgreSQL's `make_const` types the signed constant.
-    if let Some((number, negated)) = support::signed_number(expr, true)
+    if let Some((number, negated)) = syntax::signed_number(expr, true)
         && let Some((value, ty)) = scalar::number_literal(number, negated)
     {
         if let Some(facts) = state.facts.as_mut() {
@@ -1673,7 +1673,7 @@ pub(super) fn signed_literal<D: EvalDialect, C: Context>(
                     facts.record_nested(occurrence, evaluation, crate::Volatility::Immutable);
                 }
                 let Expr::UnaryOp { op: UnaryOperator::Minus, expr: inner } =
-                    support::unnest(occurrence)
+                    syntax::unnest(occurrence)
                 else {
                     break;
                 };

@@ -22,7 +22,7 @@ pub use facts::{EvaluationSettings, ExpressionFacts, NodeFacts, OccurrenceFacts,
 use sqlparser::ast::Expr;
 
 use super::{
-    context::Context, dialect::EvalDialect, domain::Evaluation, guarantees::Guarantees, support,
+    context::Context, dialect::EvalDialect, domain::Evaluation, guarantees::Guarantees, syntax,
 };
 
 /// How many times one top-level evaluation reads the right operand of an
@@ -259,7 +259,7 @@ fn forward<D: EvalDialect, C: Context>(
     expression: &Expr,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let original = expression;
-    let expression = support::unnest(expression);
+    let expression = syntax::unnest(expression);
     if !state.cache.enabled() && state.facts.is_none() {
         return forward_read(state, expression).map(|(evaluation, _)| evaluation);
     }
@@ -337,7 +337,7 @@ fn forward_read<D: EvalDialect, C: Context>(
         state.volatility = crate::Volatility::Volatile;
         return Ok((Evaluation::unknown(None), false));
     }
-    if support::is_reference(expression) {
+    if syntax::is_reference(expression) {
         return read_reference(state, expression);
     }
     read_expression(state, expression)
@@ -422,7 +422,7 @@ fn evaluate_node<D: EvalDialect, C: Context>(
         return Ok(value);
     }
     if let Expr::UnaryOp { op: sqlparser::ast::UnaryOperator::Plus, expr } = expression
-        && support::signed_number(expr, false).is_some()
+        && syntax::signed_number(expr, false).is_some()
     {
         return fold::unary(state, sqlparser::ast::UnaryOperator::Plus, expr);
     }

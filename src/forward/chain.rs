@@ -93,7 +93,7 @@ impl<'expression, Reference: Clone + Ord, Handle: Clone + Ord + Debug>
         guarantees: &Guarantees<Reference, Handle>,
         settings: EvaluationSettings,
     ) -> Result<Option<(OccurrenceFacts<'expression, Handle, C::Cast>, Self)>, C::Error> {
-        let root = crate::support::unnest(expression);
+        let root = crate::syntax::unnest(expression);
         let Expr::BinaryOp { left, op, right } = root else { return Ok(None) };
         let and = match op {
             sqlparser::ast::BinaryOperator::And => true,
@@ -129,7 +129,7 @@ impl<'expression, Reference: Clone + Ord, Handle: Clone + Ord + Debug>
             last_volatility: Volatility::Immutable,
         };
         if dialect.folds_deciding_constants(options)
-            && fold::folded_chain(&mut state, &crate::support::and_or_terms(left, right, and), and)?
+            && fold::folded_chain(&mut state, &crate::syntax::and_or_terms(left, right, and), and)?
                 .is_some()
         {
             return Ok(None);

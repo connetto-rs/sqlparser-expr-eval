@@ -141,7 +141,7 @@ pub(super) fn cast<D: EvalDialect, C: Context>(
     // PostgreSQL casts each element of a cast `ARRAY[...]` to the element
     // type, which also types an empty one.
     if let (Expr::Array(array), DataType::Array(definition)) =
-        (crate::support::unnest(expr), data_type)
+        (crate::syntax::unnest(expr), data_type)
         && let Some(element) = scalar::array_element(definition)
         && matches!(kind, CastKind::Cast | CastKind::DoubleColon)
     {
@@ -166,7 +166,7 @@ fn record_identity<D: EvalDialect, C: Context>(
     if !matches!(
         occurrence,
         Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, format: None, .. }
-    ) || matches!(crate::support::unnest(operand), Expr::Array(_))
+    ) || matches!(crate::syntax::unnest(operand), Expr::Array(_))
     {
         return;
     }
@@ -230,7 +230,7 @@ pub(super) fn checks_at_run_time<C: Context>(
 ) -> Result<bool, C::Error> {
     let (data_type, untyped) = match node {
         Expr::Cast { expr, data_type, .. } => {
-            let untyped = match crate::support::unnest(expr) {
+            let untyped = match crate::syntax::unnest(expr) {
                 Expr::Value(literal) => value::<C::Type>(literal).is_untyped(),
                 _ => false,
             };
