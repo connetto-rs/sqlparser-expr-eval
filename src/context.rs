@@ -145,6 +145,13 @@ pub enum Builtin {
     Sum,
     /// `power` and `pow`.
     Power,
+    /// `make_date(integer, integer, integer)`.
+    MakeDate,
+    /// `make_timestamp(integer, integer, integer, integer, integer, double
+    /// precision)`.
+    MakeTimestamp,
+    /// `to_timestamp(double precision)` and `to_timestamp(text, text)`.
+    ToTimestamp,
 }
 
 impl Builtin {
@@ -187,6 +194,9 @@ impl Builtin {
             "avg" => Self::Avg,
             "sum" => Self::Sum,
             "power" | "pow" => Self::Power,
+            "make_date" => Self::MakeDate,
+            "make_timestamp" => Self::MakeTimestamp,
+            "to_timestamp" => Self::ToTimestamp,
             _ => return None,
         })
     }

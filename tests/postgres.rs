@@ -370,6 +370,9 @@ fn postgres_builtin_names_resolve_without_a_catalog() {
         (&["avg"][..], Builtin::Avg),
         (&["sum"][..], Builtin::Sum),
         (&["power", "pow"][..], Builtin::Power),
+        (&["make_date"][..], Builtin::MakeDate),
+        (&["make_timestamp"][..], Builtin::MakeTimestamp),
+        (&["to_timestamp"][..], Builtin::ToTimestamp),
     ] {
         for name in names {
             assert_eq!(Builtin::from_postgres_name(name), Some(expected), "{name}");
@@ -3142,5 +3145,53 @@ fn times_of_day_and_zone_shifts_take_postgresql_operator_types() {
         "2 / INTERVAL '1 day'",
     ] {
         assert_eq!(read(context(), sql).ty(), None, "{sql}");
+    }
+}
+
+#[test]
+fn clocks_constructors_and_their_shifts_are_finite() {
+    let instant = Type::Builtin(BuiltinType::TimestampTz(None));
+    let finite = || {
+        Ctx::with_columns(vec![
+            ("at".into(), column(instant.clone(), true)),
+            ("seconds".into(), column(Type::Builtin(BuiltinType::DoublePrecision), true)),
+            ("label".into(), column(Type::Builtin(BuiltinType::Text), true)),
+        ])
+        .with_callee("date_trunc", builtin_callee(Builtin::DateTrunc, instant.clone()))
+        .with_callee(
+            "make_date",
+            builtin_callee(Builtin::MakeDate, Type::Builtin(BuiltinType::Date)),
+        )
+        .with_callee("to_timestamp", builtin_callee(Builtin::ToTimestamp, instant.clone()))
+    };
+    for (sql, infinite) in [
+        ("now()", false),
+        ("current_date", false),
+        ("localtimestamp", false),
+        ("now() - INTERVAL '1 day'", false),
+        ("current_date + 1", false),
+        ("current_date + localtime", false),
+        ("now() AT TIME ZONE 'UTC'", false),
+        ("current_date::timestamp", false),
+        ("date_trunc('day', now())", false),
+        ("make_date(2026, 12, 13)", false),
+        ("to_timestamp(1792926000)", false),
+        ("CASE WHEN at IS NULL THEN now() ELSE current_timestamp END", false),
+        ("COALESCE(current_date, localtimestamp)", false),
+        ("TIMESTAMP 'infinity'", true),
+        ("'infinity'", true),
+        ("'-Infinity'", true),
+        ("'inf'", true),
+        ("'2026-12-13'", false),
+        ("at", true),
+        ("at + INTERVAL '1 day'", true),
+        ("date_trunc('day', at)", true),
+        ("at AT TIME ZONE 'UTC'", true),
+        ("to_timestamp(seconds)", true),
+        ("to_timestamp('Infinity'::float8)", true),
+        ("label::date", true),
+        ("COALESCE(at, now())", true),
+    ] {
+        assert_eq!(read(finite(), sql).may_be_infinite(), infinite, "{sql}");
     }
 }

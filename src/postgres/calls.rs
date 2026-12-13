@@ -173,8 +173,13 @@ pub(super) fn value_function<C: Context>(
     let _ = context;
     let error = arguments.iter().any(Evaluation::may_raise);
     Some(
-        Evaluation::new(Type::Builtin(ty), null, error, Values::Unlisted(Unlisted::any()))
-            .with_collation(collation),
+        Evaluation::new(
+            Type::Builtin(ty),
+            null,
+            error,
+            Values::Unlisted(Unlisted::finite(Some(ty))),
+        )
+        .with_collation(collation),
     )
 }
 
@@ -223,11 +228,11 @@ fn date_as_timestamp<C: Context>(
     context: &C,
 ) -> Evaluation<C::Type> {
     let _ = context;
+    let timestamp = Type::Builtin(BuiltinType::Timestamp(None));
     let Values::Listed(listed) = evaluation.values() else {
-        return evaluation
-            .clone()
-            .with_type(Type::Builtin(BuiltinType::Timestamp(None)))
-            .with_error(true);
+        // A finite date reads as a finite timestamp.
+        let values = Values::Unlisted(Unlisted::over(Some(&timestamp), &[evaluation]));
+        return Evaluation::new(timestamp, evaluation.may_be_null(), true, values);
     };
     let mut error = evaluation.may_raise();
     let mut values = BTreeSet::new();
@@ -239,12 +244,7 @@ fn date_as_timestamp<C: Context>(
             Err(_) => error = true,
         }
     }
-    Evaluation::new(
-        Type::Builtin(BuiltinType::Timestamp(None)),
-        evaluation.may_be_null(),
-        error,
-        Values::Listed(values),
-    )
+    Evaluation::new(timestamp, evaluation.may_be_null(), error, Values::Listed(values))
 }
 
 /// The type PostgreSQL reads the arguments as and whether that reading may

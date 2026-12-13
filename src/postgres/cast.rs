@@ -53,14 +53,14 @@ pub(super) fn cast<C: Context>(
                 fold.raises || (fold.undecided && cast_raises(source, to.as_ref(), context));
             null |= fold.null;
             if fold.undecided {
-                Values::Unlisted(Unlisted::any())
+                unlisted_cast(source, to.as_ref(), context)
             } else {
                 Values::Listed(fold.values)
             }
         }
         Values::Unlisted(_) => {
             fold_error |= cast_raises(source, to.as_ref(), context);
-            Values::Unlisted(Unlisted::any())
+            unlisted_cast(source, to.as_ref(), context)
         }
     };
     let mut evaluation = Evaluation::new(to, null, fold_error, values);
@@ -107,6 +107,20 @@ pub(super) fn cast<C: Context>(
         }
     }
     evaluation
+}
+
+/// The values a cast of `source` to `to` takes when they are not listed. A
+/// finite date, time or `interval` casts to a finite value or raises.
+fn unlisted_cast<C: Context>(
+    source: &Evaluation<C::Type>,
+    to: Option<&Type<C::Type>>,
+    context: &C,
+) -> Values {
+    let temporal = source
+        .ty()
+        .and_then(|ty| ty.base(context).builtin())
+        .is_some_and(crate::domain::is_datetime);
+    Values::Unlisted(if temporal { Unlisted::over(to, &[source]) } else { Unlisted::any() })
 }
 
 /// The cast of `source` to an array of `element`: text read by `array_in`
