@@ -19,6 +19,7 @@ mod guarantees;
 mod minimal;
 mod pattern_lengths;
 mod postgres;
+pub mod predicate;
 mod relation;
 mod resolution;
 mod resolution_effects;
