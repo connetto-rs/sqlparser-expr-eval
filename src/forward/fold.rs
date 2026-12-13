@@ -892,6 +892,16 @@ pub(super) fn binary<D: EvalDialect, C: Context>(
                     Evaluation::new(None, true, true, Values::Unlisted(Unlisted::any()))
                 }))
         }
+        BinaryOperator::Glob => {
+            let subject = forward(state, left)?;
+            let pattern = forward(state, right)?;
+            Ok(state.dialect.glob_match(&subject, &pattern, state.options).unwrap_or_else(|| {
+                Evaluation::new(None, true, true, Values::Unlisted(Unlisted::any()))
+            }))
+        }
+        BinaryOperator::Is | BinaryOperator::IsNot => {
+            super::functions::is_distinct(state, left, right, *op == BinaryOperator::Is)
+        }
         _ => {
             // An operator the reading does not model may raise or answer
             // `NULL`.

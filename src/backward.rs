@@ -551,22 +551,7 @@ fn shape<D: EvalDialect, C: Context>(
             and_or(state, &syntax::and_or_terms(left, right, false), false, outcomes)
         }
         Expr::BinaryOp { left, op, right } => {
-            let operator = selected_operator.unwrap_or(op);
-            if let Some((left_fields, right_fields)) =
-                support::row_equality_operands(state.dialect, state.options, left, op, right)
-            {
-                return row_comparison(state, &left_fields, &right_fields, operator, outcomes);
-            }
-            if !state.context.has_catalog()
-                && *operator == BinaryOperator::Eq
-                && let Some(operand) = state.dialect.null_equals_operand(left, right, state.options)
-            {
-                return is_null_input(state, operand, outcomes);
-            }
-            let Some(op) = CmpOp::of(operator) else {
-                return Ok(());
-            };
-            comparison(state, left, right, op, outcomes)
+            binary_input(state, left, selected_operator.unwrap_or(op), op, right, outcomes)
         }
         Expr::AnyOp { left, compare_op, right, .. } => {
             any_all(
@@ -594,6 +579,17 @@ fn shape<D: EvalDialect, C: Context>(
         Expr::In { expr: value, target, negated, .. } => {
             in_target(state, value, target, *negated, outcomes)
         }
+        Expr::Like { negated, any: false, expr: subject, pattern, escape_char } => {
+            pattern_input(
+                state,
+                subject,
+                pattern,
+                escape_char.as_deref(),
+                *negated,
+                false,
+                outcomes,
+            )
+        }
         Expr::Function(call) => call_input(state, call, outcomes),
         Expr::Cast { expr: operand, data_type, .. } => {
             cast_input(state, operand, data_type, outcomes)
@@ -610,12 +606,7 @@ fn shape<D: EvalDialect, C: Context>(
         Expr::IsNotFalse(inner) => boolean_value(state, inner, false, true, outcomes),
         Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => {
             let negated = matches!(expression, Expr::IsNotDistinctFrom(..));
-            match support::row_operands(state.dialect, state.options, left, right) {
-                Some((left_fields, right_fields)) => {
-                    row_distinct(state, &left_fields, &right_fields, negated, outcomes)
-                }
-                None => distinct(state, left, right, negated, outcomes),
-            }
+            distinct_input(state, left, right, negated, outcomes)
         }
         Expr::Case { operand, conditions, else_result, .. } => {
             case(
@@ -629,6 +620,41 @@ fn shape<D: EvalDialect, C: Context>(
         }
         _ => Ok(()),
     }
+}
+
+/// The inputs of `left op right` taking one outcome, other than `AND` and
+/// `OR`, `operator` being the operator the catalog selects for the written
+/// `op`.
+fn binary_input<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    left: &Expr,
+    operator: &BinaryOperator,
+    op: &BinaryOperator,
+    right: &Expr,
+    outcomes: Outcomes,
+) -> Result<(), C::Error> {
+    if *operator == BinaryOperator::Glob {
+        return pattern_input(state, left, right, None, false, true, outcomes);
+    }
+    if matches!(operator, BinaryOperator::Is | BinaryOperator::IsNot) {
+        let negated = *operator == BinaryOperator::Is;
+        return distinct_input(state, left, right, negated, outcomes);
+    }
+    if let Some((left_fields, right_fields)) =
+        support::row_equality_operands(state.dialect, state.options, left, op, right)
+    {
+        return row_comparison(state, &left_fields, &right_fields, operator, outcomes);
+    }
+    if !state.context.has_catalog()
+        && *operator == BinaryOperator::Eq
+        && let Some(operand) = state.dialect.null_equals_operand(left, right, state.options)
+    {
+        return is_null_input(state, operand, outcomes);
+    }
+    let Some(op) = CmpOp::of(operator) else {
+        return Ok(());
+    };
+    comparison(state, left, right, op, outcomes)
 }
 
 /// The inputs of `occurrence`, a `CASE`, taking one outcome. Either an arm's
@@ -1495,6 +1521,24 @@ fn row_distinct<D: EvalDialect, C: Context>(
     Ok(())
 }
 
+/// The inputs of `x IS [NOT] DISTINCT FROM y`, or of SQLite's `x IS [NOT] y`,
+/// taking one outcome, row operands compared field by field. `negated` reads
+/// `IS NOT DISTINCT FROM`.
+fn distinct_input<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    left: &Expr,
+    right: &Expr,
+    negated: bool,
+    outcomes: Outcomes,
+) -> Result<(), C::Error> {
+    match support::row_operands(state.dialect, state.options, left, right) {
+        Some((left_fields, right_fields)) => {
+            row_distinct(state, &left_fields, &right_fields, negated, outcomes)
+        }
+        None => distinct(state, left, right, negated, outcomes),
+    }
+}
+
 /// The inputs of `x IS [NOT] DISTINCT FROM y` when the predicate is true.
 fn distinct<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
@@ -1819,6 +1863,8 @@ enum Restriction {
     Exclude(BTreeSet<PgValue>),
     /// The values must lie between datum bounds.
     Side { low: Option<Side>, high: Option<Side> },
+    /// The text values must hold a number of characters in an interval.
+    Length(Interval<u64>),
     /// No value satisfies the outcome.
     Dead,
     /// The outcome imposes nothing knowable.
@@ -1959,10 +2005,19 @@ fn equality<C: Context>(
         // A value-less other side reads `NULL` everywhere, so no input takes
         // the outcome.
         Values::Listed(_) => return Restriction::Dead,
-        Values::Unlisted(_) => {
+        Values::Unlisted(unlisted) => {
             match point_of(&right.number_range()) {
                 Some(value) if right.scalar(context).is_number() => {
                     Some(BTreeSet::from([PgValue::Numeric(value)]))
+                }
+                // Text equal under identity holds the other side's
+                // characters, so its length.
+                _ if family == Family::Single
+                    && matches!((op, is_true), (CmpOp::Eq, true) | (CmpOp::NotEq, false))
+                    && right.scalar(context).is_text()
+                    && unlisted.length != Unlisted::any().length =>
+                {
+                    return Restriction::Length(unlisted.length.clone());
                 }
                 _ => None,
             }
@@ -2193,6 +2248,9 @@ fn apply_values<H: Clone + Ord + Debug>(
         Restriction::Side { low, high } => {
             Some(apply_side(evaluation, low.as_ref(), high.as_ref()))
         }
+        Restriction::Length(range) => {
+            apply_length_values(evaluation, &u64_range_to_numeric(range), evaluation.ty().is_none())
+        }
     }
 }
 
@@ -2377,6 +2435,63 @@ fn apply_length<D: EvalDialect, C: Context>(
         return Ok(());
     };
     restrict_subject(state, arg, evaluation.clone().with_values(values).with_null(false))
+}
+
+/// The inputs of a constant `LIKE` pattern match, or a `GLOB` one when
+/// `glob`, taking one outcome, the match negated when `negated`. A match
+/// holds its subject to the lengths of the strings the pattern matches when
+/// the escape is constant too and equality under the subject's collation is
+/// identity, which a nondeterministic or padding collation is not. Over a
+/// pattern and escape never `NULL`, only a `NULL` subject answers `NULL`.
+fn pattern_input<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    subject: &Expr,
+    pattern: &Expr,
+    escape: Option<&Expr>,
+    negated: bool,
+    glob: bool,
+    outcomes: Outcomes,
+) -> Result<(), C::Error> {
+    let pattern = forward_of(state, pattern)?;
+    let escape = match escape {
+        Some(escape) => Some(forward_of(state, escape)?),
+        None => None,
+    };
+    if outcomes.null {
+        if !pattern.may_be_null() && !escape.as_ref().is_some_and(Evaluation::may_be_null) {
+            is_null_input(state, subject, Outcomes::TRUE)?;
+        }
+        return Ok(());
+    }
+    if outcomes.truth == negated {
+        return Ok(());
+    }
+    let Some(PgValue::Text(pattern)) = pattern.constant() else {
+        return Ok(());
+    };
+    let escape = match escape.as_ref().map(Evaluation::constant) {
+        None => None,
+        Some(Some(PgValue::Text(escape))) => Some(escape.as_str()),
+        Some(_) => return Ok(()),
+    };
+    let lengths = if glob {
+        crate::pattern_lengths::glob_lengths(pattern)
+    } else {
+        state.dialect.like_lengths(pattern, escape, state.options)
+    };
+    let Some(lengths) = lengths else {
+        return Ok(());
+    };
+    let evaluation = forward_of(state, subject)?;
+    let identity = match evaluation.scalar(state.context) {
+        ScalarType::Text(rules) => rules.identity_equality,
+        scalar if scalar.is_untyped() => evaluation.collation().identity_equality,
+        _ => false,
+    };
+    if identity {
+        apply_length(state, subject, &u64_range_to_numeric(&lengths))?;
+    }
+    Ok(())
 }
 
 /// The values of `evaluation` whose lengths `range` admits, the values other
@@ -7139,5 +7254,350 @@ mod tests {
             "length(x) < 0",
         );
         assert!(!none.is_impossible());
+    }
+
+    /// `expression` as SQLite parses it, which alone reads `GLOB`.
+    fn parse_sqlite(expression: &str) -> Expr {
+        crate::test_context::parse_statement_in(
+            &sqlparser::dialect::SQLiteDialect {},
+            &format!("SELECT {expression}"),
+        )
+    }
+
+    /// The length interval `guarantees` leave on `x`, unbounded when they
+    /// keep no restriction on it.
+    fn x_lengths(guarantees: &Guarantees<String>) -> Interval<u64> {
+        guarantees
+            .reference(&String::from("x"))
+            .map_or(Interval { low: Bound::Unbounded, high: Bound::Unbounded }, |x| {
+                x.length_range()
+            })
+    }
+
+    fn lengths(low: u64, high: Option<u64>) -> Interval<u64> {
+        Interval { low: Bound::Included(low), high: high.map_or(Bound::Unbounded, Bound::Included) }
+    }
+
+    fn text_x() -> ColumnContext {
+        ColumnContext::new()
+            .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
+    }
+
+    /// A matched `LIKE` holds its subject to the width of the pattern,
+    /// read as each dialect reads it: PostgreSQL escapes with `\` by
+    /// default and reads `[` as itself, SQLite has no default escape, and a
+    /// dialect without its own reading reads neither character.
+    #[test]
+    fn a_matched_like_bounds_the_length_as_the_dialect_reads_the_pattern() {
+        let any = Interval { low: Bound::Unbounded, high: Bound::Unbounded };
+        for (condition, outcomes, postgres, sqlite, generic) in [
+            ("x LIKE '____-__-__'", Outcomes::TRUE, lengths(10, Some(10)), None, None),
+            ("x LIKE 'ab%'", Outcomes::TRUE, lengths(2, None), None, None),
+            ("x LIKE 'a#%b' ESCAPE '#'", Outcomes::TRUE, lengths(3, Some(3)), None, None),
+            (
+                r"x LIKE 'a\_b'",
+                Outcomes::TRUE,
+                lengths(3, Some(3)),
+                Some(lengths(4, Some(4))),
+                Some(any.clone()),
+            ),
+            ("x LIKE '[0-9]'", Outcomes::TRUE, lengths(5, Some(5)), None, Some(any.clone())),
+            (
+                r"x LIKE 'a\b' ESCAPE ''",
+                Outcomes::TRUE,
+                lengths(3, Some(3)),
+                Some(any.clone()),
+                Some(any.clone()),
+            ),
+            ("x NOT LIKE '__'", Outcomes::FALSE, lengths(2, Some(2)), None, None),
+            ("x NOT LIKE '__'", Outcomes::TRUE, any.clone(), None, None),
+            ("x LIKE '__'", Outcomes::FALSE, any.clone(), None, None),
+            ("x ILIKE '__'", Outcomes::TRUE, any.clone(), None, None),
+            ("x LIKE '__' ESCAPE '##'", Outcomes::TRUE, any.clone(), None, None),
+            ("x LIKE 'ab#' ESCAPE '#'", Outcomes::TRUE, any.clone(), None, None),
+            ("x LIKE '__' ESCAPE x", Outcomes::TRUE, any.clone(), None, None),
+        ] {
+            let mut context = text_x();
+            let guarantees = implied(
+                &parse(condition),
+                outcomes,
+                &PostgreSqlDialect {},
+                &PostgreSqlOptions::default(),
+                &mut context,
+                &Guarantees::new(),
+            )
+            .expect("the context resolves");
+            assert_eq!(x_lengths(&guarantees), postgres, "PostgreSQL {condition}");
+            if outcomes != Outcomes::TRUE {
+                continue;
+            }
+            let sqlite_guarantees =
+                implied_under(&sqlparser::dialect::SQLiteDialect {}, text_x(), condition);
+            let sqlite = sqlite.unwrap_or_else(|| postgres.clone());
+            assert_eq!(x_lengths(&sqlite_guarantees), sqlite, "SQLite {condition}");
+            let generic_guarantees =
+                implied_under(&sqlparser::dialect::GenericDialect {}, text_x(), condition);
+            let generic = generic.unwrap_or(postgres);
+            assert_eq!(x_lengths(&generic_guarantees), generic, "generic {condition}");
+        }
+    }
+
+    /// A matched pattern bounds the length of text compared by identity,
+    /// which text under a collation that may equate distinct strings and a
+    /// value of another type are not.
+    #[test]
+    fn a_pattern_bounds_only_text_compared_by_identity() {
+        for (column, expected) in [
+            (
+                unknown_column(Some(Type::Builtin(BuiltinType::Text)))
+                    .with_collation(TextRules::UNKNOWN),
+                None,
+            ),
+            (unknown_column(Some(Type::Builtin(BuiltinType::Integer))), None),
+            (unknown_column(None), Some(lengths(2, Some(2)))),
+        ] {
+            let context = ColumnContext::new().with_column("x", column);
+            let guarantees = implied_with(context, &parse("x LIKE '__'"), Outcomes::TRUE);
+            match expected {
+                Some(expected) => assert_eq!(x_lengths(&guarantees), expected),
+                None => assert!(x_lengths(&guarantees).is_unbounded()),
+            }
+        }
+    }
+
+    /// The guarantees `expression`, parsed by SQLite, takes when true under
+    /// `dialect`.
+    fn implied_sqlite_syntax<D: EvalDialect<Options = ()>>(
+        dialect: &D,
+        expression: &str,
+    ) -> Guarantees<String> {
+        let mut context = text_x();
+        implied(
+            &parse_sqlite(expression),
+            Outcomes::TRUE,
+            dialect,
+            &(),
+            &mut context,
+            &Guarantees::new(),
+        )
+        .expect("the context resolves")
+    }
+
+    /// A matched SQLite `GLOB` reads a bracket expression as one character,
+    /// and an unclosed one bounds nothing. No other dialect reads `GLOB`.
+    #[test]
+    fn a_matched_glob_bounds_the_length_under_sqlite() {
+        let sqlite = sqlparser::dialect::SQLiteDialect {};
+        for (condition, expected) in [
+            ("x GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'", lengths(10, Some(10))),
+            ("x GLOB '[^]a]??'", lengths(3, Some(3))),
+            ("x GLOB 'ab*'", lengths(2, None)),
+            ("x GLOB '[]]'", lengths(1, Some(1))),
+        ] {
+            let guarantees = implied_sqlite_syntax(&sqlite, condition);
+            assert_eq!(x_lengths(&guarantees), expected, "{condition}");
+            assert!(!column(&guarantees, "x").may_be_null(), "{condition}");
+        }
+        assert!(x_lengths(&implied_sqlite_syntax(&sqlite, "x GLOB '[0-9'")).is_unbounded());
+        let generic = sqlparser::dialect::GenericDialect {};
+        assert!(x_lengths(&implied_sqlite_syntax(&generic, "x GLOB '??'")).is_unbounded());
+    }
+
+    /// SQLite's one-argument `date`, `time` and `datetime` answer text of
+    /// their width or `NULL`, unless a declared function of the name answers
+    /// the call.
+    #[test]
+    fn sqlite_date_formatting_answers_text_of_its_width() {
+        let evaluate = |call: &str, mut context: ColumnContext| {
+            crate::evaluate(
+                &parse(call),
+                &sqlparser::dialect::SQLiteDialect {},
+                &(),
+                &mut context,
+                &Guarantees::new(),
+            )
+            .expect("the context resolves")
+        };
+        for (call, expected) in [
+            ("date(x)", Some(lengths(10, Some(11)))),
+            ("TIME(x)", Some(lengths(8, Some(8)))),
+            ("datetime(x)", Some(lengths(19, Some(20)))),
+            ("date(x, 'subsec')", None),
+            ("lower(x)", None),
+        ] {
+            let evaluation = evaluate(call, text_x());
+            match expected {
+                Some(expected) => {
+                    assert!(evaluation.may_be_null(), "{call}");
+                    assert_eq!(evaluation.length_range(), expected, "{call}");
+                }
+                None => assert_eq!(evaluation.length_range().high, Bound::Unbounded, "{call}"),
+            }
+        }
+        let declared = text_x().with_callee("date", called_on_null(vec![0]));
+        assert_eq!(evaluate("date(x)", declared).length_range().high, Bound::Unbounded);
+        let impossible = ColumnContext::new()
+            .with_column("x", Evaluation::impossible(Some(Type::Builtin(BuiltinType::Text))));
+        assert!(evaluate("date(x)", impossible).is_impossible());
+    }
+
+    /// SQLite's `GLOB` of an impossible operand is impossible.
+    #[test]
+    fn sqlite_glob_of_an_impossible_operand_is_impossible() {
+        for expression in ["x GLOB 'a'", "'a' GLOB x"] {
+            let mut context = ColumnContext::new()
+                .with_column("x", Evaluation::impossible(Some(Type::Builtin(BuiltinType::Text))));
+            let evaluation = crate::evaluate(
+                &parse_sqlite(expression),
+                &sqlparser::dialect::SQLiteDialect {},
+                &(),
+                &mut context,
+                &Guarantees::new(),
+            )
+            .expect("the context resolves");
+            assert!(evaluation.is_impossible(), "{expression}");
+        }
+    }
+
+    /// A check admits a row where its pattern match is `NULL`, which over a
+    /// constant pattern only a `NULL` subject makes, so the subject keeps the
+    /// pattern's width or is `NULL`.
+    #[test]
+    fn a_pattern_check_bounds_the_length_of_every_value_it_admits() {
+        for (dialect_is_sqlite, condition, expected) in [
+            (false, "x LIKE 'ab'", Some(lengths(2, Some(2)))),
+            (false, "x NOT LIKE 'ab'", None),
+            (false, "x LIKE NULL", None),
+            (true, "x GLOB '??'", Some(lengths(2, Some(2)))),
+        ] {
+            let mut context = text_x();
+            let guarantees = if dialect_is_sqlite {
+                implied(
+                    &parse_sqlite(condition),
+                    Outcomes::NOT_FALSE,
+                    &sqlparser::dialect::SQLiteDialect {},
+                    &(),
+                    &mut context,
+                    &Guarantees::new(),
+                )
+            } else {
+                implied(
+                    &parse(condition),
+                    Outcomes::NOT_FALSE,
+                    &PostgreSqlDialect {},
+                    &PostgreSqlOptions::default(),
+                    &mut context,
+                    &Guarantees::new(),
+                )
+            }
+            .expect("the context resolves");
+            match expected {
+                Some(expected) => {
+                    assert_eq!(x_lengths(&guarantees), expected, "{condition}");
+                    assert!(column(&guarantees, "x").may_be_null(), "{condition}");
+                }
+                None => assert_eq!(x_lengths(&guarantees).high, Bound::Unbounded, "{condition}"),
+            }
+        }
+    }
+
+    /// SQLite's `x IS y` is `x IS NOT DISTINCT FROM y`, so a column a check
+    /// holds to a formatted copy of itself takes the format's width. `=`
+    /// admits the rows the copy is `NULL` on, which bounds nothing.
+    #[test]
+    fn sqlite_is_reads_as_is_not_distinct_from() {
+        for (condition, expected) in [
+            ("date(x) IS x", Some(lengths(10, Some(11)))),
+            ("x IS time(x)", Some(lengths(8, Some(8)))),
+            ("date(x) = x", None),
+            ("date(x) IS NOT x", None),
+        ] {
+            let mut context = text_x();
+            let guarantees = implied(
+                &parse_sqlite(condition),
+                Outcomes::NOT_FALSE,
+                &sqlparser::dialect::SQLiteDialect {},
+                &(),
+                &mut context,
+                &Guarantees::new(),
+            )
+            .expect("the context resolves");
+            match expected {
+                Some(expected) => assert_eq!(x_lengths(&guarantees), expected, "{condition}"),
+                None => assert_eq!(x_lengths(&guarantees).high, Bound::Unbounded, "{condition}"),
+            }
+        }
+        let mut context = ColumnContext::new()
+            .with_column("x", plain_column(Some(Type::Builtin(BuiltinType::Text))));
+        let evaluation = crate::evaluate(
+            &parse_sqlite("x IS 'a'"),
+            &sqlparser::dialect::SQLiteDialect {},
+            &(),
+            &mut context,
+            &Guarantees::new(),
+        )
+        .expect("the context resolves");
+        assert!(!evaluation.may_be_null());
+    }
+
+    /// Text equal to text of bounded length holds as many characters, but
+    /// `character` drops its padding before it compares, so a padded side
+    /// bounds nothing.
+    #[test]
+    fn equal_text_takes_the_length_of_the_other_side() {
+        use sql_values::postgres::CharLength;
+        let sized = |builtin: fn(Option<CharLength>) -> BuiltinType, length| {
+            unknown_column(Some(Type::Builtin(builtin(CharLength::new(length)))))
+        };
+        for (condition, expected) in [
+            ("length(y) <= 2 AND x = y", Some(lengths(0, Some(2)))),
+            ("length(y) <= 2 AND NOT x <> y", Some(lengths(0, Some(2)))),
+            ("length(y) <= 2 AND x <> y", None),
+            ("length(y) <= 2 AND x = ANY (ARRAY[y])", None),
+        ] {
+            let context = text_x()
+                .with_column("y", sized(BuiltinType::Varchar, 5))
+                .with_callee("length", length_callee());
+            let guarantees = implied_with(context, &parse(condition), Outcomes::TRUE);
+            match expected {
+                Some(expected) => assert_eq!(x_lengths(&guarantees), expected, "{condition}"),
+                None => assert_eq!(x_lengths(&guarantees).high, Bound::Unbounded, "{condition}"),
+            }
+        }
+        // PostgreSQL 18 reads 'ab  '::varchar(5) = 'ab'::char(3) as true.
+        let bounded = column(
+            &implied_with(
+                ColumnContext::new()
+                    .with_column("y", sized(BuiltinType::Varchar, 5))
+                    .with_callee("length", length_callee()),
+                &parse("length(y) <= 2"),
+                Outcomes::TRUE,
+            ),
+            "y",
+        )
+        .clone();
+        for (y, expected) in [
+            (BuiltinType::Varchar(CharLength::new(5)), Bound::Included(2)),
+            (BuiltinType::Bpchar(CharLength::new(3)), Bound::Unbounded),
+        ] {
+            let mut prior = Guarantees::new();
+            prior.restrict(
+                crate::Subject::Reference(String::from("y")),
+                bounded.clone().with_type(Type::Builtin(y)),
+            );
+            let mut context = ColumnContext::new()
+                .with_column("x", sized(BuiltinType::Varchar, 5))
+                .with_column("y", unknown_column(Some(Type::Builtin(y))));
+            let guarantees = implied(
+                &parse("x = y"),
+                Outcomes::TRUE,
+                &PostgreSqlDialect {},
+                &PostgreSqlOptions::default(),
+                &mut context,
+                &prior,
+            )
+            .expect("the context resolves");
+            assert_eq!(x_lengths(&guarantees).high, expected, "{y:?}");
+        }
     }
 }

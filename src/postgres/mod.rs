@@ -19,7 +19,7 @@ use sqlparser::{
 };
 
 use crate::{
-    Comparison, Context, Order, Type,
+    Comparison, Context, Interval, Order, Type,
     context::{Builtin, Callee},
     dialect::{EvalDialect, LengthUnit, single_plain_argument},
     domain::{Evaluation, Values},
@@ -225,6 +225,23 @@ impl EvalDialect for PostgreSqlDialect {
         };
         let agreed = callees.iter().all(|callee| callee.builtin == first.builtin);
         (agreed && single_plain_argument(call)).then_some((0, unit))
+    }
+
+    /// `\` escapes by default, an empty `ESCAPE` turns escaping off, and
+    /// `[` is itself.
+    fn like_lengths(
+        &self,
+        pattern: &str,
+        escape: Option<&str>,
+        options: &PostgreSqlOptions,
+    ) -> Option<Interval<u64>> {
+        let _ = options;
+        let escape = match escape {
+            None => Some('\\'),
+            Some("") => None,
+            Some(escape) => Some(crate::pattern_lengths::one_character(escape)?),
+        };
+        crate::pattern_lengths::like_lengths(pattern, escape, &[])
     }
 
     /// `eval_const_expressions` simplifies every argument of an `AND` or an
