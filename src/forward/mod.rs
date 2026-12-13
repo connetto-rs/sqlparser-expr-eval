@@ -481,6 +481,10 @@ fn evaluate_node<D: EvalDialect, C: Context>(
         _ => {
             if let Some(function) = state.dialect.syntax_call(expression, state.options) {
                 functions::call(state, &function)
+            } else if syntax::boolean_by_construction(expression) {
+                Ok(Evaluation::unknown(crate::Type::Builtin(
+                    sql_values::postgres::BuiltinType::Boolean,
+                )))
             } else {
                 Ok(Evaluation::unknown(None))
             }

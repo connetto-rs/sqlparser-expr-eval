@@ -26,8 +26,8 @@
 //! ```
 
 use sqlparser::ast::{
-    BinaryOperator, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, UnaryOperator,
-    Value, ValueWithSpan,
+    BinaryOperator, DataType, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
+    ObjectNamePart, UnaryOperator, Value, ValueWithSpan,
 };
 
 /// `expression` without the parentheses around it.
@@ -124,4 +124,68 @@ pub fn argument_expression(argument: &FunctionArg) -> Option<&Expr> {
         | FunctionArg::ExprNamed { arg: FunctionArgExpr::Expr(expr), .. } => Some(expr),
         _ => None,
     }
+}
+
+/// Whether `expression`'s own form answers a boolean whatever its operands
+/// are: a boolean literal, `NOT`, a null, truth, distinctness, JSON or
+/// normalization test, a membership, range, pattern or quantified test,
+/// `EXISTS`, a cast to `BOOLEAN`, a comparison, `AND`, `OR` or `XOR`, or a
+/// call to `bool_or`, `bool_and` or `every`. Comparisons count as the
+/// built-in ones, though PostgreSQL lets a user operator return another type.
+#[must_use]
+pub fn boolean_by_construction(expression: &Expr) -> bool {
+    match expression {
+        Expr::Value(ValueWithSpan { value: Value::Boolean(_), .. })
+        | Expr::UnaryOp { op: UnaryOperator::Not, .. }
+        | Expr::IsNull { .. }
+        | Expr::IsNotNull { .. }
+        | Expr::IsTrue(_)
+        | Expr::IsNotTrue(_)
+        | Expr::IsFalse(_)
+        | Expr::IsNotFalse(_)
+        | Expr::IsUnknown(_)
+        | Expr::IsNotUnknown(_)
+        | Expr::IsDistinctFrom(_, _)
+        | Expr::IsNotDistinctFrom(_, _)
+        | Expr::IsJson { .. }
+        | Expr::IsNormalized { .. }
+        | Expr::In { .. }
+        | Expr::Between { .. }
+        | Expr::Like { .. }
+        | Expr::ILike { .. }
+        | Expr::SimilarTo { .. }
+        | Expr::RLike { .. }
+        | Expr::AnyOp { .. }
+        | Expr::AllOp { .. }
+        | Expr::Exists { .. }
+        | Expr::Cast { data_type: DataType::Boolean | DataType::Bool, .. } => true,
+        Expr::BinaryOp { op, .. } => boolean_operator(op),
+        Expr::Function(call) => {
+            call.name.0.last().and_then(ObjectNamePart::as_ident).is_some_and(|name| {
+                name.quote_style.is_none()
+                    && ["bool_or", "bool_and", "every"]
+                        .iter()
+                        .any(|aggregate| name.value.eq_ignore_ascii_case(aggregate))
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Whether `op` is a comparison or a boolean connective, which answer a
+/// boolean.
+#[must_use]
+pub(crate) const fn boolean_operator(op: &BinaryOperator) -> bool {
+    matches!(
+        op,
+        BinaryOperator::Eq
+            | BinaryOperator::NotEq
+            | BinaryOperator::Lt
+            | BinaryOperator::LtEq
+            | BinaryOperator::Gt
+            | BinaryOperator::GtEq
+            | BinaryOperator::And
+            | BinaryOperator::Or
+            | BinaryOperator::Xor
+    )
 }
