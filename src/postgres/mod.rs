@@ -4,6 +4,7 @@ mod arithmetic;
 mod calls;
 mod cast;
 mod comparison;
+mod pattern;
 mod regex;
 mod syntax;
 
@@ -12,6 +13,7 @@ use alloc::{collections::BTreeSet, format};
 pub(crate) use arithmetic::arithmetic;
 pub(crate) use calls::extremum;
 pub(crate) use cast::{cast_raises, numeric_typmod_raises};
+pub use pattern::{regex_longest_match, regex_matches_empty};
 use sql_values::postgres::{BuiltinType, PgValue};
 use sqlparser::{
     ast::{BinaryOperator, CastKind, DataType, Expr, Function, Value},

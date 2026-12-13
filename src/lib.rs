@@ -45,7 +45,7 @@ pub use forward::{
 pub use guarantees::{Guarantees, Subject};
 #[cfg(feature = "std")]
 pub use minimal::{Atom, MAX_CONNECTIVES, Minimal, minimal};
-pub use postgres::PostgreSqlOptions;
+pub use postgres::{PostgreSqlOptions, regex_longest_match, regex_matches_empty};
 pub use relation::{Order, Relation};
 pub use resolution::{
     ArrayCoercions, CallArgument, CallCoercions, CallResolution, CastDescription,
