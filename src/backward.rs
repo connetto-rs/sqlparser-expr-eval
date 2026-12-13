@@ -2,6 +2,7 @@
 //! take an outcome.
 
 use alloc::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     string::String,
     vec::Vec,
@@ -734,6 +735,128 @@ fn case_condition<D: EvalDialect, C: Context>(
         None
     };
     planned_comparison(state, operand, &arm.condition, plan.as_ref(), outcomes)
+}
+
+/// The equality a value list compares its subject with at a zero-based
+/// position, `None` for built-in equality.
+type MatchPlan<C> = Option<
+    crate::OperatorCoercions<<C as Context>::Operator, <C as Context>::Cast, <C as Context>::Type>,
+>;
+
+/// Narrows the guarantees so that `subject` matched against `values` takes
+/// one of `outcomes`. The match is true when the subject equals a value,
+/// false when it differs from every value, and `NULL` otherwise, comparing
+/// in order and stopping at the first equal value, as PL/pgSQL reads the
+/// value list of a simple `CASE` statement's `WHEN`. `plans` answers the
+/// equality at each position, read as [`implied_comparison`] reads it.
+///
+/// # Errors
+///
+/// Returns the error of `plans` or of the context.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "borrowed operands and their plans accompany the inference environment"
+)]
+pub fn implied_match<'value, D: EvalDialect, C: Context>(
+    subject: &Expr,
+    values: impl IntoIterator<Item = &'value Expr>,
+    mut plans: impl FnMut(&mut C, usize) -> Result<MatchPlan<C>, C::Error>,
+    outcomes: Outcomes,
+    dialect: &D,
+    options: &D::Options,
+    context: &mut C,
+    guarantees: &Guarantees<C::Reference, C::Type>,
+) -> Result<Guarantees<C::Reference, C::Type>, C::Error> {
+    let mut truth = Guarantees::impossible();
+    let mut falsity = guarantees.clone();
+    let mut null = Guarantees::impossible();
+    for (position, value) in values.into_iter().enumerate() {
+        if falsity.is_impossible() && null.is_impossible() {
+            break;
+        }
+        let plan = plans(context, position)?;
+        let mut restrict = |inputs: &Guarantees<C::Reference, C::Type>, outcomes| {
+            if inputs.is_impossible() {
+                return Ok(Guarantees::impossible());
+            }
+            implied_comparison(
+                subject,
+                value,
+                plan.as_ref(),
+                outcomes,
+                dialect,
+                options,
+                context,
+                inputs,
+            )
+        };
+        if outcomes.truth {
+            truth = truth
+                .join(&restrict(&falsity, Outcomes::TRUE)?)
+                .join(&restrict(&null, Outcomes::TRUE)?);
+        }
+        let next_null =
+            restrict(&falsity, Outcomes::NULL)?.join(&restrict(&null, Outcomes::NOT_TRUE)?);
+        falsity = restrict(&falsity, Outcomes::FALSE)?;
+        null = next_null;
+    }
+    let mut narrowed = truth;
+    if outcomes.falsity {
+        narrowed = narrowed.join(&falsity);
+    }
+    if outcomes.null {
+        narrowed = narrowed.join(&null);
+    }
+    Ok(narrowed)
+}
+
+/// Whether matching `subject` against `values`, as [`implied_match`] reads
+/// the match, may raise before a value equals the subject. Each comparison
+/// runs only where no earlier value equals the subject.
+///
+/// # Errors
+///
+/// Returns the error of `plans` or of the context.
+pub fn may_raise_match<'value, D: EvalDialect, C: Context>(
+    subject: &Expr,
+    values: impl IntoIterator<Item = &'value Expr>,
+    mut plans: impl FnMut(&mut C, usize) -> Result<MatchPlan<C>, C::Error>,
+    dialect: &D,
+    options: &D::Options,
+    context: &mut C,
+    guarantees: &Guarantees<C::Reference, C::Type>,
+) -> Result<bool, C::Error> {
+    let mut pending = Cow::Borrowed(guarantees);
+    for (position, value) in values.into_iter().enumerate() {
+        if pending.is_impossible() {
+            break;
+        }
+        let plan = plans(context, position)?;
+        let evaluation = forward::evaluate_comparison(
+            subject,
+            value,
+            plan.as_ref(),
+            dialect,
+            options,
+            context,
+            &pending,
+        )?;
+        if evaluation.may_raise() {
+            return Ok(true);
+        }
+        let remaining = implied_comparison(
+            subject,
+            value,
+            plan.as_ref(),
+            Outcomes::NOT_TRUE,
+            dialect,
+            options,
+            context,
+            &pending,
+        )?;
+        pending = Cow::Owned(pending.meet(&remaining));
+    }
+    Ok(false)
 }
 
 /// Narrows the guarantees so that `result`, read through `conversion` when
@@ -7598,6 +7721,109 @@ mod tests {
             )
             .expect("the context resolves");
             assert_eq!(x_lengths(&guarantees).high, expected, "{y:?}");
+        }
+    }
+
+    /// The guarantees `x` matched against `values` takes `outcomes` under,
+    /// and the positions whose plan the match asked for.
+    fn matched(
+        column: Evaluation,
+        values: &[&str],
+        outcomes: Outcomes,
+    ) -> (Guarantees<String>, Vec<usize>) {
+        let mut context = ColumnContext::new().with_column("x", column);
+        let values: Vec<Expr> = values.iter().map(|value| parse(value)).collect();
+        let mut asked = Vec::new();
+        let guarantees = implied_match(
+            &parse("x"),
+            &values,
+            |_: &mut ColumnContext, position| {
+                asked.push(position);
+                Ok(None)
+            },
+            outcomes,
+            &PostgreSqlDialect {},
+            &PostgreSqlOptions::default(),
+            &mut context,
+            &Guarantees::new(),
+        )
+        .expect("the context resolves");
+        (guarantees, asked)
+    }
+
+    /// A value list matches when its subject equals a value, fails when it
+    /// differs from every value and is `NULL` otherwise.
+    #[test]
+    fn a_value_list_match_reads_as_its_equalities_joined_by_or() {
+        let x = || unknown_column(Some(Type::Builtin(BuiltinType::Integer)));
+        let admits = |guarantees: &Guarantees<String>, value: Option<i64>| {
+            !guarantees.is_impossible()
+                && guarantees.reference(&"x".to_string()).is_none_or(|x| {
+                    match value {
+                        Some(value) => x.may_be(&PgValue::Integer(value)),
+                        None => x.may_be_null(),
+                    }
+                })
+        };
+        for (values, outcomes, admitted, refused) in [
+            (&["1", "2"][..], Outcomes::TRUE, &[Some(1), Some(2)][..], &[Some(3), None][..]),
+            (&["1", "2"], Outcomes::FALSE, &[Some(3)], &[Some(1), Some(2), None]),
+            (&["1", "2"], Outcomes::NULL, &[None], &[Some(1), Some(3)]),
+            (&["1", "NULL"], Outcomes::TRUE, &[Some(1)], &[Some(3), None]),
+            (&["1", "NULL"], Outcomes::NULL, &[Some(3), None], &[Some(1)]),
+        ] {
+            let (guarantees, asked) = matched(x(), values, outcomes);
+            assert_eq!(asked, [0, 1], "{values:?}");
+            for value in admitted {
+                assert!(admits(&guarantees, *value), "{values:?} {outcomes:?} {value:?}");
+            }
+            for value in refused {
+                assert!(!admits(&guarantees, *value), "{values:?} {outcomes:?} {value:?}");
+            }
+        }
+        let (never_false, _) = matched(x(), &["1", "NULL"], Outcomes::FALSE);
+        assert!(never_false.is_impossible());
+        // A subject equal to the first value on every row asks for no later
+        // plan.
+        let x_itself = plain_column(Some(Type::Builtin(BuiltinType::Integer)));
+        let (guarantees, asked) = matched(x_itself, &["x", "1"], Outcomes::TRUE);
+        assert!(!guarantees.is_impossible());
+        assert_eq!(asked, [0]);
+    }
+
+    /// A value list match may raise where a comparison it reaches may raise,
+    /// and reaches no comparison past a value the subject always equals.
+    #[test]
+    fn a_value_list_match_raises_only_through_a_comparison_it_reaches() {
+        let one = Evaluation::<core::convert::Infallible>::new(
+            Some(Type::Builtin(BuiltinType::Integer)),
+            false,
+            false,
+            Values::Listed(BTreeSet::from([PgValue::Integer(1)])),
+        );
+        for (column, values, raises, reached) in [
+            (unknown_column(Some(Type::Builtin(BuiltinType::Integer))), ["1", "1 / 0"], true, 2),
+            (unknown_column(Some(Type::Builtin(BuiltinType::Integer))), ["1", "2"], false, 2),
+            (one, ["1", "1 / 0"], false, 1),
+        ] {
+            let mut context = ColumnContext::new().with_column("x", column);
+            let values: Vec<Expr> = values.iter().map(|value| parse(value)).collect();
+            let mut asked = Vec::new();
+            let may_raise = may_raise_match(
+                &parse("x"),
+                &values,
+                |_: &mut ColumnContext, position| {
+                    asked.push(position);
+                    Ok(None)
+                },
+                &PostgreSqlDialect {},
+                &PostgreSqlOptions::default(),
+                &mut context,
+                &Guarantees::new(),
+            )
+            .expect("the context resolves");
+            assert_eq!(may_raise, raises, "{values:?}");
+            assert_eq!(asked.len(), reached, "{values:?}");
         }
     }
 }

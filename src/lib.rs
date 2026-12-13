@@ -29,7 +29,7 @@ pub mod syntax;
 mod test_context;
 mod units;
 
-pub use backward::{implied, implied_comparison};
+pub use backward::{implied, implied_comparison, implied_match, may_raise_match};
 pub use coercion::coerce;
 pub use context::{
     Builtin, Callee, CalleeKind, Context, NullInput, NullResult, QueryEvaluation, Resolved, Rows,
