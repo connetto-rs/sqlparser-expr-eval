@@ -39,7 +39,7 @@ pub use dialect::{EvalDialect, LengthUnit};
 pub use domain::{Evaluation, Interval, Outcomes, Unlisted, Values};
 pub use forward::{
     Answerability, ChainReadings, EvaluationSettings, ExpressionFacts, NodeFacts, OccurrenceFacts,
-    TermFacts, answerability, evaluate, evaluate_comparison, evaluate_with_facts,
+    TermFacts, answerability, closed_range, evaluate, evaluate_comparison, evaluate_with_facts,
     fold::{Comparison, RowKinds},
 };
 pub use guarantees::{Guarantees, Subject};
