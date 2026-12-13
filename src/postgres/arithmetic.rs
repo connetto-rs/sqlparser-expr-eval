@@ -316,6 +316,8 @@ fn date_days<C: Context>(
 #[derive(Clone, Copy)]
 enum Datetime {
     Date,
+    Time,
+    TimeTz,
     Timestamp,
     TimestampTz,
     Interval,
@@ -326,6 +328,8 @@ impl Datetime {
     fn of<C: Context>(side: &Evaluation<C::Type>, context: &C) -> Option<Self> {
         match side.ty()?.base(context).builtin()? {
             BuiltinType::Date => Some(Self::Date),
+            BuiltinType::Time(_) => Some(Self::Time),
+            BuiltinType::TimeTz(_) => Some(Self::TimeTz),
             BuiltinType::Timestamp(_) => Some(Self::Timestamp),
             BuiltinType::TimestampTz(_) => Some(Self::TimestampTz),
             BuiltinType::Interval(_) => Some(Self::Interval),
@@ -338,16 +342,27 @@ impl Datetime {
     /// a `timestamp` reads as one, and a `date` or `timestamp` meeting a
     /// `timestamptz` reads as a `timestamptz`.
     fn result(left: Self, op: &BinaryOperator, right: Self) -> Option<BuiltinType> {
-        use Datetime::{Date, Interval, Timestamp, TimestampTz};
+        use BinaryOperator::{Minus, Plus};
+        use Datetime::{Date, Interval, Time, TimeTz, Timestamp, TimestampTz};
         Some(match (left, op, right) {
-            (Date, BinaryOperator::Minus, Timestamp | TimestampTz)
-            | (Timestamp | TimestampTz, BinaryOperator::Minus, Date | Timestamp | TimestampTz) => {
+            (Date, Minus, Timestamp | TimestampTz)
+            | (Timestamp | TimestampTz, Minus, Date | Timestamp | TimestampTz)
+            | (Time, Minus, Time)
+            | (Interval, Plus | Minus, Interval) => {
                 BuiltinType::Interval(IntervalTypmod::UNMODIFIED)
             }
-            (Date | Timestamp, BinaryOperator::Plus | BinaryOperator::Minus, Interval)
-            | (Interval, BinaryOperator::Plus, Date | Timestamp) => BuiltinType::Timestamp(None),
-            (TimestampTz, BinaryOperator::Plus | BinaryOperator::Minus, Interval)
-            | (Interval, BinaryOperator::Plus, TimestampTz) => BuiltinType::TimestampTz(None),
+            (Date | Timestamp, Plus | Minus, Interval)
+            | (Interval, Plus, Date | Timestamp)
+            | (Date, Plus, Time)
+            | (Time, Plus, Date) => BuiltinType::Timestamp(None),
+            (TimestampTz, Plus | Minus, Interval)
+            | (Interval, Plus, TimestampTz)
+            | (Date, Plus, TimeTz)
+            | (TimeTz, Plus, Date) => BuiltinType::TimestampTz(None),
+            (Time, Plus | Minus, Interval) | (Interval, Plus, Time) => BuiltinType::Time(None),
+            (TimeTz, Plus | Minus, Interval) | (Interval, Plus, TimeTz) => {
+                BuiltinType::TimeTz(None)
+            }
             _ => return None,
         })
     }

@@ -49,9 +49,8 @@ pub(super) fn call<D: EvalDialect, C: Context>(
         expressions.push(argument);
     }
     // A keyword the parser reads as a call without an argument list, such as
-    // `current_user`, is the dialect's to recognise as well.
-    if (!arguments.is_empty() || matches!(function.args, FunctionArguments::None))
-        && function.over.is_none()
+    // `current_user`, is the dialect's to recognise as well, as is `now()`.
+    if function.over.is_none()
         && let Some(name) = support::simple_name(&function.name)
         && let Some(evaluation) =
             state.dialect.named_call(&name, &argument_evaluations, state.options, state.context)
@@ -2137,6 +2136,29 @@ pub(super) fn scalar_subquery<D: EvalDialect, C: Context>(
     Ok(evaluation.with_collation(column.collation()))
 }
 
+/// The forward evaluation of `timestamp AT TIME ZONE zone`, which reads a
+/// `timestamptz` as the zone's wall clock, a `date` or `timestamp` as the
+/// zone's instant and a time of day as a `timetz`. The values stay open, and
+/// a zone PostgreSQL does not know raises.
+pub(super) fn at_time_zone<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    timestamp: &Expr,
+    zone: &Expr,
+) -> Result<Evaluation<C::Type>, C::Error> {
+    let subject = forward(state, timestamp)?;
+    let zone = forward(state, zone)?;
+    let ty = subject.ty().and_then(|ty| ty.base(state.context).builtin()).and_then(|builtin| {
+        match builtin {
+            BuiltinType::TimestampTz(_) => Some(BuiltinType::Timestamp(None)),
+            BuiltinType::Date | BuiltinType::Timestamp(_) => Some(BuiltinType::TimestampTz(None)),
+            BuiltinType::Time(_) | BuiltinType::TimeTz(_) => Some(BuiltinType::TimeTz(None)),
+            _ => None,
+        }
+    });
+    let null = subject.may_be_null() || zone.may_be_null();
+    Ok(Evaluation::new(ty.map(Type::Builtin), null, true, Values::Unlisted(Unlisted::any())))
+}
+
 /// The forward evaluation of `x IS NULL`.
 pub(super) fn is_null<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
@@ -2873,10 +2895,10 @@ mod tests {
     #[test]
     fn an_any_input_call_over_non_null_arguments_may_be_null() {
         let context = ColumnContext::new().with_callee(
-            "now",
+            "drawn",
             callee(None, NullInput::Strict, NullResult::AnyInput, CalleeKind::Normal, Some(int4())),
         );
-        assert!(read(context, "now() IS NULL").may_be_true());
+        assert!(read(context, "drawn() IS NULL").may_be_true());
     }
 
     /// A strict call over a `NULL` argument is nullable but not forced `NULL`.
