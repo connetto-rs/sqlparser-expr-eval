@@ -176,6 +176,18 @@ pub(super) struct Collector<Handle, Cast> {
 }
 
 impl<Handle: Clone + Ord + Debug, Cast> Collector<Handle, Cast> {
+    pub(super) const fn new(settings: EvaluationSettings) -> Self {
+        Self {
+            nodes: Vec::new(),
+            terms: Vec::new(),
+            aliases: Vec::new(),
+            identity_casts: Vec::new(),
+            pushed_casts: Vec::new(),
+            budget: settings.correlation_budget,
+            chain_readings: settings.chain_readings,
+        }
+    }
+
     pub(super) fn record(
         &mut self,
         expression: &Expr,
