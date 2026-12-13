@@ -2802,6 +2802,9 @@ fn times_of_day_and_zone_shifts_take_postgresql_operator_types() {
         ("TIMETZ '10:00+02' + INTERVAL '1 hour'", &timetz),
         ("TIME '10:00' - TIME '09:00'", &interval),
         ("INTERVAL '1 hour' - INTERVAL '1 minute'", &interval),
+        ("2 * INTERVAL '1 day'", &interval),
+        ("INTERVAL '1 day' * 2.5", &interval),
+        ("INTERVAL '1 day' / 2", &interval),
         ("TIMESTAMPTZ '2026-12-08 10:00:00+00' AT TIME ZONE 'UTC'", &timestamp),
         ("DATE '2026-12-08' AT TIME ZONE 'UTC'", &instant),
         ("TIMESTAMP '2026-12-08 10:00' AT TIME ZONE 'UTC'", &instant),
@@ -2811,7 +2814,11 @@ fn times_of_day_and_zone_shifts_take_postgresql_operator_types() {
         assert_eq!(evaluation.ty(), Some(ty), "{sql}");
         assert!(evaluation.constant().is_none(), "{sql}");
     }
-    for sql in ["TIMETZ '10:00+02' - TIMETZ '09:00+02'", "'10:00' AT TIME ZONE 'UTC'"] {
+    for sql in [
+        "TIMETZ '10:00+02' - TIMETZ '09:00+02'",
+        "'10:00' AT TIME ZONE 'UTC'",
+        "2 / INTERVAL '1 day'",
+    ] {
         assert_eq!(read(context(), sql).ty(), None, "{sql}");
     }
 }

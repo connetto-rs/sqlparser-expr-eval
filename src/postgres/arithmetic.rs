@@ -321,6 +321,8 @@ enum Datetime {
     Timestamp,
     TimestampTz,
     Interval,
+    /// A number, which scales an `interval` as a `double precision`.
+    Number,
 }
 
 impl Datetime {
@@ -333,6 +335,12 @@ impl Datetime {
             BuiltinType::Timestamp(_) => Some(Self::Timestamp),
             BuiltinType::TimestampTz(_) => Some(Self::TimestampTz),
             BuiltinType::Interval(_) => Some(Self::Interval),
+            BuiltinType::Smallint
+            | BuiltinType::Integer
+            | BuiltinType::Bigint
+            | BuiltinType::Real
+            | BuiltinType::DoublePrecision
+            | BuiltinType::Numeric(_) => Some(Self::Number),
             _ => None,
         }
     }
@@ -342,13 +350,15 @@ impl Datetime {
     /// a `timestamp` reads as one, and a `date` or `timestamp` meeting a
     /// `timestamptz` reads as a `timestamptz`.
     fn result(left: Self, op: &BinaryOperator, right: Self) -> Option<BuiltinType> {
-        use BinaryOperator::{Minus, Plus};
-        use Datetime::{Date, Interval, Time, TimeTz, Timestamp, TimestampTz};
+        use BinaryOperator::{Divide, Minus, Multiply, Plus};
+        use Datetime::{Date, Interval, Number, Time, TimeTz, Timestamp, TimestampTz};
         Some(match (left, op, right) {
             (Date, Minus, Timestamp | TimestampTz)
             | (Timestamp | TimestampTz, Minus, Date | Timestamp | TimestampTz)
             | (Time, Minus, Time)
-            | (Interval, Plus | Minus, Interval) => {
+            | (Interval, Plus | Minus, Interval)
+            | (Number, Multiply, Interval)
+            | (Interval, Multiply | Divide, Number) => {
                 BuiltinType::Interval(IntervalTypmod::UNMODIFIED)
             }
             (Date | Timestamp, Plus | Minus, Interval)
