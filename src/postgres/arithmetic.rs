@@ -335,13 +335,11 @@ fn date_days<C: Context>(
     };
     let (Values::Listed(dates), Values::Listed(days)) = (temporal.values(), integer.values())
     else {
-        // A shifted date may leave the date range, which raises.
-        return Some(Evaluation::new(
-            Type::Builtin(BuiltinType::Date),
-            null,
-            true,
-            Values::Unlisted(Unlisted::any()),
-        ));
+        // A shifted date may leave the date range, which raises, and a finite
+        // date stays finite.
+        let date = Type::Builtin(BuiltinType::Date);
+        let values = Values::Unlisted(Unlisted::over(Some(&date), &[temporal]));
+        return Some(Evaluation::new(date, null, true, values));
     };
     let mut values = BTreeSet::new();
     let mut raises = error;
@@ -371,8 +369,13 @@ fn date_days<C: Context>(
             }
         }
     }
-    let values = if misfitted { Values::Unlisted(Unlisted::any()) } else { Values::Listed(values) };
-    Some(Evaluation::new(Type::Builtin(BuiltinType::Date), null, raises, values))
+    let date = Type::Builtin(BuiltinType::Date);
+    let values = if misfitted {
+        Values::Unlisted(Unlisted::over(Some(&date), &[temporal]))
+    } else {
+        Values::Listed(values)
+    };
+    Some(Evaluation::new(date, null, raises, values))
 }
 
 /// The operand kinds of PostgreSQL's datetime and `interval` operators.
@@ -459,8 +462,11 @@ fn datetime_arithmetic<C: Context>(
         return Some(Evaluation::null(ty).with_error(error));
     }
     // An infinity, a value near the end of the range or a shift through the
-    // session `TimeZone` may raise.
-    let open = |ty| Some(Evaluation::new(ty, null, true, Values::Unlisted(Unlisted::any())));
+    // session `TimeZone` may raise, and finite operands answer a finite value.
+    let open = |ty: Type<C::Type>| {
+        let values = Unlisted::over(Some(&ty), &[left, right]);
+        Some(Evaluation::new(ty, null, true, Values::Unlisted(values)))
+    };
     let (Values::Listed(lefts), Values::Listed(rights)) = (left.values(), right.values()) else {
         return open(ty);
     };

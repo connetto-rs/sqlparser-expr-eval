@@ -3,7 +3,9 @@
 use alloc::collections::BTreeSet;
 use core::{cmp::Ordering, convert::Infallible, fmt::Debug, ops::Bound};
 
-use sql_values::postgres::{BuiltinType, PgNumeric, PgValue};
+use sql_values::postgres::{
+    BuiltinType, PgDate, PgInterval, PgNumeric, PgTimestamp, PgTimestampTz, PgValue,
+};
 
 use super::{Context, ScalarType, TextRules, Type};
 
@@ -144,6 +146,27 @@ impl Unlisted {
         }
     }
 
+    /// Every value but the two infinities of `ty`, when it has them.
+    #[must_use]
+    pub fn finite(ty: Option<BuiltinType>) -> Self {
+        let mut unlisted = Self::any();
+        unlisted.excluded.extend(ty.and_then(infinities).into_iter().flatten());
+        unlisted
+    }
+
+    /// The values of a `ty` result computed from `operands`, finite when none
+    /// of them holds an infinity.
+    pub(crate) fn over<Handle: Clone + Ord + Debug>(
+        ty: Option<&Type<Handle>>,
+        operands: &[&Evaluation<Handle>],
+    ) -> Self {
+        if operands.iter().any(|operand| operand.may_be_infinite()) {
+            Self::any()
+        } else {
+            Self::finite(ty.and_then(Type::builtin))
+        }
+    }
+
     /// Whether `value` is among these values.
     #[must_use]
     pub fn admits(&self, value: &PgValue) -> bool {
@@ -156,6 +179,68 @@ impl Unlisted {
             return false;
         }
         crate::scalar::text_length(value).is_none_or(|length| self.length.contains(&length))
+    }
+}
+
+/// The two infinities of `date`, the timestamps and `interval`.
+fn infinities(ty: BuiltinType) -> Option<[PgValue; 2]> {
+    Some(match ty {
+        BuiltinType::Date => [PgValue::Date(PgDate::INFINITY), PgValue::Date(PgDate::NEG_INFINITY)],
+        BuiltinType::Timestamp(_) => {
+            [
+                PgValue::Timestamp(PgTimestamp::INFINITY),
+                PgValue::Timestamp(PgTimestamp::NEG_INFINITY),
+            ]
+        }
+        BuiltinType::TimestampTz(_) => {
+            [
+                PgValue::TimestampTz(PgTimestampTz::INFINITY),
+                PgValue::TimestampTz(PgTimestampTz::NEG_INFINITY),
+            ]
+        }
+        BuiltinType::Interval(_) => {
+            [PgValue::Interval(PgInterval::INFINITY), PgValue::Interval(PgInterval::NEG_INFINITY)]
+        }
+        _ => return None,
+    })
+}
+
+/// Whether `ty` is a date, time or `interval` type, whose finite values
+/// convert to finite values of another such type.
+pub(crate) const fn is_datetime(ty: BuiltinType) -> bool {
+    matches!(
+        ty,
+        BuiltinType::Date
+            | BuiltinType::Time(_)
+            | BuiltinType::TimeTz(_)
+            | BuiltinType::Timestamp(_)
+            | BuiltinType::TimestampTz(_)
+            | BuiltinType::Interval(_)
+    )
+}
+
+/// Whether `text` reads as an infinity of a date, timestamp, `interval` or
+/// number type, whose infinities share the timestamp and float spellings.
+fn spells_infinity(text: &str) -> bool {
+    let timestamp = sql_values::postgres::cast_value(
+        sql_values::postgres::CastValue::Text(text.into()),
+        BuiltinType::Timestamp(None),
+    );
+    matches!(timestamp, Ok(Some(sql_values::postgres::CastValue::Timestamp(at))) if !at.is_finite())
+        || sql_values::postgres::PgFloat8::parse(text)
+            .is_ok_and(|number| number.value().is_infinite())
+}
+
+/// Whether `value` is an infinity.
+fn is_infinite(value: &PgValue) -> bool {
+    match value {
+        PgValue::Date(date) => !date.is_finite(),
+        PgValue::Timestamp(timestamp) => !timestamp.is_finite(),
+        PgValue::TimestampTz(instant) => !instant.is_finite(),
+        PgValue::Interval(interval) => !interval.is_finite(),
+        PgValue::Numeric(number) => number.is_infinite(),
+        PgValue::Float8(number) => number.value().is_infinite(),
+        _ => false,
     }
 }
 
@@ -550,6 +635,38 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
     #[must_use]
     pub fn values(&self) -> &Values {
         &self.values
+    }
+
+    /// Whether a value it holds may be an infinity. A type without one, as
+    /// `time` or `text`, holds none.
+    #[must_use]
+    pub fn may_be_infinite(&self) -> bool {
+        match &self.values {
+            Values::Listed(values) => {
+                // An untyped literal takes the type of its context, which may
+                // read its text as an infinity.
+                let untyped = self.ty().and_then(Type::builtin) == Some(BuiltinType::Unknown);
+                values.iter().any(|value| {
+                    is_infinite(value)
+                        || (untyped
+                            && matches!(value, PgValue::Text(text) if spells_infinity(text)))
+                })
+            }
+            Values::Unlisted(unlisted) => {
+                let Some(ty) = self.ty().and_then(Type::builtin) else { return true };
+                match infinities(ty) {
+                    Some(pair) => !pair.iter().all(|infinity| unlisted.excluded.contains(infinity)),
+                    None => {
+                        matches!(
+                            ty,
+                            BuiltinType::Numeric(_)
+                                | BuiltinType::Real
+                                | BuiltinType::DoublePrecision
+                        )
+                    }
+                }
+            }
+        }
     }
 
     /// Whether it may be `NULL`.

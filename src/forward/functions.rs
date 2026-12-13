@@ -341,6 +341,18 @@ pub(super) fn fold_builtin<C: Context>(
         Builtin::Sqrt if scalar::is_double_precision(returns.as_ref(), context) => {
             fold_float8(arguments, returns, PgFloat8::checked_sqrt, true, context)
         }
+        // A constructor answers a finite value or raises, and `to_timestamp`
+        // of an epoch keeps its infinity.
+        Builtin::MakeDate | Builtin::MakeTimestamp => {
+            let values =
+                Values::Unlisted(Unlisted::finite(returns.as_ref().and_then(Type::builtin)));
+            Some(unsettled_call(returns, arguments, values))
+        }
+        Builtin::ToTimestamp => {
+            let operands: Vec<&Evaluation<C::Type>> = arguments.iter().take(1).collect();
+            let values = Values::Unlisted(Unlisted::over(returns.as_ref(), &operands));
+            Some(unsettled_call(returns, arguments, values))
+        }
         Builtin::Sqrt
         | Builtin::Min
         | Builtin::Max
@@ -1064,8 +1076,10 @@ fn fold_date_trunc<C: Context>(
         [unit, source, zone] => (unit, source, Some(zone)),
         _ => return None,
     };
+    // A finite source truncates to a finite value or raises.
+    let open = Values::Unlisted(Unlisted::over(returns.as_ref(), &[source]));
     let Some(unit) = single_text(unit) else {
-        return Some(unsettled_call(returns, arguments, Values::Unlisted(Unlisted::any())));
+        return Some(unsettled_call(returns, arguments, open));
     };
     let Ok(field) = DateTruncField::parse(&unit) else {
         return Some(unsettled_call(returns, arguments, Values::none()));
@@ -1075,7 +1089,7 @@ fn fold_date_trunc<C: Context>(
         return Some(unsettled_call(returns, arguments, Values::Unlisted(Unlisted::any())));
     }
     let Some(datum) = single_value(source) else {
-        return Some(unsettled_call(returns, arguments, Values::Unlisted(Unlisted::any())));
+        return Some(unsettled_call(returns, arguments, open));
     };
     match (&datum, zone) {
         (PgValue::Timestamp(timestamp), None) => {
@@ -1092,11 +1106,11 @@ fn fold_date_trunc<C: Context>(
         }
         (PgValue::TimestampTz(instant), Some(zone)) => {
             let Some(zone) = single_text(zone) else {
-                return Some(unsettled_call(returns, arguments, Values::Unlisted(Unlisted::any())));
+                return Some(unsettled_call(returns, arguments, open));
             };
             // An IANA zone reads only under the `tzdb` feature of `sql-values`.
             let Ok(zone) = PgTimeZone::parse(&zone) else {
-                return Some(unsettled_call(returns, arguments, Values::Unlisted(Unlisted::any())));
+                return Some(unsettled_call(returns, arguments, open));
             };
             match instant.date_trunc(field, &zone) {
                 Ok(truncated) => Some(Evaluation::known(PgValue::TimestampTz(truncated), returns)),
@@ -1104,7 +1118,7 @@ fn fold_date_trunc<C: Context>(
             }
         }
         // A `timestamptz` or `date` source reads the session `TimeZone`.
-        _ => Some(unsettled_call(returns, arguments, Values::Unlisted(Unlisted::any()))),
+        _ => Some(unsettled_call(returns, arguments, open)),
     }
 }
 
@@ -2195,7 +2209,9 @@ pub(super) fn at_time_zone<D: EvalDialect, C: Context>(
         }
     });
     let null = subject.may_be_null() || zone.may_be_null();
-    Ok(Evaluation::new(ty.map(Type::Builtin), null, true, Values::Unlisted(Unlisted::any())))
+    let ty = ty.map(Type::Builtin);
+    let values = Values::Unlisted(Unlisted::over(ty.as_ref(), &[&subject]));
+    Ok(Evaluation::new(ty, null, true, values))
 }
 
 /// The forward evaluation of `x IS NULL`.
