@@ -4,13 +4,14 @@ use core::{
     fmt::{self, Debug},
 };
 
-use sqlparser::ast::Expr;
+use sql_values::postgres::BuiltinType;
+use sqlparser::ast::{BinaryOperator, Expr};
 
 use super::{
     EvaluationSettings, NodeFacts, OccurrenceFacts, ReadCache, State, cache, evaluate_within,
     facts, fold,
 };
-use crate::{Context, EvalDialect, Evaluation, Guarantees, Outcomes, Volatility};
+use crate::{Context, EvalDialect, Evaluation, Guarantees, Outcomes, Type, Volatility};
 
 struct Term<'expression, Reference, Handle> {
     expression: &'expression Expr,
@@ -285,5 +286,222 @@ impl<'expression, Reference: Clone + Ord, Handle: Clone + Ord + Debug>
                 fold::and_or(&mut state, &expressions, [expressions[0], expressions[1]], self.and)
             }
         }
+    }
+}
+
+/// The terms of an `AND` over `children` that read as one equality, with the
+/// equality: `x >= c` and `x <= c`, in either order, compared under the
+/// built-in ordering of `x`'s built-in type with a constant `c` of that type,
+/// read as `x = c` under its built-in equality, which PostgreSQL decides
+/// alike under a nondeterministic collation. Neither comparison may raise or
+/// be volatile. Every child must be an occurrence `facts` holds.
+///
+/// # Errors
+///
+/// Returns the context's resolution error.
+pub fn closed_range<C: Context>(
+    children: &[&Expr],
+    facts: &OccurrenceFacts<'_, C::Type, C::Cast>,
+    context: &mut C,
+) -> Result<Option<(usize, usize, Expr)>, C::Error> {
+    for (first_index, first) in children.iter().enumerate() {
+        let Expr::BinaryOp { left: subject, op: first_operator, right: bound } = first else {
+            continue;
+        };
+        if !matches!(first_operator, BinaryOperator::GtEq | BinaryOperator::LtEq) {
+            continue;
+        }
+        let Some((subject_facts, bound_facts)) = facts.get(subject).zip(facts.get(bound)) else {
+            continue;
+        };
+        let operand_type = subject_facts.base().ty();
+        if !matches!(operand_type, Some(Type::Builtin(_)))
+            || operand_type != bound_facts.base().ty()
+            || bound_facts.base().constant().is_none()
+        {
+            continue;
+        }
+        for (second_index, second) in children.iter().enumerate().skip(first_index + 1) {
+            let Expr::BinaryOp { left, op: second_operator, right } = second else {
+                continue;
+            };
+            if left != subject
+                || right != bound
+                || !matches!(
+                    (first_operator, second_operator),
+                    (BinaryOperator::GtEq, BinaryOperator::LtEq)
+                        | (BinaryOperator::LtEq, BinaryOperator::GtEq)
+                )
+                || [*first, *second].iter().any(|expression| {
+                    facts.get(expression).is_none_or(|node| {
+                        node.base().may_raise() || node.volatility() == Volatility::Volatile
+                    })
+                })
+            {
+                continue;
+            }
+            if !builtin_comparison(first, first_operator, operand_type, context)?
+                || !builtin_comparison(second, second_operator, operand_type, context)?
+            {
+                continue;
+            }
+            let equality = Expr::BinaryOp {
+                left: subject.clone(),
+                op: BinaryOperator::Eq,
+                right: bound.clone(),
+            };
+            if !builtin_comparison(&equality, &BinaryOperator::Eq, operand_type, context)? {
+                continue;
+            }
+            return Ok(Some((first_index, second_index, equality)));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the catalog reads `expression` as the built-in `operator` over
+/// operands of `operand_type`, converting neither.
+fn builtin_comparison<C: Context>(
+    expression: &Expr,
+    operator: &BinaryOperator,
+    operand_type: Option<&Type<C::Type>>,
+    context: &mut C,
+) -> Result<bool, C::Error> {
+    let Some(resolution) = context.operator_coercions(expression)? else {
+        return Ok(false);
+    };
+    let converted = |conversion: &crate::Coercion<C::Cast, C::Type>| {
+        !conversion.steps.is_empty() || Some(&conversion.target) != operand_type
+    };
+    if resolution.left.as_ref().is_some_and(converted)
+        || resolution.right.as_ref().is_some_and(converted)
+    {
+        return Ok(false);
+    }
+    Ok(context.operator(&resolution.operator)?.is_some_and(|description| {
+        description.builtin.as_ref() == Some(operator)
+            && description.returns == Type::Builtin(BuiltinType::Boolean)
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{string::String, vec, vec::Vec};
+    use core::convert::Infallible;
+
+    use sqlparser::{ast::Function, dialect::PostgreSqlDialect};
+
+    use super::*;
+    use crate::{
+        Callee, Coercion, OperatorCoercions, OperatorDescription, PostgreSqlOptions, Resolved,
+        syntax::and_or_terms, test_context::parse,
+    };
+
+    /// A catalog that selects each comparison's written built-in operator,
+    /// save one it does not resolve, converting the left operand to `left`.
+    struct Ordering {
+        unresolved: Option<BinaryOperator>,
+        left: Option<Type<()>>,
+    }
+
+    impl Context for Ordering {
+        type Reference = ();
+        type Type = ();
+        type Operator = BinaryOperator;
+        type Function = ();
+        type Cast = ();
+        type OperatorFamily = ();
+        type Error = Infallible;
+
+        fn reference(&mut self, _: &Expr) -> Result<Option<Resolved<(), ()>>, Infallible> {
+            Ok(None)
+        }
+
+        fn callees(&mut self, _: &Function) -> Result<Vec<Callee<()>>, Infallible> {
+            Ok(Vec::new())
+        }
+
+        fn has_catalog(&self) -> bool {
+            true
+        }
+
+        fn operator_coercions(
+            &mut self,
+            expression: &Expr,
+        ) -> Result<Option<OperatorCoercions<BinaryOperator, (), ()>>, Infallible> {
+            let Expr::BinaryOp { op, .. } = expression else { return Ok(None) };
+            if self.unresolved.as_ref() == Some(op) {
+                return Ok(None);
+            }
+            let left = self.left.clone().map(|target| Coercion { target, steps: vec![] });
+            Ok(Some(OperatorCoercions { operator: op.clone(), left, right: None }))
+        }
+
+        fn operator(
+            &mut self,
+            handle: &BinaryOperator,
+        ) -> Result<Option<OperatorDescription<BinaryOperator, (), (), ()>>, Infallible> {
+            Ok(Some(OperatorDescription::builtin(
+                handle.clone(),
+                Type::Builtin(BuiltinType::Boolean),
+            )))
+        }
+    }
+
+    /// The positions and the equality [`closed_range`] finds among the terms
+    /// of `chain`.
+    fn closed(chain: &str, context: &mut Ordering) -> Option<(usize, usize, String)> {
+        let root = parse(chain);
+        let facts = crate::evaluate_with_facts(
+            &root,
+            &PostgreSqlDialect {},
+            &PostgreSqlOptions::default(),
+            context,
+            &Guarantees::new(),
+            EvaluationSettings::default(),
+        )
+        .expect("the context resolves");
+        let Expr::BinaryOp { left, right, .. } = &root else { return None };
+        let children = and_or_terms(left, right, true);
+        closed_range(&children, facts.occurrences(), context)
+            .expect("the context resolves")
+            .map(|(first, second, equality)| (first, second, equality.to_string()))
+    }
+
+    /// A constant closed range reads as one equality, and nothing else does.
+    /// A term past one that reads false is never evaluated, so every
+    /// comparison here reads true or comes last.
+    #[test]
+    fn a_closed_range_over_a_constant_reads_as_equality() {
+        let resolving = || Ordering { unresolved: None, left: None };
+        assert_eq!(
+            closed("TRUE AND 2 <= 2 AND TRUE AND 3 > 0 AND 2 >= 2", &mut resolving()),
+            Some((1, 4, String::from("2 = 2")))
+        );
+        let integer = Some(Type::Builtin(BuiltinType::Integer));
+        assert_eq!(
+            closed("2 >= 2 AND 2 <= 2", &mut Ordering { unresolved: None, left: integer }),
+            Some((0, 1, String::from("2 = 2")))
+        );
+        for chain in [
+            "2 >= 2 AND 2 >= 2",
+            "2 >= 2 AND 2 <= 3",
+            "2 >= 2 AND 3 <= 2",
+            "2 > 1 AND 2 <= 1",
+            "2 >= 1.5 AND 2 <= 1.5",
+            "2 >= 1 / 0 AND 2 <= 1 / 0",
+            "2 >= 3 AND 2 >= 2 AND 2 <= 2",
+            "x >= 2 AND x <= 2",
+            "f() >= 2 AND f() <= 2",
+        ] {
+            assert_eq!(closed(chain, &mut resolving()), None, "{chain}");
+        }
+        for operator in [BinaryOperator::GtEq, BinaryOperator::LtEq, BinaryOperator::Eq] {
+            let mut context = Ordering { unresolved: Some(operator), left: None };
+            assert_eq!(closed("2 >= 2 AND 2 <= 2", &mut context), None);
+        }
+        let numeric = Some(Type::Builtin(BuiltinType::Numeric(None)));
+        let mut converting = Ordering { unresolved: None, left: numeric };
+        assert_eq!(closed("2 >= 2 AND 2 <= 2", &mut converting), None);
     }
 }
