@@ -897,7 +897,9 @@ pub(super) fn binary<D: EvalDialect, C: Context>(
             // `NULL`.
             forward(state, left)?;
             forward(state, right)?;
-            Ok(Evaluation::new(None, true, true, Values::Unlisted(Unlisted::any())))
+            let ty = crate::syntax::boolean_operator(op)
+                .then_some(crate::Type::Builtin(BuiltinType::Boolean));
+            Ok(Evaluation::new(ty, true, true, Values::Unlisted(Unlisted::any())))
         }
     }
 }
@@ -2303,7 +2305,7 @@ mod tests {
     fn an_unmodelled_binary_operator_stays_unknown() {
         let expression = Expr::BinaryOp {
             left: Box::new(number_value("1")),
-            op: BinaryOperator::Xor,
+            op: BinaryOperator::PGBitwiseXor,
             right: Box::new(number_value("2")),
         };
         let result = evaluate(

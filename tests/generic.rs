@@ -9,6 +9,7 @@ use sqlparser_expr_eval::{
     Builtin, Callee, CalleeKind, Collation, Evaluation, Guarantees, NullInput, NullResult,
     Outcomes, TextRules, Type, Unlisted, Values, Volatility, evaluate, implied,
     sql_values::postgres::{BuiltinType, PgValue},
+    syntax,
 };
 
 mod common;
@@ -276,4 +277,62 @@ fn an_untyped_value_under_a_collation_equating_distinct_strings_keeps_its_values
         assert_eq!(untyped_listed(TextRules::DEFAULT, check), Some(listed.clone()), "{check}");
         assert_eq!(untyped_listed(trailing_spaces_ignored, check), None, "{check}");
     }
+}
+
+/// The expression `sql`, parsed as MySQL.
+fn parse_mysql(sql: &str) -> sqlparser::ast::Expr {
+    sqlparser::parser::Parser::new(&sqlparser::dialect::MySqlDialect {})
+        .try_with_sql(sql)
+        .and_then(|mut parser| parser.parse_expr())
+        .expect("parses")
+}
+
+#[test]
+fn a_form_answering_a_boolean_whatever_its_operands_is_boolean_by_construction() {
+    for sql in [
+        "TRUE",
+        "NOT x",
+        "x IS NULL",
+        "x IS NOT DISTINCT FROM 1",
+        "x IS JSON OBJECT",
+        "x IS NFC NORMALIZED",
+        "x IN (1, 2)",
+        "x BETWEEN 1 AND 2",
+        "x ILIKE 'a%'",
+        "x = ANY(ARRAY[1])",
+        "EXISTS (SELECT 1)",
+        "CAST(x AS BOOLEAN)",
+        "x <= 1",
+        "x OR y",
+        "bool_or(x)",
+        "pg_catalog.EVERY(x)",
+    ] {
+        assert!(syntax::boolean_by_construction(&parse(sql)), "{sql}");
+    }
+    for sql in ["x XOR y", "x RLIKE 'a'"] {
+        assert!(syntax::boolean_by_construction(&parse_mysql(sql)), "{sql}");
+    }
+    for sql in ["(TRUE)", "x + 1", "count(x)", "\"bool_or\"(x)", "CAST(x AS INTEGER)", "x"] {
+        assert!(!syntax::boolean_by_construction(&parse(sql)), "{sql}");
+    }
+}
+
+#[test]
+fn a_form_the_reading_models_no_further_still_types_as_boolean() {
+    let boolean = Some(&Type::Builtin(BuiltinType::Boolean));
+    for sql in ["x IS JSON", "'a' IS NOT NFKC NORMALIZED"] {
+        assert_eq!(read(context(), sql).ty(), boolean, "{sql}");
+    }
+    for sql in ["x XOR 1", "x RLIKE 'a'"] {
+        let evaluation = evaluate(
+            &parse_mysql(sql),
+            &sqlparser::dialect::MySqlDialect {},
+            &(),
+            &mut context(),
+            &Guarantees::new(),
+        )
+        .expect("the context resolves");
+        assert_eq!(evaluation.ty(), boolean, "{sql}");
+    }
+    assert_eq!(read(context(), "x # 1").ty(), None);
 }
