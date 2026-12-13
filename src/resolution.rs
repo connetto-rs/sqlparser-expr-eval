@@ -250,6 +250,7 @@ pub struct CallCoercions<Function, Cast, Handle> {
 
 /// The argument bound to one function parameter.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(clippy::large_enum_variant, reason = "Inline defaults avoid per-argument allocation")]
 pub enum CallArgument<Handle> {
     /// A zero-based index into the written arguments.
     Written(usize),

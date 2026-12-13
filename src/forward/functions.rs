@@ -137,8 +137,14 @@ pub(super) fn resolved_callees<C: Context>(
     window: bool,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let collation = Evaluation::derived_collation(argument_evaluations, context);
-    Ok(callee_values(context, callees, argument_evaluations, window)?
-        .with_derived_collation(collation, context))
+    let mut evaluation = callee_values(context, callees, argument_evaluations, window)?;
+    if let Some(builtin) = callees.first().and_then(|callee| callee.builtin)
+        && callees.iter().all(|callee| callee.builtin == Some(builtin))
+    {
+        evaluation =
+            crate::postgres::numeric_call_scale(builtin, argument_evaluations, evaluation, context);
+    }
+    Ok(evaluation.with_derived_collation(collation, context))
 }
 
 fn callee_values<C: Context>(
@@ -1294,6 +1300,14 @@ pub(super) fn joined_type<C: Context>(
         (ty.cloned(), false)
     } else if scalar.is_untyped() {
         (branch.cloned(), false)
+    } else if matches!(
+        (ty, branch),
+        (
+            Some(Type::Builtin(BuiltinType::NumericArray(_))),
+            Some(Type::Builtin(BuiltinType::NumericArray(_)))
+        )
+    ) {
+        (Some(Type::Builtin(BuiltinType::NumericArray(None))), false)
     } else if number(scalar) && number(branch_scalar) {
         (super::fold::arithmetic_type(ty, branch, context), false)
     } else {
@@ -1486,17 +1500,29 @@ pub(super) fn case<D: EvalDialect, C: Context>(
     {
         ty = Some(Type::Builtin(BuiltinType::Text));
     }
+    if else_result.is_none() || results.iter().any(|(result, _)| result.ty() != ty.as_ref()) {
+        ty = ty.map(super::fold::without_numeric_typmod);
+    }
     let mut values = Values::none();
+    let mut numeric_scale: Option<Interval<u32>> = None;
     for (result, reachable) in results {
         let result = coerce_to(result, ty.as_ref(), state.context);
         // A branch no row reaches may still refuse its types when planned.
         error |= result.may_raise();
         if reachable {
+            if result.has_finite_numbers() {
+                numeric_scale = Some(match numeric_scale {
+                    Some(scale) => scale.hull(result.numeric_scale_range()),
+                    None => result.numeric_scale_range().clone(),
+                });
+            }
             values = values.join(result.values());
             null |= result.may_be_null();
         }
     }
-    Ok(Evaluation::new(ty, null, error, values).with_collation(collation))
+    Ok(Evaluation::new(ty, null, error, values)
+        .with_collation(collation)
+        .with_numeric_scale(numeric_scale.unwrap_or_else(Interval::unbounded)))
 }
 
 /// The forward evaluation of `x IN target`.
