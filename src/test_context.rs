@@ -5,7 +5,7 @@ use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use sql_values::postgres::BuiltinType;
 use sqlparser::{
     ast::{Expr, Function, Query, SelectItem, SetExpr, Statement},
-    dialect::PostgreSqlDialect,
+    dialect::{Dialect, PostgreSqlDialect},
     parser::{Parser, ParserError},
 };
 
@@ -158,8 +158,12 @@ pub fn parse(expression: &str) -> Expr {
 /// The expression a statement projects, which it must spell as
 /// `SELECT expression` of a single expression.
 pub fn parse_statement(statement: &str) -> Expr {
-    let statements =
-        Parser::parse_sql(&PostgreSqlDialect {}, statement).expect("the test statement parses");
+    parse_statement_in(&PostgreSqlDialect {}, statement)
+}
+
+/// [`parse_statement`] under `dialect`.
+pub fn parse_statement_in(dialect: &dyn Dialect, statement: &str) -> Expr {
+    let statements = Parser::parse_sql(dialect, statement).expect("the test statement parses");
     let Statement::Query(query) = &statements[0] else { panic!("the test statement is a query") };
     let SetExpr::Select(select) = query.body.as_ref() else { panic!("the test query is a select") };
     let [SelectItem::UnnamedExpr(expr)] = select.projection.as_slice() else {

@@ -1,16 +1,19 @@
 //! The dialect an expression is evaluated under, with the settings that
 //! change its answers.
 
-use core::fmt::Debug;
+use core::{fmt::Debug, ops::Bound};
 
+use sql_values::postgres::BuiltinType;
 use sqlparser::ast::{
     BinaryOperator, CastKind, CharacterLength, DataType, ExactNumberInfo, Expr, Function,
     FunctionArg, FunctionArgExpr, FunctionArguments,
 };
 
 use crate::{
-    Callee, Comparison, Context, Evaluation, Order, ScalarType, Type, Unlisted, Values,
+    Callee, Comparison, Context, Evaluation, Interval, Order, Outcomes, ScalarType, Type, Unlisted,
+    Values,
     forward::fold::{arithmetic_type, interval_contains_zero, standard_comparison},
+    pattern_lengths,
     support::number_bounds,
 };
 
@@ -216,6 +219,55 @@ pub trait EvalDialect {
             .then_some((0, LengthUnit::Bytes))
     }
 
+    /// The lengths of the strings `subject LIKE pattern` holds `subject` to
+    /// when true, `escape` being the text its `ESCAPE` clause spells. `None`
+    /// where the dialect's reading of the pattern is not known. A dialect
+    /// without its own reading reads a pattern only where every engine reads
+    /// it alike, without a `[`, which SQL Server reads as a set, and without
+    /// a `\` outside an `ESCAPE` clause, which PostgreSQL and MySQL read as
+    /// the escape.
+    fn like_lengths(
+        &self,
+        pattern: &str,
+        escape: Option<&str>,
+        options: &Self::Options,
+    ) -> Option<Interval<u64>> {
+        let _ = options;
+        match escape {
+            None => pattern_lengths::like_lengths(pattern, None, &['\\', '[']),
+            Some(escape) => {
+                let escape = pattern_lengths::one_character(escape)?;
+                pattern_lengths::like_lengths(pattern, Some(escape), &['['])
+            }
+        }
+    }
+
+    /// The result of `subject GLOB pattern` over already-evaluated operands,
+    /// `None` where the dialect reads no such operator.
+    fn glob_match<H: Clone + Ord + Debug>(
+        &self,
+        subject: &Evaluation<H>,
+        pattern: &Evaluation<H>,
+        options: &Self::Options,
+    ) -> Option<Evaluation<H>> {
+        let _ = (subject, pattern, options);
+        None
+    }
+
+    /// The result of a call of `name` that no declared function answers,
+    /// for a function the engine provides, `None` when the dialect knows of
+    /// none.
+    fn undeclared_call<C: Context>(
+        &self,
+        name: &str,
+        arguments: &[Evaluation<C::Type>],
+        options: &Self::Options,
+        context: &C,
+    ) -> Option<Evaluation<C::Type>> {
+        let _ = (name, arguments, options, context);
+        None
+    }
+
     /// Whether the engine reduces an `AND` chain holding a `false` term, or
     /// an `OR` chain holding a `true` one, to that constant before it runs
     /// the chain, when the term reads no column, holds no subquery and calls
@@ -346,7 +398,8 @@ fn undeclared_single_argument_name<'call, H>(
 }
 
 /// SQLite's `length` counts the characters of text and `octet_length` its
-/// bytes, a blob's bytes and a number's characters left unread.
+/// bytes, a blob's bytes and a number's characters left unread. Its `LIKE`
+/// has no default escape and reads `[` as itself.
 impl EvalDialect for sqlparser::dialect::SQLiteDialect {
     type Options = ();
 
@@ -364,6 +417,66 @@ impl EvalDialect for sqlparser::dialect::SQLiteDialect {
         } else {
             None
         }
+    }
+
+    fn like_lengths(
+        &self,
+        pattern: &str,
+        escape: Option<&str>,
+        _options: &Self::Options,
+    ) -> Option<Interval<u64>> {
+        let escape = match escape {
+            None => None,
+            Some(escape) => Some(pattern_lengths::one_character(escape)?),
+        };
+        pattern_lengths::like_lengths(pattern, escape, &[])
+    }
+
+    /// `GLOB` matches the text of its operands without raising, `NULL` when
+    /// one is, the match itself left unknown.
+    fn glob_match<H: Clone + Ord + Debug>(
+        &self,
+        subject: &Evaluation<H>,
+        pattern: &Evaluation<H>,
+        _options: &Self::Options,
+    ) -> Option<Evaluation<H>> {
+        if subject.is_impossible() || pattern.is_impossible() {
+            return Some(Evaluation::impossible(Type::Builtin(BuiltinType::Boolean)));
+        }
+        let null = subject.may_be_null() || pattern.may_be_null();
+        let outcomes = Outcomes { truth: true, falsity: true, null };
+        Some(Evaluation::condition(outcomes, subject.may_raise() || pattern.may_raise()))
+    }
+
+    /// The one-argument `date`, `time` and `datetime` answer text of fixed
+    /// width, or `NULL` for an argument they cannot read. A year before 1
+    /// takes a leading `-`.
+    fn undeclared_call<C: Context>(
+        &self,
+        name: &str,
+        arguments: &[Evaluation<C::Type>],
+        _options: &Self::Options,
+        _context: &C,
+    ) -> Option<Evaluation<C::Type>> {
+        let [argument] = arguments else {
+            return None;
+        };
+        let (shortest, longest) = if name.eq_ignore_ascii_case("date") {
+            (10, 11)
+        } else if name.eq_ignore_ascii_case("time") {
+            (8, 8)
+        } else if name.eq_ignore_ascii_case("datetime") {
+            (19, 20)
+        } else {
+            return None;
+        };
+        let text = Type::Builtin(BuiltinType::Text);
+        if argument.is_impossible() {
+            return Some(Evaluation::impossible(text));
+        }
+        let length = Interval { low: Bound::Included(shortest), high: Bound::Included(longest) };
+        let values = Values::Unlisted(Unlisted { length, ..Unlisted::any() });
+        Some(Evaluation::new(text, true, argument.may_raise(), values))
     }
 }
 

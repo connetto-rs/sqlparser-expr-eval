@@ -16,6 +16,7 @@ mod forward;
 mod guarantees;
 #[cfg(feature = "std")]
 mod minimal;
+mod pattern_lengths;
 mod postgres;
 mod relation;
 mod resolution;

@@ -323,6 +323,23 @@ pub(crate) fn narrowing<D: crate::EvalDialect, C: crate::Context>(
         Expr::AnyOp { right, .. } | Expr::AllOp { right, .. } => {
             quantified_operator(context, expression, right)?
         }
+        Expr::Like { any: false, negated, .. } => {
+            let Some(resolution) = context.pattern_coercions(expression)? else {
+                return Ok(Narrowing::Unsupported);
+            };
+            let written =
+                if *negated { BinaryOperator::PGNotLikeMatch } else { BinaryOperator::PGLikeMatch };
+            if optional_preserves(context, resolution.subject.as_ref())?
+                && optional_preserves(context, resolution.pattern.as_ref())?
+            {
+                context
+                    .operator(&resolution.operator)?
+                    .and_then(|description| description.builtin)
+                    .filter(|builtin| *builtin == written)
+            } else {
+                None
+            }
+        }
         _ => {
             return Ok(if structural_narrowing_safe(context, expression)? {
                 Narrowing::Structural
@@ -653,6 +670,12 @@ pub(crate) mod tests {
             if *handle == 5 {
                 return Err("operator metadata unavailable");
             }
+            if *handle == 6 {
+                return Ok(Some(OperatorDescription::builtin(
+                    BinaryOperator::PGLikeMatch,
+                    Type::Builtin(BuiltinType::Boolean),
+                )));
+            }
             if *handle == 0 {
                 return Ok(None);
             }
@@ -766,6 +789,32 @@ pub(crate) mod tests {
         context.row = Some(vec![Some(comparison()), Some(comparison())]);
         assert!(!safe(&mut context, "(1, 2) <> (3, 4)"));
         assert!(!safe(&mut context, "(1, 2) = (3, 4, 5)"));
+    }
+
+    /// A pattern match narrows its inputs only under the written built-in
+    /// operator with value-preserving operand conversions.
+    #[test]
+    fn pattern_narrowing_requires_the_written_operator() {
+        let like = PatternCoercions {
+            escape_function: None,
+            operator: 6,
+            subject: None,
+            pattern: None,
+            escape: None,
+        };
+        let mut context = Catalog::default();
+        assert!(!safe(&mut context, "'a' LIKE 'b'"));
+        context.pattern = Some(like.clone());
+        assert!(safe(&mut context, "'a' LIKE 'b'"));
+        assert!(!safe(&mut context, "'a' NOT LIKE 'b'"));
+        for unsafe_like in [
+            PatternCoercions { operator: 1, ..like.clone() },
+            PatternCoercions { subject: Some(conversion(3)), ..like.clone() },
+            PatternCoercions { pattern: Some(conversion(3)), ..like },
+        ] {
+            context.pattern = Some(unsafe_like);
+            assert!(!safe(&mut context, "'a' LIKE 'b'"));
+        }
     }
 
     #[test]

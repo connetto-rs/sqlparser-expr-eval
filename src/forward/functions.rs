@@ -59,6 +59,19 @@ pub(super) fn call<D: EvalDialect, C: Context>(
         return Ok(evaluation);
     }
     let callees = state.context.callees(function)?;
+    if callees.is_empty()
+        && function.over.is_none()
+        && expressions.len() == argument_evaluations.len()
+        && let Some(name) = support::simple_name(&function.name)
+        && let Some(evaluation) = state.dialect.undeclared_call(
+            &name,
+            &argument_evaluations,
+            state.options,
+            state.context,
+        )
+    {
+        return Ok(evaluation);
+    }
     if function.over.is_none()
         && expressions.len() == argument_evaluations.len()
         && state.dialect.strict_operators_raise_with_operands(state.options)
