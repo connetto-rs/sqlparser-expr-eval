@@ -12,12 +12,12 @@ mod literals;
 mod resolved;
 mod rows;
 
-use alloc::vec::Vec;
 use core::cell::Cell;
 
 pub use answerability::{Answerability, answerability};
 pub(super) use cache::ReadCache;
 pub use chain::{ChainReadings, closed_range};
+pub use effects::function_volatility;
 pub(crate) use facts::address;
 pub use facts::{EvaluationSettings, ExpressionFacts, NodeFacts, OccurrenceFacts, TermFacts};
 use sqlparser::ast::Expr;
@@ -178,15 +178,7 @@ pub fn evaluate_with_facts<'expression, D: EvalDialect, C: Context>(
     settings: EvaluationSettings,
 ) -> Result<ExpressionFacts<'expression, C::Type, C::Cast>, C::Error> {
     let budget = Cell::new(settings.correlation_budget);
-    let mut facts = facts::Collector {
-        nodes: Vec::new(),
-        terms: Vec::new(),
-        aliases: Vec::new(),
-        identity_casts: Vec::new(),
-        pushed_casts: Vec::new(),
-        budget: settings.correlation_budget,
-        chain_readings: settings.chain_readings,
-    };
+    let mut facts = facts::Collector::new(settings);
     let mut state = State {
         dialect,
         options,
@@ -208,6 +200,35 @@ pub fn evaluate_with_facts<'expression, D: EvalDialect, C: Context>(
         facts.update_root(expression, &evaluation, volatility);
     }
     Ok(facts.finish(expression, evaluation))
+}
+
+/// The most volatile function the cast `occurrence` of `operand` to
+/// `data_type` runs when PostgreSQL pushes it into the array constructor
+/// `operand`, its elements' own functions included, or `None` when the cast
+/// is no pushed one.
+pub(super) fn pushed_cast_volatility<D: EvalDialect, C: Context>(
+    occurrence: &Expr,
+    operand: &Expr,
+    data_type: &sqlparser::ast::DataType,
+    dialect: &D,
+    options: &D::Options,
+    context: &mut C,
+) -> Result<Option<crate::Volatility>, C::Error> {
+    let mut facts = facts::Collector::new(EvaluationSettings::default());
+    let mut state = State {
+        dialect,
+        options,
+        context,
+        guarantees: &Guarantees::new(),
+        budget: &Cell::new(PATH_BUDGET),
+        cache: &mut ReadCache::default(),
+        scope: cache::Scope::default(),
+        depth: 0,
+        facts: Some(&mut facts),
+        volatility: crate::Volatility::Immutable,
+        last_volatility: crate::Volatility::Immutable,
+    };
+    Ok(arrays::pushed_cast(&mut state, occurrence, operand, data_type)?.map(|_| state.volatility))
 }
 
 /// [`evaluate`] drawing on the path budget of an enclosing pass.

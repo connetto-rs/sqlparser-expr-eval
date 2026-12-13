@@ -575,6 +575,8 @@ pub(crate) mod tests {
         pub(crate) common: Option<CommonType<u32, u32>>,
         pub(crate) legacy: bool,
         pub(crate) callees: Vec<Callee<u32>>,
+        pub(crate) explicit: Option<Coercion<u32, u32>>,
+        pub(crate) coercion: Option<Coercion<u32, u32>>,
     }
 
     impl Context for Catalog {
@@ -708,6 +710,22 @@ pub(crate) mod tests {
                 function: *handle,
                 arity: CastFunctionArity::Value,
             }))
+        }
+
+        fn explicit_cast(
+            &mut self,
+            _: &Expr,
+            _: &Type<u32>,
+        ) -> Result<Option<Coercion<u32, u32>>, Self::Error> {
+            Ok(self.explicit.clone())
+        }
+
+        fn explicit_coercion(
+            &mut self,
+            _: &Type<u32>,
+            _: &Type<u32>,
+        ) -> Result<Option<Coercion<u32, u32>>, Self::Error> {
+            Ok(self.coercion.clone())
         }
     }
 

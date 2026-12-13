@@ -107,15 +107,7 @@ impl<'expression, Reference: Clone + Ord, Handle: Clone + Ord + Debug>
         let budget = Cell::new(settings.correlation_budget);
         let mut cache = ReadCache::default();
         cache.enable();
-        let mut facts = facts::Collector {
-            nodes: Vec::new(),
-            terms: Vec::new(),
-            aliases: Vec::new(),
-            identity_casts: Vec::new(),
-            pushed_casts: Vec::new(),
-            budget: settings.correlation_budget,
-            chain_readings: settings.chain_readings,
-        };
+        let mut facts = facts::Collector::new(settings);
         let mut state = State {
             dialect,
             options,

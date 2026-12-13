@@ -42,6 +42,7 @@ pub use forward::{
     Answerability, ChainReadings, EvaluationSettings, ExpressionFacts, NodeFacts, OccurrenceFacts,
     TermFacts, answerability, closed_range, evaluate, evaluate_comparison, evaluate_with_facts,
     fold::{Comparison, RowKinds},
+    function_volatility,
 };
 pub use guarantees::{Guarantees, Subject};
 #[cfg(feature = "std")]
