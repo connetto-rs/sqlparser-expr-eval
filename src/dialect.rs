@@ -29,6 +29,47 @@ pub trait EvalDialect {
     /// to.
     type Options: Default + Clone + Debug + PartialEq;
 
+    /// Reads the current-time precision through casts and constant offsets.
+    fn clock_reading(&self, expression: &Expr) -> crate::ClockReading {
+        crate::clock::reading(self, expression)
+    }
+
+    /// Reads the current-time precision of a call.
+    fn clock_call(&self, call: &Function) -> crate::ClockReading {
+        let _ = call;
+        crate::ClockReading::Unread
+    }
+
+    /// Whether an expression directly calls the engine's clock.
+    fn is_clock(&self, expression: &Expr) -> bool {
+        let _ = expression;
+        false
+    }
+
+    /// Finds a clock beneath a bound's casts and constant tolerance.
+    fn bound_clock<'expression>(&self, expression: &'expression Expr) -> Option<&'expression Expr> {
+        crate::clock::bound(self, expression)
+    }
+
+    /// Reads the date text a call produces.
+    fn datetime_text(&self, call: &Function) -> Option<crate::DateTimeText> {
+        let _ = call;
+        None
+    }
+
+    /// Borrows a date call's time value and modifiers after its optional
+    /// format.
+    fn datetime_arguments<'call>(&self, call: &'call Function) -> &'call [FunctionArg] {
+        let _ = call;
+        &[]
+    }
+
+    /// Whether date modifiers preserve midnight.
+    fn keeps_midnight(&self, modifiers: &[FunctionArg]) -> bool {
+        let _ = modifiers;
+        false
+    }
+
     /// The comparison of two already-evaluated operands, as the kinds of
     /// answer a left value may give against the right values and whether it
     /// may raise. The outcomes follow from the kinds and the operands' `NULL`.
@@ -402,6 +443,32 @@ fn undeclared_single_argument_name<'call, H>(
 /// has no default escape and reads `[` as itself.
 impl EvalDialect for sqlparser::dialect::SQLiteDialect {
     type Options = ();
+
+    fn clock_call(&self, call: &Function) -> crate::ClockReading {
+        crate::clock::sqlite_reading(call)
+    }
+
+    fn is_clock(&self, expression: &Expr) -> bool {
+        let Expr::Function(call) = expression else { return false };
+        call.name.0.len() == 1
+            && crate::clock::name(call).is_some_and(|name| {
+                ["current_date", "current_timestamp", "current_time"]
+                    .iter()
+                    .any(|known| name.eq_ignore_ascii_case(known))
+            })
+    }
+
+    fn datetime_text(&self, call: &Function) -> Option<crate::DateTimeText> {
+        crate::clock::sqlite_text(call)
+    }
+
+    fn datetime_arguments<'call>(&self, call: &'call Function) -> &'call [FunctionArg] {
+        crate::clock::sqlite_values(call)
+    }
+
+    fn keeps_midnight(&self, modifiers: &[FunctionArg]) -> bool {
+        crate::clock::keeps_midnight(modifiers)
+    }
 
     fn counted_length_argument<H>(
         &self,
