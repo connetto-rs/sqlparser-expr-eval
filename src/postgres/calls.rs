@@ -113,6 +113,9 @@ pub(super) fn value_function<C: Context>(
             (BuiltinType::TimestampTz(precision), false, TextRules::DEFAULT)
         }
         ("localtime", [] | [_]) => (BuiltinType::Time(precision), false, TextRules::DEFAULT),
+        ("now" | "transaction_timestamp" | "statement_timestamp" | "clock_timestamp", []) => {
+            (BuiltinType::TimestampTz(None), false, TextRules::DEFAULT)
+        }
         _ => return None,
     };
     let _ = context;

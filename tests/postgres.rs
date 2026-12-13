@@ -1801,6 +1801,8 @@ fn sql_value_functions_take_their_type_and_never_raise() {
         ("localtime(7)", Type::Builtin(BuiltinType::Time(six)), false),
         ("localtimestamp", Type::Builtin(BuiltinType::Timestamp(None)), false),
         ("localtimestamp(3)", Type::Builtin(BuiltinType::Timestamp(three)), false),
+        ("now()", Type::Builtin(BuiltinType::TimestampTz(None)), false),
+        ("clock_timestamp()", Type::Builtin(BuiltinType::TimestampTz(None)), false),
     ] {
         let evaluation = read(context(), sql);
         assert_eq!(evaluation.ty(), Some(&ty), "{sql}");
@@ -2781,5 +2783,42 @@ fn ceil_and_floor_of_a_nullable_numeric_column_may_raise() {
         assert!(evaluation.may_raise(), "{sql}");
         assert!(evaluation.may_be_null(), "{sql}");
         assert!(evaluation.constant().is_none(), "{sql}");
+    }
+}
+
+#[test]
+fn times_of_day_and_zone_shifts_take_postgresql_operator_types() {
+    let interval = Type::Builtin(BuiltinType::Interval(IntervalTypmod::UNMODIFIED));
+    let time = Type::Builtin(BuiltinType::Time(None));
+    let timetz = Type::Builtin(BuiltinType::TimeTz(None));
+    let timestamp = Type::Builtin(BuiltinType::Timestamp(None));
+    let instant = Type::Builtin(BuiltinType::TimestampTz(None));
+    for (sql, ty) in [
+        ("DATE '2026-12-08' + TIME '10:00'", &timestamp),
+        ("TIME '10:00' + DATE '2026-12-08'", &timestamp),
+        ("DATE '2026-12-08' + TIMETZ '10:00+02'", &instant),
+        ("TIME '10:00' - INTERVAL '1 hour'", &time),
+        ("INTERVAL '1 hour' + TIME '10:00'", &time),
+        ("TIMETZ '10:00+02' + INTERVAL '1 hour'", &timetz),
+        ("TIME '10:00' - TIME '09:00'", &interval),
+        ("INTERVAL '1 hour' - INTERVAL '1 minute'", &interval),
+        ("2 * INTERVAL '1 day'", &interval),
+        ("INTERVAL '1 day' * 2.5", &interval),
+        ("INTERVAL '1 day' / 2", &interval),
+        ("TIMESTAMPTZ '2026-12-08 10:00:00+00' AT TIME ZONE 'UTC'", &timestamp),
+        ("DATE '2026-12-08' AT TIME ZONE 'UTC'", &instant),
+        ("TIMESTAMP '2026-12-08 10:00' AT TIME ZONE 'UTC'", &instant),
+        ("TIME '10:00' AT TIME ZONE 'UTC'", &timetz),
+    ] {
+        let evaluation = read(context(), sql);
+        assert_eq!(evaluation.ty(), Some(ty), "{sql}");
+        assert!(evaluation.constant().is_none(), "{sql}");
+    }
+    for sql in [
+        "TIMETZ '10:00+02' - TIMETZ '09:00+02'",
+        "'10:00' AT TIME ZONE 'UTC'",
+        "2 / INTERVAL '1 day'",
+    ] {
+        assert_eq!(read(context(), sql).ty(), None, "{sql}");
     }
 }
