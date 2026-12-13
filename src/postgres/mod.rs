@@ -42,6 +42,14 @@ pub struct PostgreSqlOptions {
 impl EvalDialect for PostgreSqlDialect {
     type Options = PostgreSqlOptions;
 
+    fn clock_call(&self, call: &Function) -> crate::ClockReading {
+        calls::truncated_clock(call)
+    }
+
+    fn is_clock(&self, expression: &Expr) -> bool {
+        matches!(expression, Expr::Function(call) if calls::clock_reading(call) != crate::ClockReading::Unread)
+    }
+
     fn comparison<C: Context>(
         &self,
         left: Evaluation<C::Type>,

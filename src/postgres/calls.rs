@@ -156,19 +156,13 @@ pub(super) fn value_function<C: Context>(
         }
         ("current_schema", []) => (BuiltinType::Name, true, TextRules::C),
         ("system_user", []) => (BuiltinType::Text, true, TextRules::DEFAULT),
-        ("current_date", []) => (BuiltinType::Date, false, TextRules::DEFAULT),
-        ("localtimestamp", [] | [_]) => {
-            (BuiltinType::Timestamp(precision), false, TextRules::DEFAULT)
+        _ => {
+            let clock = clock_function(name, precision)?;
+            if arguments.len() > usize::from(clock.precision) {
+                return None;
+            }
+            (clock.data_type, false, TextRules::DEFAULT)
         }
-        ("current_time", [] | [_]) => (BuiltinType::TimeTz(precision), false, TextRules::DEFAULT),
-        ("current_timestamp", [] | [_]) => {
-            (BuiltinType::TimestampTz(precision), false, TextRules::DEFAULT)
-        }
-        ("localtime", [] | [_]) => (BuiltinType::Time(precision), false, TextRules::DEFAULT),
-        ("now" | "transaction_timestamp" | "statement_timestamp" | "clock_timestamp", []) => {
-            (BuiltinType::TimestampTz(None), false, TextRules::DEFAULT)
-        }
-        _ => return None,
     };
     let _ = context;
     let error = arguments.iter().any(Evaluation::may_raise);
@@ -181,6 +175,98 @@ pub(super) fn value_function<C: Context>(
         )
         .with_collation(collation),
     )
+}
+
+/// A clock's result type and SQL spelling.
+struct ClockFunction {
+    data_type: BuiltinType,
+    keyword: bool,
+    precision: bool,
+}
+
+/// The clock names shared by value typing and syntax readings.
+fn clock_function(name: &str, precision: Option<TimePrecision>) -> Option<ClockFunction> {
+    [
+        ("current_date", BuiltinType::Date, true, false),
+        ("localtimestamp", BuiltinType::Timestamp(precision), true, true),
+        ("current_time", BuiltinType::TimeTz(precision), true, true),
+        ("current_timestamp", BuiltinType::TimestampTz(precision), true, true),
+        ("localtime", BuiltinType::Time(precision), true, true),
+        ("now", BuiltinType::TimestampTz(None), false, false),
+        ("transaction_timestamp", BuiltinType::TimestampTz(None), false, false),
+        ("statement_timestamp", BuiltinType::TimestampTz(None), false, false),
+        ("clock_timestamp", BuiltinType::TimestampTz(None), false, false),
+        ("timeofday", BuiltinType::Text, false, false),
+    ]
+    .into_iter()
+    .find(|(known, ..)| name.eq_ignore_ascii_case(known))
+    .map(|(_, data_type, keyword, precision)| ClockFunction { data_type, keyword, precision })
+}
+
+/// Whether an identifier spells a built-in name with PostgreSQL's quoting
+/// rules.
+fn spells(identifier: &sqlparser::ast::Ident, expected: &str) -> bool {
+    if identifier.quote_style.is_some() {
+        identifier.value == expected
+    } else {
+        identifier.value.eq_ignore_ascii_case(expected)
+    }
+}
+
+/// Borrows a name in PostgreSQL's catalog.
+fn catalog_name(call: &sqlparser::ast::Function) -> Option<&sqlparser::ast::Ident> {
+    use sqlparser::ast::ObjectNamePart::Identifier;
+    match call.name.0.as_slice() {
+        [Identifier(name)] => Some(name),
+        [Identifier(schema), Identifier(name)]
+        | [Identifier(_), Identifier(schema), Identifier(name)]
+            if spells(schema, "pg_catalog") =>
+        {
+            Some(name)
+        }
+        _ => None,
+    }
+}
+
+/// Reads a direct PostgreSQL clock call.
+pub(super) fn clock_reading(call: &sqlparser::ast::Function) -> crate::ClockReading {
+    let Some(name) = catalog_name(call) else { return crate::ClockReading::Unread };
+    if name.quote_style.is_some() && name.value.bytes().any(|letter| letter.is_ascii_uppercase()) {
+        return crate::ClockReading::Unread;
+    }
+    let Some(clock) = clock_function(&name.value, None) else { return crate::ClockReading::Unread };
+    if clock.keyword && (call.name.0.len() != 1 || name.quote_style.is_some()) {
+        return crate::ClockReading::Unread;
+    }
+    if clock.data_type == BuiltinType::Date {
+        crate::ClockReading::Day
+    } else {
+        crate::ClockReading::Moving
+    }
+}
+
+/// Reads a PostgreSQL clock call or its truncation.
+pub(super) fn truncated_clock(call: &sqlparser::ast::Function) -> crate::ClockReading {
+    use sqlparser::ast::{FunctionArg::Unnamed, FunctionArgExpr::Expr};
+
+    use crate::{
+        ClockReading, EvalDialect,
+        clock::{arguments, is_coarse_unit},
+    };
+    let reading = clock_reading(call);
+    if reading != ClockReading::Unread {
+        return reading;
+    }
+    if !catalog_name(call).is_some_and(|name| spells(name, "date_trunc")) {
+        return ClockReading::Unread;
+    }
+    let Some([Unnamed(Expr(unit)), Unnamed(Expr(truncated)), ..]) = arguments(call) else {
+        return ClockReading::Unread;
+    };
+    match (sqlparser::dialect::PostgreSqlDialect {}).clock_reading(truncated) {
+        ClockReading::Moving if is_coarse_unit(unit) => ClockReading::Day,
+        reading => reading,
+    }
 }
 
 /// Whether reading the argument as `ty` changes it.

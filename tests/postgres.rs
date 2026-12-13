@@ -2128,11 +2128,19 @@ fn sql_value_functions_take_their_type_and_never_raise() {
         ("localtimestamp(3)", Type::Builtin(BuiltinType::Timestamp(three)), false),
         ("now()", Type::Builtin(BuiltinType::TimestampTz(None)), false),
         ("clock_timestamp()", Type::Builtin(BuiltinType::TimestampTz(None)), false),
+        ("timeofday()", Type::Builtin(BuiltinType::Text), false),
     ] {
         let evaluation = read(context(), sql);
         assert_eq!(evaluation.ty(), Some(&ty), "{sql}");
         assert_eq!(evaluation.may_be_null(), null, "{sql}");
         assert!(!evaluation.may_raise(), "{sql}");
+    }
+}
+
+#[test]
+fn clock_functions_reject_unaccepted_arguments() {
+    for text in ["now(1)", "clock_timestamp(1)", "timeofday(1)"] {
+        assert!(read(context(), text).ty().is_none(), "{text}");
     }
 }
 
