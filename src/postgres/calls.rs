@@ -13,6 +13,44 @@ use crate::{
     support,
 };
 
+/// The display scales of finite numeric builtin results.
+pub(crate) fn numeric_call_scale<C: Context>(
+    builtin: crate::Builtin,
+    arguments: &[Evaluation<C::Type>],
+    evaluation: Evaluation<C::Type>,
+    context: &C,
+) -> Evaluation<C::Type> {
+    use crate::{Builtin, Interval};
+    if evaluation.scalar(context) != ScalarType::Numeric {
+        return evaluation;
+    }
+    let scale = match (builtin, arguments) {
+        (Builtin::Abs | Builtin::Sum | Builtin::Min | Builtin::Max, [argument]) => {
+            argument.numeric_scale_range().clone()
+        }
+        (Builtin::Round | Builtin::Trunc | Builtin::Ceil | Builtin::Floor | Builtin::Sign, [_]) => {
+            Interval::point(0)
+        }
+        (Builtin::Round | Builtin::Trunc, [_, places]) => {
+            match places.constant_value() {
+                Some(PgValue::Integer(places)) => {
+                    Interval::point(u32::try_from((*places).clamp(0, 16_383)).unwrap_or(0))
+                }
+                _ => Interval::unbounded(),
+            }
+        }
+        (Builtin::Mod, [left, right]) => {
+            super::arithmetic::numeric_scale(
+                &sqlparser::ast::BinaryOperator::Modulo,
+                left.numeric_scale_range(),
+                right.numeric_scale_range(),
+            )
+        }
+        _ => Interval::unbounded(),
+    };
+    evaluation.with_numeric_scale(scale)
+}
+
 /// Whether `name` is one of `COALESCE`, `NULLIF`, `GREATEST` and `LEAST`,
 /// which PostgreSQL evaluates as immutable expressions over their arguments.
 pub(super) fn folds_by_name(name: &str) -> bool {
@@ -34,10 +72,24 @@ pub(super) fn name_recognised<C: Context>(
     let Some((resolved, unsure)) = resolved_type(argument_evaluations, context) else {
         return Some(Evaluation::raising(first.ty().cloned()));
     };
-    // `NULLIF` compares through `=`, which PostgreSQL has between a `date`
-    // and a `timestamp`, so a `date` left argument keeps its type.
-    let ty = if name == "nullif" && first.scalar(context) == ScalarType::Date {
+    let ty = if name == "nullif"
+        && (first.scalar(context) == ScalarType::Date
+            || matches!(
+                (first.ty(), resolved.as_ref()),
+                (
+                    Some(Type::Builtin(BuiltinType::Numeric(_))),
+                    Some(Type::Builtin(BuiltinType::Numeric(_)))
+                ) | (
+                    Some(Type::Builtin(BuiltinType::NumericArray(_))),
+                    Some(Type::Builtin(BuiltinType::NumericArray(_)))
+                )
+            )) {
         first.ty().cloned()
+    } else if name == "nullif"
+        && first.scalar(context) == ScalarType::Numeric
+        && resolved.as_ref().is_some_and(|ty| ty.scalar(context) == ScalarType::Float)
+    {
+        Some(Type::Builtin(BuiltinType::DoublePrecision))
     } else {
         resolved
     };
@@ -234,6 +286,9 @@ fn resolved_type<C: Context>(
             }
         };
     }
+    if argument_evaluations.iter().any(|evaluation| evaluation.ty() != resolved.as_ref()) {
+        resolved = resolved.map(crate::forward::fold::without_numeric_typmod);
+    }
     Some((if seen { resolved } else { Some(Type::Builtin(BuiltinType::Text)) }, unsure))
 }
 
@@ -301,6 +356,7 @@ fn coalesce<Handle: Clone + Ord + core::fmt::Debug>(
     };
     let evaluation = if let Some(datum) = argument_evaluations[first].constant() {
         Evaluation::known(datum.clone(), ty)
+            .with_numeric_scale(argument_evaluations[first].numeric_scale_range().clone())
     } else {
         let reached = argument_evaluations[first..]
             .iter()
@@ -309,6 +365,7 @@ fn coalesce<Handle: Clone + Ord + core::fmt::Debug>(
         let reached = &argument_evaluations[first..reached];
         let null = reached.iter().all(Evaluation::may_be_null);
         Evaluation::new(ty, null, error, values_hull(reached.iter()))
+            .with_numeric_scale(numeric_scale_hull(reached.iter()))
     };
     evaluation.with_error(error)
 }
@@ -332,7 +389,7 @@ fn nullif<C: Context>(
             Evaluation::new(ty, null, error, left.values().clone())
         }
     };
-    Some(evaluation.with_error(error))
+    Some(evaluation.with_error(error).with_numeric_scale(left.numeric_scale_range().clone()))
 }
 
 /// `GREATEST` and `LEAST`: the extremum of the constant arguments when all
@@ -355,20 +412,39 @@ pub(crate) fn extremum<C: Context>(
     // The extremum requires constants with a modelled order.
     let wanted = if least { Ordering::Less } else { Ordering::Greater };
     let best = ValueOrder::of(&evaluation, context).and_then(|order| {
-        let constants: Option<Vec<&PgValue>> =
-            non_null.iter().map(|evaluation| evaluation.constant()).collect();
-        constants?
-            .into_iter()
-            .reduce(|best, datum| if order.compare(datum, best) == wanted { datum } else { best })
+        let constants: Option<Vec<_>> = non_null
+            .iter()
+            .map(|evaluation| evaluation.constant().map(|datum| (datum, *evaluation)))
+            .collect();
+        constants?.into_iter().reduce(|best, candidate| {
+            if order.compare(candidate.0, best.0) == wanted { candidate } else { best }
+        })
     });
-    let evaluation = if let Some(datum) = best {
-        evaluation.with_values(Values::Listed(BTreeSet::from([datum.clone()])))
+    let evaluation = if let Some((datum, selected)) = best {
+        evaluation
+            .with_values(Values::Listed(BTreeSet::from([datum.clone()])))
+            .with_numeric_scale(selected.numeric_scale_range().clone())
     } else {
         let values = values_hull(non_null.iter().copied());
         let null = argument_evaluations.iter().all(Evaluation::may_be_null);
-        evaluation.with_null(null).with_values(values)
+        evaluation
+            .with_null(null)
+            .with_values(values)
+            .with_numeric_scale(numeric_scale_hull(non_null.iter().copied()))
     };
     evaluation.with_error(error)
+}
+
+/// The display scales of the evaluations' non-null values.
+fn numeric_scale_hull<'a, Handle: Clone + Ord + core::fmt::Debug + 'a>(
+    evaluations: impl Iterator<Item = &'a Evaluation<Handle>>,
+) -> crate::Interval<u32> {
+    evaluations
+        .filter(|evaluation| evaluation.has_finite_numbers())
+        .map(Evaluation::numeric_scale_range)
+        .cloned()
+        .reduce(|left, right| left.hull(&right))
+        .unwrap_or_else(crate::Interval::unbounded)
 }
 
 /// The union of the evaluations' values, `NULL` and errors ignored.

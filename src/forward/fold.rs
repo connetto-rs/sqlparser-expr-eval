@@ -1420,7 +1420,8 @@ pub(super) fn unary<D: EvalDialect, C: Context>(
         UnaryOperator::Plus => {
             let inner = forward(state, expr)?;
             if state.dialect.unary_plus_preserves(&inner, state.options, state.context) {
-                return Ok(inner);
+                let ty = inner.ty().cloned().map(without_numeric_typmod);
+                return Ok(inner.with_type(ty));
             }
             Ok(Evaluation::new(
                 inner.ty().cloned(),
@@ -1611,11 +1612,26 @@ pub(crate) fn arithmetic_type<C: Context>(
         (left, right) if left.is_number() && right.is_number() => {
             Some(Type::Builtin(BuiltinType::Numeric(None)))
         }
-        (scalar, ScalarType::UnknownLiteral) if scalar.is_number() => left.cloned(),
-        (ScalarType::UnknownLiteral, scalar) if scalar.is_number() => right.cloned(),
+        (scalar, ScalarType::UnknownLiteral) if scalar.is_number() => {
+            left.cloned().map(without_numeric_typmod)
+        }
+        (ScalarType::UnknownLiteral, scalar) if scalar.is_number() => {
+            right.cloned().map(without_numeric_typmod)
+        }
         (ScalarType::Float, _) => left.cloned(),
         (_, ScalarType::Float) => right.cloned(),
         _ => None,
+    }
+}
+
+/// Removes a numeric scalar or array's declared precision and scale.
+pub(crate) fn without_numeric_typmod<Handle>(ty: Type<Handle>) -> Type<Handle> {
+    match ty {
+        Type::Builtin(BuiltinType::Numeric(_)) => Type::Builtin(BuiltinType::Numeric(None)),
+        Type::Builtin(BuiltinType::NumericArray(_)) => {
+            Type::Builtin(BuiltinType::NumericArray(None))
+        }
+        ty => ty,
     }
 }
 
@@ -1681,10 +1697,12 @@ pub(super) fn signed_literal<D: EvalDialect, C: Context>(
         if let Some(facts) = state.facts.as_mut() {
             let mut occurrence = expr;
             let mut negative = !negated;
-            let positive = scalar::number_literal(number, false)
-                .map(|(value, identity)| Evaluation::known(value, Type::Builtin(identity)));
-            let negative_value = scalar::number_literal(number, true)
-                .map(|(value, identity)| Evaluation::known(value, Type::Builtin(identity)));
+            let literal = |(value, identity)| {
+                Evaluation::known(value, Type::Builtin(identity))
+                    .with_numeric_scale(crate::postgres::literal_numeric_scale(number))
+            };
+            let positive = scalar::number_literal(number, false).map(literal);
+            let negative_value = scalar::number_literal(number, true).map(literal);
             loop {
                 if let Some(evaluation) = if negative { &negative_value } else { &positive } {
                     facts.record_nested(occurrence, evaluation, crate::Volatility::Immutable);
@@ -1698,7 +1716,10 @@ pub(super) fn signed_literal<D: EvalDialect, C: Context>(
                 negative = !negative;
             }
         }
-        return Some(Evaluation::known(value, Type::Builtin(ty)));
+        return Some(
+            Evaluation::known(value, Type::Builtin(ty))
+                .with_numeric_scale(crate::postgres::literal_numeric_scale(number)),
+        );
     }
     None
 }
@@ -1709,8 +1730,9 @@ fn negate<D: EvalDialect, C: Context>(
     expr: &Expr,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let inner = forward(state, expr)?;
-    let ty = inner.ty().cloned();
+    let ty = inner.ty().cloned().map(without_numeric_typmod);
     let category = inner.scalar(state.context);
+    let numeric_scale = inner.numeric_scale_range().clone();
     if !category.is_number() {
         if category == ScalarType::Float
             && scalar::is_double_precision(ty.as_ref(), state.context)
@@ -1781,6 +1803,7 @@ fn negate<D: EvalDialect, C: Context>(
             Ok(Evaluation::new(ty, null, error, Values::Unlisted(narrowed)))
         }
     }
+    .map(|evaluation| evaluation.with_numeric_scale(numeric_scale))
 }
 
 #[cfg(test)]

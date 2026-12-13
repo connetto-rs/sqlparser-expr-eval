@@ -52,6 +52,9 @@ pub(super) fn constructor<D: EvalDialect, C: Context>(
     if elements.iter().all(Evaluation::is_untyped) {
         ty = Some(Type::Builtin(BuiltinType::Text));
     }
+    if elements.iter().any(|element| element.ty() != ty.as_ref()) {
+        ty = ty.map(super::fold::without_numeric_typmod);
+    }
     let array_type = ty.as_ref().and_then(|ty| ty.array(state.context));
     let elements: Vec<Evaluation<C::Type>> = elements
         .into_iter()

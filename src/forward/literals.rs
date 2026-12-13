@@ -19,7 +19,10 @@ pub(super) fn value<H: Clone + Ord + core::fmt::Debug>(value: &ValueWithSpan) ->
     match &value.value {
         Value::Number(number, _) => {
             match scalar::number_literal(number, false) {
-                Some((datum, ty)) => Evaluation::known(datum, Type::Builtin(ty)),
+                Some((datum, ty)) => {
+                    Evaluation::known(datum, Type::Builtin(ty))
+                        .with_numeric_scale(crate::postgres::literal_numeric_scale(number))
+                }
                 None => Evaluation::unknown(None),
             }
         }
@@ -83,7 +86,16 @@ pub(super) fn typed_string<C: Context>(
         ty.as_ref(),
         context,
     ) {
-        Cast::Folded(datum) => Evaluation::known(datum, ty),
+        Cast::Folded(datum) => {
+            let evaluation = Evaluation::known(datum, ty);
+            if evaluation.scalar(context) == crate::ScalarType::Numeric
+                && evaluation.ty().and_then(Type::builtin) == Some(BuiltinType::Numeric(None))
+            {
+                evaluation.with_numeric_scale(crate::postgres::literal_numeric_scale(text))
+            } else {
+                evaluation
+            }
+        }
         Cast::Raises => Evaluation::raising(ty),
         Cast::Null | Cast::Unknown => Evaluation::unknown(ty),
     }

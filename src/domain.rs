@@ -111,6 +111,15 @@ impl<T: Ord + Clone> Interval<T> {
     }
 }
 
+/// Whether the value is a finite integer or numeric.
+fn finite_number(value: &PgValue) -> bool {
+    match value {
+        PgValue::Integer(_) => true,
+        PgValue::Numeric(number) => !number.is_nan() && !number.is_infinite(),
+        _ => false,
+    }
+}
+
 /// The non-`NULL` values that are not listed one by one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -400,6 +409,7 @@ pub struct Evaluation<Handle = Infallible> {
     null: bool,
     error: bool,
     values: Values,
+    numeric_scale: Interval<u32>,
 }
 
 impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
@@ -417,7 +427,8 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
         } else {
             TextRules::DEFAULT
         };
-        let mut evaluation = Self { ty, collation, null, error, values };
+        let mut evaluation =
+            Self { ty, collation, null, error, values, numeric_scale: Interval::unbounded() };
         evaluation.normalise_builtin();
         evaluation
     }
@@ -648,6 +659,54 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
         crate::support::length_bounds(&self.values)
     }
 
+    /// The common display scale of finite numeric outcomes, or `None` if absent
+    /// or unknown.
+    #[must_use]
+    pub fn numeric_scale(&self) -> Option<u32> {
+        if !self.has_finite_numbers() {
+            return None;
+        }
+        match self.numeric_scale {
+            Interval { low: Bound::Included(low), high: Bound::Included(high) } if low == high => {
+                Some(low)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn has_finite_numbers(&self) -> bool {
+        match &self.values {
+            Values::Listed(listed) => listed.iter().any(finite_number),
+            Values::Unlisted(_) => true,
+        }
+    }
+
+    /// The display-scale interval of finite numeric outcomes.
+    #[must_use]
+    pub fn numeric_scale_range(&self) -> &Interval<u32> {
+        &self.numeric_scale
+    }
+
+    pub(crate) fn with_numeric_scale(mut self, scale: Interval<u32>) -> Self {
+        self.numeric_scale = if self.has_finite_numbers() { scale } else { Interval::unbounded() };
+        if self.numeric_scale.is_empty() {
+            match &mut self.values {
+                Values::Listed(listed) => listed.retain(|value| !finite_number(value)),
+                Values::Unlisted(unlisted) => {
+                    self.values = Values::Listed(
+                        [PgNumeric::NEG_INFINITY, PgNumeric::INFINITY, PgNumeric::NAN]
+                            .into_iter()
+                            .map(PgValue::Numeric)
+                            .filter(|value| unlisted.admits(value))
+                            .collect(),
+                    );
+                }
+            }
+            self.numeric_scale = Interval::unbounded();
+        }
+        self
+    }
+
     /// The same values with the `NULL` possibility set to `null`.
     #[must_use]
     pub fn with_null(mut self, null: bool) -> Self {
@@ -691,6 +750,7 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
             self.error && other.error,
             self.values.meet(&other.values),
         )
+        .with_numeric_scale(self.numeric_scale.meet(&other.numeric_scale))
         .with_collation(if self.untyped_type() { other.collation } else { self.collation })
     }
 
@@ -710,6 +770,13 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
             self.error || other.error,
             self.values.join(&other.values),
         )
+        .with_numeric_scale(if !self.has_finite_numbers() {
+            other.numeric_scale.clone()
+        } else if !other.has_finite_numbers() {
+            self.numeric_scale.clone()
+        } else {
+            self.numeric_scale.hull(&other.numeric_scale)
+        })
         .with_collation(if self.collation == other.collation {
             self.collation
         } else {
@@ -728,6 +795,7 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
             None => ScalarType::Unknown,
         };
         self.normalise_category(category, None);
+        self.normalise_numeric_scale(self.ty.as_ref().and_then(Type::builtin));
     }
 
     /// Normalizes values using the context's type definitions.
@@ -738,6 +806,26 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
         let category = self.scalar(context);
         let labels = self.ty.as_ref().and_then(|ty| ty.enum_labels(context));
         self.normalise_category(category, labels);
+        self.normalise_numeric_scale(self.ty.as_ref().and_then(|ty| ty.base(context).builtin()));
+    }
+
+    fn normalise_numeric_scale(&mut self, builtin: Option<BuiltinType>) {
+        if self.values.is_empty() {
+            self.numeric_scale = Interval::unbounded();
+            return;
+        }
+        match builtin {
+            Some(BuiltinType::Numeric(Some(typmod))) => {
+                self.numeric_scale = Interval::point(u32::try_from(typmod.scale()).unwrap_or(0));
+            }
+            Some(BuiltinType::Smallint | BuiltinType::Integer | BuiltinType::Bigint) => {
+                self.numeric_scale = Interval::point(0);
+            }
+            Some(builtin) if !ScalarType::from(builtin).is_number() => {
+                self.numeric_scale = Interval::unbounded();
+            }
+            _ => {}
+        }
     }
 
     fn normalise_category(

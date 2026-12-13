@@ -10,8 +10,8 @@ mod syntax;
 
 use alloc::{collections::BTreeSet, format};
 
-pub(crate) use arithmetic::arithmetic;
-pub(crate) use calls::extremum;
+pub(crate) use arithmetic::{arithmetic, literal_numeric_scale};
+pub(crate) use calls::{extremum, numeric_call_scale};
 pub(crate) use cast::{cast_raises, numeric_typmod_raises};
 pub use pattern::{regex_longest_match, regex_matches_empty};
 use sql_values::postgres::{BuiltinType, PgValue};

@@ -64,6 +64,22 @@ pub(super) fn cast<C: Context>(
         }
     };
     let mut evaluation = Evaluation::new(to, null, fold_error, values);
+    if evaluation.scalar(context) == ScalarType::Numeric
+        && evaluation.ty().and_then(Type::builtin) == Some(BuiltinType::Numeric(None))
+        && !evaluation.values().is_empty()
+    {
+        let scale = match source.scalar(context) {
+            ScalarType::Numeric | ScalarType::Integer(_) => source.numeric_scale_range().clone(),
+            ScalarType::Text(_) | ScalarType::UnknownLiteral => {
+                match source.constant_value() {
+                    Some(PgValue::Text(text)) => super::literal_numeric_scale(text),
+                    _ => crate::Interval::unbounded(),
+                }
+            }
+            _ => crate::Interval::unbounded(),
+        };
+        evaluation = evaluation.with_numeric_scale(scale);
+    }
     match modifier(data_type) {
         Modifier::Varchar(limit) => {
             if evaluation.scalar(context).is_text() {

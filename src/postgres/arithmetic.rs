@@ -88,18 +88,81 @@ pub(crate) fn arithmetic<C: Context>(
         let error = error || category == ScalarType::Float;
         return Evaluation::new(ty, null, error, Values::Unlisted(Unlisted::any()));
     }
+    let scale = if category == ScalarType::Numeric {
+        numeric_scale(op, left.numeric_scale_range(), right.numeric_scale_range())
+    } else {
+        Interval::point(0)
+    };
     if let (Some(left), Some(right)) = (left.constant(), right.constant()) {
         return match fold_arithmetic(left, op, right, category.integer_bounds()) {
             Ok(datum) => Evaluation::known(datum, ty),
             Err(true) => Evaluation::raising(ty),
             Err(false) => Evaluation::new(ty, null, error, Values::Unlisted(Unlisted::any())),
-        };
+        }
+        .with_numeric_scale(scale);
     }
     let left_interval = number_bounds(left.values());
     let right_interval = number_bounds(right.values());
     let (values, arith_error) =
         interval_values(op, &category, &left_interval, &right_interval, error);
-    Evaluation::new(ty, null, arith_error, values)
+    Evaluation::new(ty, null, arith_error, values).with_numeric_scale(scale)
+}
+
+/// The display scales of finite numeric arithmetic results.
+pub(super) fn numeric_scale(
+    operator: &BinaryOperator,
+    left: &Interval<u32>,
+    right: &Interval<u32>,
+) -> Interval<u32> {
+    let combine = match operator {
+        BinaryOperator::Plus | BinaryOperator::Minus | BinaryOperator::Modulo => u32::max,
+        BinaryOperator::Multiply => |left: u32, right: u32| left.saturating_add(right).min(16_383),
+        _ => return Interval::unbounded(),
+    };
+    let low = |bound: &Bound<u32>| {
+        match bound {
+            Bound::Included(value) => *value,
+            Bound::Excluded(value) => value.saturating_add(1),
+            Bound::Unbounded => 0,
+        }
+    };
+    let high = |bound: &Bound<u32>| {
+        match bound {
+            Bound::Included(value) => Some(*value),
+            Bound::Excluded(value) => Some(value.saturating_sub(1)),
+            Bound::Unbounded => None,
+        }
+    };
+    Interval {
+        low: Bound::Included(combine(low(&left.low), low(&right.low))),
+        high: match (high(&left.high), high(&right.high)) {
+            (Some(left), Some(right)) => Bound::Included(combine(left, right)),
+            _ => Bound::Unbounded,
+        },
+    }
+}
+
+/// The display scale written by a finite numeric input.
+pub(crate) fn literal_numeric_scale(text: &str) -> Interval<u32> {
+    let text = text.trim();
+    let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let negative_exponent = exponent.starts_with('-');
+    let exponent = exponent.bytes().filter(u8::is_ascii_digit).fold(0_i64, |value, digit| {
+        value.saturating_mul(10).saturating_add(i64::from(digit - b'0'))
+    });
+    if !mantissa.bytes().any(|byte| byte.is_ascii_digit()) {
+        return Interval::unbounded();
+    }
+    let fraction = mantissa
+        .split_once('.')
+        .map_or(0, |(_, fraction)| fraction.bytes().filter(u8::is_ascii_digit).count());
+    let fraction = i64::try_from(fraction).unwrap_or(i64::MAX);
+    let scale = if negative_exponent {
+        fraction.saturating_add(exponent)
+    } else {
+        fraction.saturating_sub(exponent)
+    };
+    u32::try_from(scale.max(0)).map_or_else(|_| Interval::unbounded(), Interval::point)
 }
 
 type Float8Operation = fn(PgFloat8, PgFloat8) -> Result<PgFloat8, Float8Error>;
@@ -811,6 +874,19 @@ fn ceil_number(value: &PgNumeric) -> Option<PgNumeric> {
 mod tests {
     use super::*;
     use crate::test_context::ColumnContext;
+
+    #[test]
+    fn open_display_scale_bounds_exclude_their_endpoints() {
+        let scales = Interval { low: Bound::Excluded(1), high: Bound::Excluded(4) };
+        assert_eq!(
+            numeric_scale(&BinaryOperator::Multiply, &scales, &Interval::point(2)),
+            Interval { low: Bound::Included(4), high: Bound::Included(5) },
+        );
+        assert_eq!(
+            numeric_scale(&BinaryOperator::Plus, &scales, &Interval::point(2)),
+            Interval { low: Bound::Included(2), high: Bound::Included(3) },
+        );
+    }
 
     fn number(text: &str) -> PgNumeric {
         PgNumeric::parse(text).expect("a number")

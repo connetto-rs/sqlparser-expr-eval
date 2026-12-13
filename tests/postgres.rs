@@ -58,6 +58,328 @@ fn context() -> Ctx {
     ])
 }
 
+/// Numeric columns with distinct display scales.
+fn display_scale_context() -> Ctx {
+    let numeric = |precision, scale| {
+        Type::Builtin(BuiltinType::Numeric(
+            sqlparser_expr_eval::sql_values::postgres::NumericTypmod::new(precision, scale),
+        ))
+    };
+    let mut context = Ctx::with_columns(vec![
+        ("amount".into(), column(numeric(10, 2), true)),
+        ("other".into(), column(numeric(8, 3), true)),
+        ("condition".into(), column(Type::Builtin(BuiltinType::Boolean), false)),
+    ]);
+    for (name, builtin) in [
+        ("abs", Builtin::Abs),
+        ("round", Builtin::Round),
+        ("trunc", Builtin::Trunc),
+        ("ceil", Builtin::Ceil),
+        ("floor", Builtin::Floor),
+        ("sign", Builtin::Sign),
+        ("mod", Builtin::Mod),
+        ("sum", Builtin::Sum),
+        ("min", Builtin::Min),
+        ("max", Builtin::Max),
+        ("avg", Builtin::Avg),
+        ("sqrt", Builtin::Sqrt),
+        ("power", Builtin::Power),
+    ] {
+        context = context
+            .with_callee(name, builtin_callee(builtin, Type::Builtin(BuiltinType::Numeric(None))));
+    }
+    context
+}
+
+#[test]
+fn numeric_display_scale_arithmetic() {
+    for (expression, scale) in [
+        ("amount", Some(2)),
+        ("amount + other", Some(3)),
+        ("amount - 1.5", Some(2)),
+        ("amount % other", Some(3)),
+        ("amount * other", Some(5)),
+        ("amount * 2", Some(2)),
+        ("amount * 1.5", Some(3)),
+        ("-amount", Some(2)),
+        ("+amount", Some(2)),
+        ("amount / other", None),
+        ("1.50", Some(2)),
+        ("1.50e1", Some(1)),
+        ("1.50e-2", Some(4)),
+        ("amount::integer::numeric", Some(0)),
+        ("amount::numeric", Some(2)),
+        ("1::numeric(4,-2)", Some(0)),
+        ("1.5::float8::numeric", None),
+        ("'NaN'::numeric", None),
+        ("'Infinity'::numeric", None),
+        ("-1.50", Some(2)),
+        ("- -1.50", Some(2)),
+        ("0x1e", Some(0)),
+        ("1_0.0_0", Some(2)),
+        ("'1.50e-2'::numeric", Some(4)),
+        ("NUMERIC '1.50'", Some(2)),
+        ("round(1.0,10000) * round(1.0,10000)", Some(16383)),
+        ("amount + 1::numeric", Some(2)),
+        ("amount * NULL::numeric", None),
+    ] {
+        assert_eq!(
+            read(display_scale_context(), expression).numeric_scale(),
+            scale,
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn numeric_display_scale_calls() {
+    for (expression, scale) in [
+        ("abs(amount)", Some(2)),
+        ("mod(amount, other)", Some(3)),
+        ("round(amount, 1)", Some(1)),
+        ("round(amount, 5)", Some(5)),
+        ("round(amount, -1)", Some(0)),
+        ("round(amount)", Some(0)),
+        ("trunc(amount, 1)", Some(1)),
+        ("trunc(amount)", Some(0)),
+        ("ceil(amount)", Some(0)),
+        ("floor(amount)", Some(0)),
+        ("sign(amount)", Some(0)),
+        ("round(amount, 20000)", Some(16383)),
+        ("trunc(amount, 20000)", Some(16383)),
+        ("round(amount, amount::int)", None),
+        ("sum(amount)", Some(2)),
+        ("min(amount)", Some(2)),
+        ("max(amount)", Some(2)),
+        ("avg(amount)", None),
+        ("sqrt(amount)", None),
+        ("power(amount, 2)", None),
+    ] {
+        assert_eq!(
+            read(display_scale_context(), expression).numeric_scale(),
+            scale,
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn numeric_display_scale_alternatives() {
+    for (expression, scale) in [
+        ("coalesce(amount, amount)", Some(2)),
+        ("coalesce(amount, other)", None),
+        ("CASE WHEN condition THEN 1.0 ELSE 1.00 END", None),
+        ("CASE WHEN condition THEN amount ELSE amount END", Some(2)),
+        ("CASE WHEN condition THEN amount END", Some(2)),
+        ("nullif(amount, other)", Some(2)),
+        ("CASE WHEN condition THEN 1.50 ELSE 'NaN'::numeric END", Some(2)),
+        ("CASE WHEN condition THEN 'Infinity'::numeric ELSE 1.50 END", Some(2)),
+        ("coalesce(amount, 'NaN'::numeric)", Some(2)),
+    ] {
+        assert_eq!(
+            read(display_scale_context(), expression).numeric_scale(),
+            scale,
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn numeric_display_scale_intersection_keeps_specials() {
+    let first = read(display_scale_context(), "1.0");
+    let second = read(display_scale_context(), "1.00");
+    let nan = read(display_scale_context(), "'NaN'::numeric");
+    let intersection = first.join(&nan).meet(&second.join(&nan));
+    assert_eq!(intersection.constant_value(), Some(&PgValue::Numeric(PgNumeric::NAN)));
+    assert_eq!(intersection.numeric_scale(), None);
+    let intersection =
+        read(display_scale_context(), "amount").meet(&read(display_scale_context(), "other"));
+    assert!(intersection.may_be(&PgValue::Numeric(PgNumeric::NAN)));
+    assert_eq!(intersection.numeric_scale(), None);
+}
+
+#[test]
+fn numeric_display_scale_intervals_survive_equal_values() {
+    use core::ops::Bound::Included;
+    let first = read(display_scale_context(), "1.0");
+    let second = read(display_scale_context(), "1.00");
+    let joined = first.join(&second);
+    assert_eq!(joined.numeric_scale(), None);
+    assert_eq!(joined.numeric_scale_range(), &Interval { low: Included(1), high: Included(2) });
+    assert!(first.meet(&second).is_impossible());
+    assert_eq!(joined.meet(&first).numeric_scale(), Some(1));
+    let null = Evaluation::null(first.ty().cloned());
+    assert_eq!(null.join(&first).numeric_scale(), Some(1));
+    assert_eq!(first.join(&null).numeric_scale(), Some(1));
+    let selected = read(display_scale_context(), "greatest(amount, 2)");
+    assert_eq!(selected.numeric_scale_range(), &Interval { low: Included(0), high: Included(2) });
+}
+
+#[test]
+fn numeric_display_scale_reads_domain_typmods() {
+    let numeric = read(context(), "1::numeric(10,2)").ty().cloned().unwrap();
+    let mut context = Ctx::with_columns(vec![(
+        "domain_value".into(),
+        column(Type::Catalog("amount_type".into()), true),
+    )]);
+    context.domains.push(("amount_type".into(), numeric));
+    assert_eq!(read(context, "domain_value").numeric_scale(), Some(2));
+}
+
+#[test]
+fn numeric_typmods_follow_common_inputs() {
+    let first = read(context(), "1::numeric(10,2)").ty().cloned().unwrap();
+    let second = read(context(), "1::numeric(8,3)").ty().cloned().unwrap();
+    for (sql, expected) in [
+        ("coalesce(a,a)", first.clone()),
+        ("greatest(a,a)", first.clone()),
+        ("least(a,a)", first.clone()),
+        ("coalesce(a,b)", Type::Builtin(BuiltinType::Numeric(None))),
+        ("coalesce(a,NULL)", Type::Builtin(BuiltinType::Numeric(None))),
+        ("coalesce(NULL,a)", Type::Builtin(BuiltinType::Numeric(None))),
+        ("greatest(a,NULL)", Type::Builtin(BuiltinType::Numeric(None))),
+        ("least(a,b)", Type::Builtin(BuiltinType::Numeric(None))),
+        ("nullif(a,b)", first.clone()),
+        ("nullif(b,a)", second.clone()),
+        ("nullif(a,1)", first.clone()),
+        ("nullif(a,'1')", first.clone()),
+        ("nullif(a,NULL)", first.clone()),
+        ("nullif(a,1::float4)", Type::Builtin(BuiltinType::DoublePrecision)),
+        ("nullif(a,1::float8)", Type::Builtin(BuiltinType::DoublePrecision)),
+        ("nullif(1,a)", Type::Builtin(BuiltinType::Numeric(None))),
+        ("CASE WHEN flag THEN a ELSE a END", first.clone()),
+        ("CASE WHEN flag THEN a ELSE b END", Type::Builtin(BuiltinType::Numeric(None))),
+        ("CASE WHEN flag THEN a END", Type::Builtin(BuiltinType::Numeric(None))),
+        ("CASE WHEN true THEN a END", Type::Builtin(BuiltinType::Numeric(None))),
+        ("CASE WHEN flag THEN a ELSE NULL END", Type::Builtin(BuiltinType::Numeric(None))),
+        ("CASE WHEN flag THEN NULL ELSE a END", Type::Builtin(BuiltinType::Numeric(None))),
+        ("(a)", first.clone()),
+    ] {
+        let context = Ctx::with_columns(vec![
+            ("a".into(), column(first.clone(), true)),
+            ("b".into(), column(second.clone(), true)),
+            ("flag".into(), column(Type::Builtin(BuiltinType::Boolean), false)),
+        ]);
+        assert_eq!(read(context, sql).ty(), Some(&expected), "{sql}");
+    }
+}
+
+#[test]
+fn numeric_array_typmods_follow_every_element() {
+    let first = read(context(), "1::numeric(10,2)").ty().cloned().unwrap();
+    let second = read(context(), "1::numeric(8,3)").ty().cloned().unwrap();
+    let expected = read(context(), "NULL::numeric(10,2)[]").ty().cloned().unwrap();
+    for (sql, expected) in [
+        ("ARRAY[a,a]", expected.clone()),
+        ("nullif(ARRAY[a],ARRAY[b])", expected.clone()),
+        ("ARRAY[ARRAY[a,a],ARRAY[a,a]]", expected),
+        ("ARRAY[ARRAY[a,a],ARRAY[a,b]]", Type::Builtin(BuiltinType::NumericArray(None))),
+        ("coalesce(ARRAY[a,a],ARRAY[b,b])", Type::Builtin(BuiltinType::NumericArray(None))),
+        ("ARRAY[a,b]", Type::Builtin(BuiltinType::NumericArray(None))),
+        ("ARRAY[a,NULL]", Type::Builtin(BuiltinType::NumericArray(None))),
+        ("ARRAY[NULL,a]", Type::Builtin(BuiltinType::NumericArray(None))),
+    ] {
+        let context = Ctx::with_columns(vec![
+            ("a".into(), column(first.clone(), true)),
+            ("b".into(), column(second.clone(), true)),
+        ]);
+        assert_eq!(read(context, sql).ty(), Some(&expected), "{sql}");
+    }
+}
+
+#[test]
+fn numeric_alternatives_preserve_selected_display_scale() {
+    for (sql, expected) in [
+        ("greatest(1.0,1.00)", Some(1)),
+        ("least(1.00,1.0)", Some(2)),
+        ("greatest(1.0,2.00)", Some(2)),
+        ("coalesce(NULL,1.00)", Some(2)),
+        ("nullif(1.00,2.0)", Some(2)),
+        ("CASE WHEN true THEN 1.0 ELSE 1.00 END", Some(1)),
+        ("-(CASE WHEN flag THEN 1.0 ELSE 1.00 END)", None),
+        ("+(CASE WHEN flag THEN 1.0 ELSE 1.00 END)", None),
+        ("coalesce(CASE WHEN flag THEN 1.0 ELSE 1.00 END, 2.0)", None),
+    ] {
+        let context = Ctx::with_columns(vec![(
+            "flag".into(),
+            column(Type::Builtin(BuiltinType::Boolean), false),
+        )]);
+        assert_eq!(read(context, sql).numeric_scale(), expected, "{sql}");
+    }
+}
+
+#[test]
+fn numeric_operators_discard_typmods() {
+    let numeric = read(context(), "1::numeric(10,2)").ty().cloned().unwrap();
+    for sql in ["+a", "-a", "a + a", "a * 2", "a + '1'", "'1' + a"] {
+        let context = Ctx::with_columns(vec![("a".into(), column(numeric.clone(), true))]);
+        assert_eq!(
+            read(context, sql).ty(),
+            Some(&Type::Builtin(BuiltinType::Numeric(None))),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn scalar_subqueries_keep_numeric_typmods() {
+    let numeric = read(context(), "1::numeric(10,2)").ty().cloned().unwrap();
+    let query = QueryEvaluation::new(
+        Rows::new(true, true, false),
+        Some(vec![column(numeric.clone(), true)]),
+        false,
+    );
+    assert_eq!(read(context().with_query(query), "(SELECT a)").ty(), Some(&numeric));
+}
+
+#[test]
+fn postgres_builtin_names_resolve_without_a_catalog() {
+    for (names, expected) in [
+        (&["length", "char_length", "character_length"][..], Builtin::Length),
+        (&["octet_length"][..], Builtin::OctetLength),
+        (&["lower"][..], Builtin::Lower),
+        (&["upper"][..], Builtin::Upper),
+        (&["btrim"][..], Builtin::Btrim),
+        (&["abs"][..], Builtin::Abs),
+        (&["concat"][..], Builtin::Concat),
+        (&["concat_ws"][..], Builtin::ConcatWs),
+        (&["string_to_array"][..], Builtin::StringToArray),
+        (&["ceil", "ceiling"][..], Builtin::Ceil),
+        (&["floor"][..], Builtin::Floor),
+        (&["sign"][..], Builtin::Sign),
+        (&["mod"][..], Builtin::Mod),
+        (&["extract"][..], Builtin::Extract),
+        (&["cardinality"][..], Builtin::Cardinality),
+        (&["array_length"][..], Builtin::ArrayLength),
+        (&["array_lower"][..], Builtin::ArrayLower),
+        (&["array_upper"][..], Builtin::ArrayUpper),
+        (&["array_ndims"][..], Builtin::ArrayNdims),
+        (&["date_trunc"][..], Builtin::DateTrunc),
+        (&["left"][..], Builtin::Left),
+        (&["right"][..], Builtin::Right),
+        (&["substr", "substring"][..], Builtin::Substring),
+        (&["strpos", "position"][..], Builtin::Strpos),
+        (&["starts_with"][..], Builtin::StartsWith),
+        (&["replace"][..], Builtin::Replace),
+        (&["round"][..], Builtin::Round),
+        (&["trunc"][..], Builtin::Trunc),
+        (&["sqrt"][..], Builtin::Sqrt),
+        (&["count"][..], Builtin::Count),
+        (&["min"][..], Builtin::Min),
+        (&["max"][..], Builtin::Max),
+        (&["avg"][..], Builtin::Avg),
+        (&["sum"][..], Builtin::Sum),
+        (&["power", "pow"][..], Builtin::Power),
+    ] {
+        for name in names {
+            assert_eq!(Builtin::from_postgres_name(name), Some(expected), "{name}");
+        }
+    }
+    for name in ["unknown_function", "ABS", "public.abs", "pg_catalog.abs", "coalesce"] {
+        assert_eq!(Builtin::from_postgres_name(name), None, "{name}");
+    }
+}
+
 #[test]
 fn int4_max_literal_is_typed_int4() {
     let evaluation = read(context(), "2147483647");

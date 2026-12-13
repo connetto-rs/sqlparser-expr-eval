@@ -148,6 +148,49 @@ pub enum Builtin {
 }
 
 impl Builtin {
+    /// Resolves an unqualified lowercase `pg_catalog` function name.
+    #[must_use]
+    pub fn from_postgres_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "length" | "char_length" | "character_length" => Self::Length,
+            "octet_length" => Self::OctetLength,
+            "lower" => Self::Lower,
+            "upper" => Self::Upper,
+            "btrim" => Self::Btrim,
+            "abs" => Self::Abs,
+            "concat" => Self::Concat,
+            "concat_ws" => Self::ConcatWs,
+            "string_to_array" => Self::StringToArray,
+            "ceil" | "ceiling" => Self::Ceil,
+            "floor" => Self::Floor,
+            "sign" => Self::Sign,
+            "mod" => Self::Mod,
+            "extract" => Self::Extract,
+            "cardinality" => Self::Cardinality,
+            "array_length" => Self::ArrayLength,
+            "array_lower" => Self::ArrayLower,
+            "array_upper" => Self::ArrayUpper,
+            "array_ndims" => Self::ArrayNdims,
+            "date_trunc" => Self::DateTrunc,
+            "left" => Self::Left,
+            "right" => Self::Right,
+            "substr" | "substring" => Self::Substring,
+            "strpos" | "position" => Self::Strpos,
+            "starts_with" => Self::StartsWith,
+            "replace" => Self::Replace,
+            "round" => Self::Round,
+            "trunc" => Self::Trunc,
+            "sqrt" => Self::Sqrt,
+            "count" => Self::Count,
+            "min" => Self::Min,
+            "max" => Self::Max,
+            "avg" => Self::Avg,
+            "sum" => Self::Sum,
+            "power" | "pow" => Self::Power,
+            _ => return None,
+        })
+    }
+
     /// Whether the evaluator folds the builtin's values.
     pub(crate) const fn folds(self) -> bool {
         !matches!(self, Self::Min | Self::Max | Self::Avg | Self::Sum | Self::Power)
