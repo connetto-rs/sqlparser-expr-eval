@@ -4,8 +4,9 @@ use core::ops::ControlFlow;
 
 use sqlparser::ast::{
     BinaryOperator, DataType, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
-    Value, Visit, Visitor,
+    Value, Visitor,
 };
+use sqlparser_walk::walk;
 
 use crate::{EvalDialect, syntax::argument_expression};
 
@@ -57,7 +58,7 @@ fn is_constant(expression: &Expr) -> bool {
             }
         }
     }
-    expression.visit(&mut Found).is_continue()
+    walk(expression, &mut Found).is_continue()
 }
 
 /// Reads clock-preserving expression wrappers.

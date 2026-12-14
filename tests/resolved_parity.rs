@@ -284,7 +284,7 @@ fn read_spelled(spelling: &dyn Dialect, text: &str, catalog: bool) -> Evaluation
         .parse_expr()
         .expect("expression parses");
     let mut occurrences = BTreeSet::new();
-    let _ = sqlparser::ast::visit_expressions(&expression, |expression| {
+    let _ = sqlparser_walk::walk_expressions(&expression, |expression| {
         occurrences.insert(core::ptr::from_ref(expression).addr());
         ControlFlow::<()>::Continue(())
     });
@@ -446,7 +446,7 @@ fn borrowed_comparisons_share_forward_and_backward_rules() {
             panic!("binary comparison");
         };
         let mut occurrences = BTreeSet::new();
-        let _ = sqlparser::ast::visit_expressions(&expression, |expression| {
+        let _ = sqlparser_walk::walk_expressions(&expression, |expression| {
             occurrences.insert(core::ptr::from_ref(expression).addr());
             ControlFlow::<()>::Continue(())
         });
