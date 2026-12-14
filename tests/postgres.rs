@@ -271,6 +271,7 @@ fn numeric_typmods_follow_common_inputs() {
 fn datetime_inputs_join_to_the_wider_type() {
     let timestamp = Type::Builtin(BuiltinType::Timestamp(None));
     let timestamptz = Type::Builtin(BuiltinType::TimestampTz(None));
+    let time = Type::Builtin(BuiltinType::Time(None));
     let timetz = Type::Builtin(BuiltinType::TimeTz(None));
     for (sql, expected) in [
         ("CASE WHEN flag THEN now() ELSE current_date END", &timestamptz),
@@ -282,6 +283,7 @@ fn datetime_inputs_join_to_the_wider_type() {
         ("COALESCE(now(), current_date)", &timestamptz),
         ("COALESCE(current_date, localtimestamp, now())", &timestamptz),
         ("COALESCE(localtime, current_time)", &timetz),
+        ("COALESCE(localtime(2), localtime)", &time),
         ("GREATEST(current_date, now())", &timestamptz),
     ] {
         let context = Ctx::with_columns(vec![(

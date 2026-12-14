@@ -1635,41 +1635,31 @@ pub(crate) fn without_numeric_typmod<Handle>(ty: Type<Handle>) -> Type<Handle> {
     }
 }
 
-/// A datetime type's chain and rank. Dates, timestamps and `timestamptz`s
-/// make one chain, `time`s and `timetz`s another, and PostgreSQL converts
-/// each type implicitly to the higher ranks of its chain.
-const fn datetime_rank(ty: BuiltinType) -> Option<(u8, u8)> {
+/// A datetime type's chain and rank, with the type without its precision.
+/// Dates, timestamps and `timestamptz`s make one chain, `time`s and
+/// `timetz`s another, and PostgreSQL converts each type implicitly to the
+/// higher ranks of its chain.
+const fn datetime_rank(ty: BuiltinType) -> Option<(u8, u8, BuiltinType)> {
     Some(match ty {
-        BuiltinType::Date => (0, 0),
-        BuiltinType::Timestamp(_) => (0, 1),
-        BuiltinType::TimestampTz(_) => (0, 2),
-        BuiltinType::Time(_) => (1, 0),
-        BuiltinType::TimeTz(_) => (1, 1),
+        BuiltinType::Date => (0, 0, BuiltinType::Date),
+        BuiltinType::Timestamp(_) => (0, 1, BuiltinType::Timestamp(None)),
+        BuiltinType::TimestampTz(_) => (0, 2, BuiltinType::TimestampTz(None)),
+        BuiltinType::Time(_) => (1, 0, BuiltinType::Time(None)),
+        BuiltinType::TimeTz(_) => (1, 1, BuiltinType::TimeTz(None)),
         _ => return None,
     })
-}
-
-/// A datetime type without its precision.
-const fn without_time_precision(ty: BuiltinType) -> BuiltinType {
-    match ty {
-        BuiltinType::Timestamp(_) => BuiltinType::Timestamp(None),
-        BuiltinType::TimestampTz(_) => BuiltinType::TimestampTz(None),
-        BuiltinType::Time(_) => BuiltinType::Time(None),
-        BuiltinType::TimeTz(_) => BuiltinType::TimeTz(None),
-        ty => ty,
-    }
 }
 
 /// The type PostgreSQL resolves two different datetime types to, the higher
 /// ranked one without a precision, `None` for types of different chains or
 /// not datetime types.
 pub(crate) fn datetime_common(left: BuiltinType, right: BuiltinType) -> Option<BuiltinType> {
-    let (left_chain, left_rank) = datetime_rank(left)?;
-    let (right_chain, right_rank) = datetime_rank(right)?;
+    let (left_chain, left_rank, left_unmodified) = datetime_rank(left)?;
+    let (right_chain, right_rank, right_unmodified) = datetime_rank(right)?;
     if left_chain != right_chain {
         return None;
     }
-    Some(without_time_precision(if left_rank >= right_rank { left } else { right }))
+    Some(if left_rank >= right_rank { left_unmodified } else { right_unmodified })
 }
 
 /// Whether a value of type `from` converts to the datetime type `to` a join
@@ -1697,8 +1687,8 @@ pub(crate) fn datetime_widened<Handle: Clone + Ord + Debug>(
         return None;
     }
     let (from, to) = (evaluation.ty()?.builtin()?, target.builtin()?);
-    let (chain, from_rank) = datetime_rank(from)?;
-    if datetime_rank(to).is_some_and(|(_, to_rank)| to_rank == from_rank) {
+    let (chain, from_rank, _) = datetime_rank(from)?;
+    if datetime_rank(to).is_some_and(|(_, to_rank, _)| to_rank == from_rank) {
         return Some(evaluation.clone().with_type(target.clone()));
     }
     let null = evaluation.may_be_null();
