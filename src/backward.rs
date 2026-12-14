@@ -5527,18 +5527,28 @@ mod tests {
         assert!(guarantees.reference(&"x".to_string()).is_none());
     }
 
+    /// A boolean operator other than a comparison, such as a pattern match,
+    /// answers `TRUE` for some values and `FALSE` for others against an
+    /// array or a subquery, as PostgreSQL 18 reads `'a'` and `'b'`.
     #[test]
-    fn a_pattern_any_reads_as_unsupported() {
-        // PostgreSQL: the pattern `'a'` matches only `'a'`; the crate
-        // models `LIKE` comparison as unsupported, so every outcome reads
-        // as impossible.
-        let guarantees = implied_with(
-            ColumnContext::new()
-                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
-            &parse("x ~~ ANY (ARRAY['a'])"),
-            Outcomes::TRUE,
-        );
-        assert!(guarantees.is_impossible());
+    fn a_pattern_any_keeps_both_truth_values() {
+        let text = || unknown_column(Some(Type::Builtin(BuiltinType::Text)));
+        for sql in [
+            "x ~~ ANY (ARRAY['a'])",
+            "x !~~ ANY (ARRAY['a'])",
+            "x ~~* ALL (ARRAY['a', 'A'])",
+            "x ~ ANY (ARRAY['^a'])",
+            "x ~~ ANY ('{a}'::text[])",
+            "x ~~ ANY (SELECT v FROM q)",
+        ] {
+            for outcomes in [Outcomes::TRUE, Outcomes::FALSE] {
+                let context = ColumnContext::new()
+                    .with_column("x", text())
+                    .with_query(Rows { none: false, one: false, many: true }, text());
+                let guarantees = implied_with(context, &parse(sql), outcomes);
+                assert!(!guarantees.is_impossible(), "{sql} {outcomes:?}");
+            }
+        }
     }
 
     /// `~~` is not a value comparison, so the `NULL` outcome of `~~ ANY`

@@ -1709,6 +1709,17 @@ pub(super) fn any_all<D: EvalDialect, C: Context>(
     right: &Expr,
     is_any: bool,
 ) -> Result<Evaluation<C::Type>, C::Error> {
+    if crate::backward::CmpOp::of(op).is_none() {
+        // A boolean operator the reading does not model, such as a `~~`
+        // pattern match, may answer anything or raise.
+        if forward(state, left)?.is_impossible() {
+            return Ok(Evaluation::impossible(Type::Builtin(BuiltinType::Boolean)));
+        }
+        if !matches!(syntax::unnest(right), Expr::Subquery(_)) {
+            forward(state, right)?;
+        }
+        return Ok(unknown_outcome(true));
+    }
     if let Expr::Subquery(subquery) = syntax::unnest(right)
         && let Some(fields) = support::row_fields(state.dialect, state.options, left)
     {
@@ -3609,13 +3620,16 @@ mod tests {
         assert!(read(context(), "id < ANY(SELECT id FROM t)").may_be_null());
     }
 
-    /// `ANY` of an impossible value is impossible.
+    /// `ANY` of an impossible value is impossible, whatever the operator.
     #[test]
     fn any_of_an_impossible_value_is_impossible() {
-        let context = ColumnContext::new()
-            .with_column("x", Evaluation::impossible(Some(Type::Builtin(BuiltinType::Boolean))));
-        let evaluation = read(context, "x = ANY(ARRAY[1])");
-        assert!(evaluation.is_impossible());
+        for sql in ["x = ANY(ARRAY[1])", "x ~~ ANY(ARRAY['a'])"] {
+            let context = ColumnContext::new().with_column(
+                "x",
+                Evaluation::impossible(Some(Type::Builtin(BuiltinType::Boolean))),
+            );
+            assert!(read(context, sql).is_impossible(), "{sql}");
+        }
     }
 
     /// `EXISTS` reads the subquery's row count.
