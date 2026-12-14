@@ -7,7 +7,7 @@ use sql_values::postgres::{BuiltinType, PgArray, PgNumeric, PgValue};
 use sqlparser::ast::{
     BinaryOperator, CastKind, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList,
     FunctionArguments, InTarget, ObjectName, Query, SetExpr, Statement, TableFactor,
-    TableFunctionArgs, Value, Visit, Visitor,
+    TableFunctionArgs, Value, Visitor,
 };
 
 use super::{
@@ -168,7 +168,7 @@ fn stable_query<D: EvalDialect, C: Context>(
     query: &Query,
     depth: u32,
 ) -> Result<bool, C::Error> {
-    match query.visit(&mut StableQuery { walk, depth }) {
+    match sqlparser_walk::walk(query, &mut StableQuery { walk, depth }) {
         ControlFlow::Continue(()) => Ok(true),
         ControlFlow::Break(None) => Ok(false),
         ControlFlow::Break(Some(error)) => Err(error),

@@ -14,11 +14,11 @@ use sqlparser::{
     ast::{
         AccessExpr, BinaryOperator, Distinct, Expr, Function, FunctionArg, FunctionArgExpr,
         FunctionArgumentList, FunctionArguments, Ident, InTarget, Query, Select, SelectItem,
-        SetExpr, TableAlias, TableFactor, Value, Visit, VisitMut, Visitor, VisitorMut,
-        WildcardAdditionalOptions, visit_expressions, visit_expressions_mut,
+        SetExpr, TableAlias, TableFactor, Value, Visitor, VisitorMut, WildcardAdditionalOptions,
     },
     dialect::{Dialect, PostgreSqlDialect},
 };
+use sqlparser_walk::{walk, walk_expressions, walk_expressions_mut, walk_mut};
 
 use crate::syntax::unnest;
 
@@ -219,7 +219,7 @@ pub fn is_column(expression: &Expr) -> bool {
 /// Whether `node` mentions a column, which in a policy can be one of the
 /// row's.
 fn references_column(node: &Expr) -> bool {
-    visit_expressions(node, |expression| {
+    walk_expressions(node, |expression| {
         if is_column(expression) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
     })
     .is_break()
@@ -229,7 +229,7 @@ fn references_column(node: &Expr) -> bool {
 /// `$n`, either of which may hold another value where it is read again.
 #[must_use]
 pub fn reads_column_or_parameter(expression: &Expr) -> bool {
-    visit_expressions(expression, |expression| {
+    walk_expressions(expression, |expression| {
         if is_column(expression) || parameter_ordinal(expression).is_some() {
             ControlFlow::Break(())
         } else {
@@ -335,12 +335,12 @@ pub fn renamed(expression: &Expr, rename: impl Fn(&Expr) -> Option<Term>) -> Opt
     }
 
     let mut resolver = Resolver { rename: &rename, depth: 0, resolved: Vec::new() };
-    if expression.visit(&mut resolver).is_break() {
+    if walk(expression, &mut resolver).is_break() {
         return None;
     }
     let mut renamed = expression.clone();
     let ControlFlow::Continue(()) =
-        VisitMut::visit(&mut renamed, &mut Renamer { resolved: resolver.resolved.into_iter() });
+        walk_mut(&mut renamed, &mut Renamer { resolved: resolver.resolved.into_iter() });
     Some(renamed)
 }
 
@@ -396,7 +396,7 @@ fn pinned(context: &[&Expr], tested: impl Fn(&Expr) -> bool, fixed: &Expr) -> bo
 /// type proves nothing.
 fn is_within<C: Columns>(columns: &C, narrower: &Expr, wider: &Expr) -> Result<bool, C::Error> {
     let mut ordinals = Vec::new();
-    let _ = visit_expressions(narrower, |expression| {
+    let _ = walk_expressions(narrower, |expression| {
         if let Some(ordinal) = parameter_ordinal(expression)
             && !ordinals.contains(&ordinal)
         {
@@ -424,7 +424,7 @@ fn is_within<C: Columns>(columns: &C, narrower: &Expr, wider: &Expr) -> Result<b
     let mut choice = vec![0; ordinals.len()];
     loop {
         let mut expanded = narrower.clone();
-        let _ = visit_expressions_mut(&mut expanded, |expression| {
+        let _ = walk_expressions_mut(&mut expanded, |expression| {
             if let Some(ordinal) = parameter_ordinal(expression)
                 && let Some(position) = ordinals.iter().position(|&seen| seen == ordinal)
                 && let Some(label) = values[position].labels.get(choice[position])

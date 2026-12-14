@@ -2,7 +2,7 @@ use alloc::vec;
 use core::ops::ControlFlow;
 
 use sql_values::postgres::BuiltinType;
-use sqlparser::ast::{BinaryOperator, Expr, Function, FunctionArguments, InTarget, Visit, Visitor};
+use sqlparser::ast::{BinaryOperator, Expr, Function, FunctionArguments, InTarget, Visitor};
 
 use crate::{
     CalleeKind, Context, EvalDialect, Guarantees, Type, Volatility, resolution_effects, support,
@@ -133,7 +133,7 @@ pub fn function_volatility<D: EvalDialect, C: Context>(
     context: &mut C,
 ) -> Result<Volatility, C::Error> {
     let mut walk = FunctionWalk { dialect, options, context, most: Volatility::Immutable };
-    match expression.visit(&mut walk) {
+    match sqlparser_walk::walk(expression, &mut walk) {
         ControlFlow::Continue(()) => Ok(walk.most),
         ControlFlow::Break(None) => Ok(Volatility::Volatile),
         ControlFlow::Break(Some(error)) => Err(error),

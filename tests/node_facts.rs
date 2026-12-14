@@ -845,9 +845,7 @@ fn deferred_chain_facts_match_eager_facts_node_by_node() {
                         collected: &collected,
                         root: &root,
                     };
-                    assert!(
-                        sqlparser::ast::Visit::visit(&expression, &mut comparison).is_continue()
-                    );
+                    assert!(sqlparser_walk::walk(&expression, &mut comparison).is_continue());
                 }
             }
         }
