@@ -264,6 +264,82 @@ fn numeric_typmods_follow_common_inputs() {
     }
 }
 
+/// A date beside a timestamp or a `timestamptz`, and a `time` beside a
+/// `timetz`, resolve to the type PostgreSQL 18 resolves them to, without a
+/// typmod when the inputs carry different ones.
+#[test]
+fn datetime_inputs_join_to_the_wider_type() {
+    let timestamp = Type::Builtin(BuiltinType::Timestamp(None));
+    let timestamptz = Type::Builtin(BuiltinType::TimestampTz(None));
+    let time = Type::Builtin(BuiltinType::Time(None));
+    let timetz = Type::Builtin(BuiltinType::TimeTz(None));
+    for (sql, expected) in [
+        ("CASE WHEN flag THEN now() ELSE current_date END", &timestamptz),
+        ("CASE WHEN flag THEN localtimestamp ELSE current_date END", &timestamp),
+        ("CASE WHEN flag THEN localtimestamp ELSE now() END", &timestamptz),
+        ("CASE WHEN flag THEN localtimestamp(3) ELSE localtimestamp END", &timestamp),
+        ("CASE WHEN flag THEN localtimestamp(3) ELSE current_date END", &timestamp),
+        ("CASE WHEN flag THEN localtime ELSE current_time END", &timetz),
+        ("COALESCE(now(), current_date)", &timestamptz),
+        ("COALESCE(current_date, localtimestamp, now())", &timestamptz),
+        ("COALESCE(localtime, current_time)", &timetz),
+        ("COALESCE(localtime(2), localtime)", &time),
+        ("GREATEST(current_date, now())", &timestamptz),
+    ] {
+        let context = Ctx::with_columns(vec![(
+            "flag".into(),
+            column(Type::Builtin(BuiltinType::Boolean), false),
+        )]);
+        assert_eq!(read(context, sql).ty(), Some(expected), "{sql}");
+    }
+}
+
+/// A date and a `time` share no type, nor a `time` and a `timestamptz`.
+#[test]
+fn unrelated_datetime_inputs_raise() {
+    for sql in [
+        "CASE WHEN flag THEN current_date ELSE localtime END",
+        "CASE WHEN flag THEN localtime ELSE now() END",
+        "COALESCE(localtime, now())",
+    ] {
+        let context = Ctx::with_columns(vec![(
+            "flag".into(),
+            column(Type::Builtin(BuiltinType::Boolean), false),
+        )]);
+        assert!(read(context, sql).may_raise(), "{sql}");
+    }
+}
+
+/// A `CASE` reads its date branch as the timestamp it resolves to, which
+/// raises past the timestamp range.
+#[test]
+fn a_case_reads_a_date_branch_as_a_timestamp() {
+    let context = || {
+        Ctx::with_columns(vec![("flag".into(), column(Type::Builtin(BuiltinType::Boolean), false))])
+    };
+    let evaluation = read(
+        context(),
+        "CASE WHEN flag THEN DATE '2024-01-02' ELSE TIMESTAMP '2024-01-01 10:00' END",
+    );
+    let expected: std::collections::BTreeSet<PgValue> =
+        ["TIMESTAMP '2024-01-02 00:00'", "TIMESTAMP '2024-01-01 10:00'"]
+            .into_iter()
+            .filter_map(|sql| read(context(), sql).constant().cloned())
+            .collect();
+    assert_eq!(expected.len(), 2);
+    // A date and a timestamp at its midnight compare equal, so the variant
+    // is checked apart.
+    let Values::Listed(listed) = evaluation.values() else { panic!("listed values") };
+    assert_eq!(listed, &expected);
+    assert!(listed.iter().all(|value| matches!(value, PgValue::Timestamp(_))), "{listed:?}");
+    assert!(!evaluation.may_raise());
+    let late = read(
+        context(),
+        "CASE WHEN flag THEN DATE '294277-01-01' ELSE TIMESTAMP '2024-01-01 10:00' END",
+    );
+    assert!(late.may_raise());
+}
+
 #[test]
 fn numeric_array_typmods_follow_every_element() {
     let first = read(context(), "1::numeric(10,2)").ty().cloned().unwrap();

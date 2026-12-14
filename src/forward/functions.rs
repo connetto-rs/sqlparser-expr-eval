@@ -1324,6 +1324,12 @@ pub(super) fn joined_type<C: Context>(
         (Some(Type::Builtin(BuiltinType::NumericArray(None))), false)
     } else if number(scalar) && number(branch_scalar) {
         (super::fold::arithmetic_type(ty, branch, context), false)
+    } else if let Some(joined) = ty
+        .and_then(Type::builtin)
+        .zip(branch.and_then(Type::builtin))
+        .and_then(|(left, right)| super::fold::datetime_common(left, right))
+    {
+        (Some(Type::Builtin(joined)), false)
     } else {
         (None, true)
     }
@@ -1340,6 +1346,9 @@ pub(super) fn coerce_to<C: Context>(
     let collation = evaluation.collation();
     if evaluation.ty() == ty || target.is_untyped() {
         return evaluation;
+    }
+    if let Some(widened) = ty.and_then(|ty| super::fold::datetime_widened(&evaluation, ty)) {
+        return widened;
     }
     match (source, target) {
         (ScalarType::UnknownLiteral, _) => {

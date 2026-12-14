@@ -1635,6 +1635,84 @@ pub(crate) fn without_numeric_typmod<Handle>(ty: Type<Handle>) -> Type<Handle> {
     }
 }
 
+/// A datetime type's chain and rank, with the type without its precision.
+/// Dates, timestamps and `timestamptz`s make one chain, `time`s and
+/// `timetz`s another, and PostgreSQL converts each type implicitly to the
+/// higher ranks of its chain.
+const fn datetime_rank(ty: BuiltinType) -> Option<(u8, u8, BuiltinType)> {
+    Some(match ty {
+        BuiltinType::Date => (0, 0, BuiltinType::Date),
+        BuiltinType::Timestamp(_) => (0, 1, BuiltinType::Timestamp(None)),
+        BuiltinType::TimestampTz(_) => (0, 2, BuiltinType::TimestampTz(None)),
+        BuiltinType::Time(_) => (1, 0, BuiltinType::Time(None)),
+        BuiltinType::TimeTz(_) => (1, 1, BuiltinType::TimeTz(None)),
+        _ => return None,
+    })
+}
+
+/// The type PostgreSQL resolves two different datetime types to, the higher
+/// ranked one without a precision, `None` for types of different chains or
+/// not datetime types.
+pub(crate) fn datetime_common(left: BuiltinType, right: BuiltinType) -> Option<BuiltinType> {
+    let (left_chain, left_rank, left_unmodified) = datetime_rank(left)?;
+    let (right_chain, right_rank, right_unmodified) = datetime_rank(right)?;
+    if left_chain != right_chain {
+        return None;
+    }
+    Some(if left_rank >= right_rank { left_unmodified } else { right_unmodified })
+}
+
+/// Whether a value of type `from` converts to the datetime type `to` a join
+/// resolved it to.
+pub(crate) fn datetime_widens<Handle: Clone + Ord + Debug>(
+    from: Option<&Type<Handle>>,
+    to: &Type<Handle>,
+) -> bool {
+    let (Some(from), Some(to)) = (from.and_then(Type::builtin), to.builtin()) else {
+        return false;
+    };
+    from != to && datetime_common(from, to) == Some(to)
+}
+
+/// `evaluation` read as the datetime type `target` a join resolved it to,
+/// `None` when `target` is not one. A date reads as the timestamp at its
+/// midnight, raising past the timestamp range. A zoned target reads the
+/// session time zone, so its values stay unlisted, and a date or a timestamp
+/// shifted by that zone may pass the range.
+pub(crate) fn datetime_widened<Handle: Clone + Ord + Debug>(
+    evaluation: &Evaluation<Handle>,
+    target: &Type<Handle>,
+) -> Option<Evaluation<Handle>> {
+    if !datetime_widens(evaluation.ty(), target) {
+        return None;
+    }
+    let (from, to) = (evaluation.ty()?.builtin()?, target.builtin()?);
+    let (chain, from_rank, _) = datetime_rank(from)?;
+    if datetime_rank(to).is_some_and(|(_, to_rank, _)| to_rank == from_rank) {
+        return Some(evaluation.clone().with_type(target.clone()));
+    }
+    let null = evaluation.may_be_null();
+    let unlisted = || Values::Unlisted(Unlisted::over(Some(target), &[evaluation]));
+    if from != BuiltinType::Date || to != BuiltinType::Timestamp(None) {
+        let error = evaluation.may_raise() || chain == 0;
+        return Some(Evaluation::new(target.clone(), null, error, unlisted()));
+    }
+    let Values::Listed(listed) = evaluation.values() else {
+        return Some(Evaluation::new(target.clone(), null, true, unlisted()));
+    };
+    let mut error = evaluation.may_raise();
+    let mut values = BTreeSet::new();
+    for date in listed.iter().filter_map(PgValue::as_date) {
+        match date.to_timestamp() {
+            Ok(timestamp) => {
+                values.insert(PgValue::Timestamp(timestamp));
+            }
+            Err(_) => error = true,
+        }
+    }
+    Some(Evaluation::new(target.clone(), null, error, Values::Listed(values)))
+}
+
 /// Resolves arithmetic literals against their numeric operand.
 fn arithmetic_sides<C: Context>(
     left: Evaluation<C::Type>,

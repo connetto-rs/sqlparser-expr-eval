@@ -8,7 +8,7 @@ use sql_values::postgres::{BuiltinType, PgValue, TimePrecision};
 use crate::{
     context::Context,
     domain::{Evaluation, Unlisted, Values},
-    forward::fold::reinterpret_unknown,
+    forward::fold::{datetime_common, datetime_widened, datetime_widens, reinterpret_unknown},
     scalar::{ScalarType, TextRules, Type, ValueOrder},
     support,
 };
@@ -275,10 +275,12 @@ fn converts<C: Context>(
     ty: Option<&Type<C::Type>>,
     context: &C,
 ) -> bool {
+    if ty.is_some_and(|ty| datetime_widens(argument.ty(), ty)) {
+        return true;
+    }
     let target = ty.map_or(ScalarType::Unknown, |ty| ty.scalar(context));
     match argument.scalar(context) {
         ScalarType::UnknownLiteral => target != ScalarType::UnknownLiteral,
-        ScalarType::Date => target == ScalarType::Timestamp,
         ScalarType::Integer(_) | ScalarType::Numeric => target == ScalarType::Float,
         _ => false,
     }
@@ -290,10 +292,12 @@ fn coerce<C: Context>(
     ty: Option<&Type<C::Type>>,
     context: &C,
 ) -> Evaluation<C::Type> {
+    if let Some(widened) = ty.and_then(|ty| datetime_widened(argument, ty)) {
+        return widened;
+    }
     let target = ty.map_or(ScalarType::Unknown, |ty| ty.scalar(context));
     match argument.scalar(context) {
         ScalarType::UnknownLiteral => reinterpret_unknown(argument.clone(), ty, context),
-        ScalarType::Date if target == ScalarType::Timestamp => date_as_timestamp(argument, context),
         // An integer always fits a `float`, a `numeric` may lie past its range.
         from @ (ScalarType::Integer(_) | ScalarType::Numeric) if target == ScalarType::Float => {
             Evaluation::new(
@@ -305,32 +309,6 @@ fn coerce<C: Context>(
         }
         _ => argument.clone(),
     }
-}
-
-/// A `date` argument read as `timestamp`, raising for a listed date past
-/// the timestamp range and for an unlisted date, which may lie past it.
-fn date_as_timestamp<C: Context>(
-    evaluation: &Evaluation<C::Type>,
-    context: &C,
-) -> Evaluation<C::Type> {
-    let _ = context;
-    let timestamp = Type::Builtin(BuiltinType::Timestamp(None));
-    let Values::Listed(listed) = evaluation.values() else {
-        // A finite date reads as a finite timestamp.
-        let values = Values::Unlisted(Unlisted::over(Some(&timestamp), &[evaluation]));
-        return Evaluation::new(timestamp, evaluation.may_be_null(), true, values);
-    };
-    let mut error = evaluation.may_raise();
-    let mut values = BTreeSet::new();
-    for date in listed.iter().filter_map(PgValue::as_date) {
-        match date.to_timestamp() {
-            Ok(timestamp) => {
-                values.insert(PgValue::Timestamp(timestamp));
-            }
-            Err(_) => error = true,
-        }
-    }
-    Evaluation::new(timestamp, evaluation.may_be_null(), error, Values::Listed(values))
 }
 
 /// The type PostgreSQL reads the arguments as and whether that reading may
@@ -387,11 +365,14 @@ fn common_type<C: Context>(
     if current == ty {
         return Some((Some(current.clone()), false));
     }
+    if let Some(joined) =
+        current.builtin().zip(ty.builtin()).and_then(|(left, right)| datetime_common(left, right))
+    {
+        return Some((Some(Type::Builtin(joined)), false));
+    }
     let left = current.scalar(context);
     let right = ty.scalar(context);
     let number = |category: ScalarType| category.is_number() || category == ScalarType::Float;
-    let temporal =
-        |category: ScalarType| matches!(category, ScalarType::Date | ScalarType::Timestamp);
     let builtin = match (left, right) {
         (ScalarType::Array, ScalarType::Array) => {
             let (joined, may_raise) =
@@ -420,7 +401,6 @@ fn common_type<C: Context>(
                 BuiltinType::Numeric(None)
             }
         }
-        _ if temporal(left) && temporal(right) => BuiltinType::Timestamp(None),
         _ => return None,
     };
     Some((Some(Type::Builtin(builtin)), false))
