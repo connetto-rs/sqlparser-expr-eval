@@ -415,6 +415,35 @@ fn keyword_calls_fold_through_their_resolution() {
             "{source}"
         );
     }
+    // The resolution is the catalog's only when its arguments are the written
+    // operands, so a scale, a lone `FOR` or a mismatched resolution leave the
+    // call unevaluated.
+    for source in ["substring('abcd' FOR 2)", "substr('abcd', 2)", "ceil(1.25, 1)"] {
+        assert!(reading(source, &mut catalog).constant().is_none(), "{source}");
+    }
+    catalog.call = Some(CallResolution::Coercion(conversion(BuiltinType::Text)));
+    assert!(reading("substr('abcd', 2, 2)", &mut catalog).constant().is_none());
+    let numeric =
+        |value| Some(PgValue::Numeric(sql_values::postgres::PgNumeric::parse(value).unwrap()));
+    catalog.call = Some(CallResolution::Function(CallCoercions {
+        function: 1,
+        arguments: vec![Some(conversion(BuiltinType::Numeric(None)))],
+        parameters: None,
+    }));
+    for (source, builtin, expected) in
+        [("ceil(1.25)", Builtin::Ceil, "2"), ("floor(1.25)", Builtin::Floor, "1")]
+    {
+        catalog.callee = Some(callee(Some(builtin), BuiltinType::Numeric(None)));
+        assert_eq!(
+            reading(source, &mut catalog).constant().cloned(),
+            numeric(expected),
+            "{source}"
+        );
+    }
+    catalog.callee = None;
+    let unresolved = reading("ceil(1.25)", &mut catalog);
+    assert!(unresolved.constant().is_none());
+    assert!(!unresolved.always_raises());
 }
 
 #[test]
