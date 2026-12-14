@@ -392,6 +392,32 @@ fn malformed_calls_do_not_invent_values() {
 }
 
 #[test]
+fn keyword_calls_fold_through_their_resolution() {
+    let mut catalog = Catalog {
+        callee: Some(callee(Some(Builtin::Substring), BuiltinType::Text)),
+        ..Catalog::default()
+    };
+    catalog.call = Some(CallResolution::Function(CallCoercions {
+        function: 1,
+        arguments: vec![
+            Some(conversion(BuiltinType::Text)),
+            Some(conversion(BuiltinType::Integer)),
+            Some(conversion(BuiltinType::Integer)),
+        ],
+        parameters: None,
+    }));
+    for source in
+        ["substr('abcd', 2, 2)", "substring('abcd', 2, 2)", "SUBSTRING('abcd' FROM 2 FOR 2)"]
+    {
+        assert_eq!(
+            reading(source, &mut catalog).constant(),
+            Some(&PgValue::Text("bc".into())),
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn subquery_function_arguments_are_not_treated_as_scalar_arguments() {
     let mut call = expression("f()");
     let Expr::Function(function) = &mut call else { panic!("function expression") };

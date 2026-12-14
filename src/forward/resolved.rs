@@ -294,6 +294,33 @@ pub(super) fn evaluate<D: EvalDialect, C: Context>(
                 function.over.is_some(),
             )?))
         }
+        Expr::Ceil { .. } | Expr::Floor { .. } | Expr::Substring { .. } => {
+            let Some(operands) = crate::syntax::keyword_call_operands(expression) else {
+                return Ok(None);
+            };
+            let Some(crate::CallResolution::Function(resolution)) =
+                state.context.call_resolution(expression)?
+            else {
+                return Ok(None);
+            };
+            if resolution.parameters.is_some() || resolution.arguments.len() != operands.len() {
+                return Ok(None);
+            }
+            let Some(callee) = state.context.function(&resolution.function)? else {
+                return unresolved_operands(state, operands);
+            };
+            let mut values = Vec::with_capacity(operands.len());
+            for (expression, conversion) in operands.into_iter().zip(&resolution.arguments) {
+                let value = forward(state, expression)?;
+                values.push(operand(state.context, value, conversion.as_ref())?);
+            }
+            Ok(Some(functions::resolved_callees(
+                state.context,
+                core::slice::from_ref(&callee),
+                &values,
+                false,
+            )?))
+        }
         Expr::Between { expr, low, high, negated } => {
             let Some(resolution) = state.context.range_coercions(expression)? else {
                 return unresolved_operands(state, [expr.as_ref(), low.as_ref()]);

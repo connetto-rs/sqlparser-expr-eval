@@ -26,9 +26,32 @@
 //! ```
 
 use sqlparser::ast::{
-    BinaryOperator, DataType, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
-    ObjectNamePart, UnaryOperator, Value, ValueWithSpan,
+    BinaryOperator, CeilFloorKind, DataType, DateTimeField, Expr, Function, FunctionArg,
+    FunctionArgExpr, FunctionArguments, ObjectNamePart, UnaryOperator, Value, ValueWithSpan,
 };
+
+/// The operands, in written order, of a `CEIL`, `FLOOR` or `SUBSTRING`
+/// expression passing every argument as an expression, or `None` for any
+/// other expression.
+pub(crate) fn keyword_call_operands(expression: &Expr) -> Option<alloc::vec::Vec<&Expr>> {
+    match expression {
+        Expr::Ceil { expr, field: CeilFloorKind::DateTimeField(DateTimeField::NoDateTime) }
+        | Expr::Floor { expr, field: CeilFloorKind::DateTimeField(DateTimeField::NoDateTime) } => {
+            Some(alloc::vec![expr.as_ref()])
+        }
+        Expr::Substring { expr, substring_from, substring_for, .. }
+            if substring_from.is_some() || substring_for.is_none() =>
+        {
+            Some(
+                core::iter::once(expr.as_ref())
+                    .chain(substring_from.as_deref())
+                    .chain(substring_for.as_deref())
+                    .collect(),
+            )
+        }
+        _ => None,
+    }
+}
 
 /// `expression` without the parentheses around it.
 #[must_use]
