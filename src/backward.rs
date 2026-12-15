@@ -2903,6 +2903,26 @@ mod tests {
         assert!(!j.may_be(&jsonb("[]")));
     }
 
+    /// `bytea` members read as the type a `bytea` column has, so they narrow
+    /// it to themselves.
+    #[test]
+    fn bytea_members_narrow_a_bytea_column() {
+        let bytea = |bytes: &[u8]| PgValue::Bytea(bytes.to_vec().into());
+        let context = ColumnContext::new()
+            .with_column("b", plain_column(Some(Type::Builtin(BuiltinType::Bytea))))
+            .with_column(
+                "k",
+                Evaluation::<core::convert::Infallible>::known(
+                    bytea(&[1, 0]),
+                    Some(Type::Builtin(BuiltinType::Bytea)),
+                ),
+            );
+        let guarantees = implied_with(context, &parse("b IN (k)"), Outcomes::TRUE);
+        let b = column(&guarantees, "b");
+        assert!(b.may_be(&bytea(&[1, 0])));
+        assert!(!b.may_be(&bytea(&[1])));
+    }
+
     /// `uuid` members read as the type a `uuid` column has, so they narrow
     /// it to themselves, while a list mixing them with text has no type.
     #[test]
