@@ -498,7 +498,7 @@ fn fold_float8<C: Context>(
         Ok(value) => {
             Some(match operation(value) {
                 Ok(result) => Evaluation::known(PgValue::Float8(result), returns),
-                Err(_) => Evaluation::raising(returns, None),
+                Err(error) => Evaluation::raising(returns, Some(error.sqlstate())),
             })
         }
         Err(Some(sqlstate)) => Some(Evaluation::raising(returns, Some(sqlstate))),
@@ -725,7 +725,7 @@ fn fold_round<C: Context>(
     match numeric.round(scale) {
         Ok(rounded) => Some(Evaluation::known(PgValue::Numeric(rounded), returns)),
         // Rounding up carried past what PostgreSQL stores.
-        Err(_) => Some(Evaluation::raising(returns, None)),
+        Err(error) => Some(Evaluation::raising(returns, Some(error.sqlstate()))),
     }
 }
 
@@ -775,7 +775,7 @@ fn fold_whole<C: Context>(
     };
     match whole {
         Ok(whole) => Some(Evaluation::known(PgValue::Numeric(whole), returns)),
-        Err(_) => Some(Evaluation::raising(returns, None)),
+        Err(error) => Some(Evaluation::raising(returns, Some(error.sqlstate()))),
     }
 }
 
@@ -1079,7 +1079,7 @@ fn fold_extract<C: Context>(
     Some(match extracted {
         Ok(Some(number)) => Evaluation::known(PgValue::Numeric(number), returns),
         Ok(None) => Evaluation::null(returns),
-        Err(_) => Evaluation::raising(returns, None),
+        Err(error) => Evaluation::raising(returns, Some(error.sqlstate())),
     })
 }
 
@@ -2909,7 +2909,7 @@ mod tests {
             &ColumnContext::new(),
         )
         .expect("the builtin folds");
-        assert!(folded.always_raises());
+        assert_eq!(folded.raises(), Raises::Only(pg::NUMERIC_VALUE_OUT_OF_RANGE));
     }
 
     /// `concat` joins the constant arguments.
@@ -3372,7 +3372,7 @@ mod tests {
             &ColumnContext::new(),
         )
         .expect("the fold answers");
-        assert!(folded.always_raises());
+        assert_eq!(folded.raises(), Raises::Only(pg::NUMERIC_VALUE_OUT_OF_RANGE));
     }
 
     /// A decisive branch stops the `CASE` search, and so does a condition
