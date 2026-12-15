@@ -12,7 +12,8 @@ use sqlparser_expr_eval::{
     NullResult, Order, Outcomes, PostgreSqlOptions, QueryEvaluation, Raises, Relation, Rows,
     Subject, TextRules, Type, Values, Volatility, evaluate, implied,
     sql_values::postgres::{
-        BuiltinType, IntervalTypmod, PgArray, PgFloat4, PgFloat8, PgNumeric, PgValue, TimePrecision,
+        BuiltinType, CharLength, IntervalTypmod, PgArray, PgFloat4, PgFloat8, PgNumeric, PgValue,
+        TimePrecision,
     },
     sqlstate::pg,
 };
@@ -580,6 +581,71 @@ fn a_comparison_across_datetime_types_never_raises() {
         read(context(), "COALESCE(d, t)").raises(),
         Raises::Only(pg::DATETIME_FIELD_OVERFLOW)
     );
+}
+
+#[test]
+fn a_cross_type_comparison_raises_only_what_its_conversion_raises() {
+    let named = TextRules { collation: Collation::Named(0), ..TextRules::DEFAULT };
+    let bpchar = || Type::Builtin(BuiltinType::Bpchar(CharLength::new(3)));
+    let context = || {
+        Ctx::with_columns(vec![
+            ("i2".into(), column(Type::Builtin(BuiltinType::Smallint), false)),
+            ("i4".into(), column(Type::Builtin(BuiltinType::Integer), false)),
+            ("i8".into(), column(Type::Builtin(BuiltinType::Bigint), false)),
+            ("o".into(), column(Type::Builtin(BuiltinType::Oid), false)),
+            ("c".into(), column(bpchar(), false)),
+            ("named_c".into(), column(bpchar(), false).with_collation(named)),
+            (
+                "other_c".into(),
+                column(bpchar(), false)
+                    .with_collation(TextRules { collation: Collation::Named(1), ..named }),
+            ),
+            ("x".into(), column(Type::Builtin(BuiltinType::Text), false)),
+            ("v".into(), column(Type::Builtin(BuiltinType::Varchar(None)), false)),
+            ("n".into(), column(Type::Builtin(BuiltinType::Name), false)),
+            ("tm".into(), column(Type::Builtin(BuiltinType::Time(None)), false)),
+            ("ttz".into(), column(Type::Builtin(BuiltinType::TimeTz(None)), false)),
+            (
+                "iv".into(),
+                column(Type::Builtin(BuiltinType::Interval(IntervalTypmod::UNMODIFIED)), false),
+            ),
+            ("ip".into(), column(Type::Builtin(BuiltinType::Inet), false)),
+            ("net".into(), column(Type::Builtin(BuiltinType::Cidr), false)),
+        ])
+    };
+    // Each pair is one PostgreSQL 18 compares through a cross-type operator
+    // or an implicit cast that never raises.
+    let raising = [
+        "i2 = o",
+        "o < i4",
+        "c = x",
+        "v < c",
+        "c <= n",
+        "tm = ttz",
+        "ttz > tm",
+        "tm < iv",
+        "iv = tm",
+        "ip = net",
+        "net < ip",
+        "c = c",
+        "c < named_c",
+        "c IN (named_c)",
+    ]
+    .into_iter()
+    .filter(|sql| read(context(), sql).may_raise())
+    .collect::<Vec<_>>();
+    assert_eq!(raising, Vec::<&str>::new());
+    // A `bigint` past the `oid` range raises as it converts.
+    assert_eq!(read(context(), "i8 = o").raises(), Raises::Only(pg::NUMERIC_VALUE_OUT_OF_RANGE));
+    // Two different collations other than the default leave the comparison
+    // without one.
+    for sql in ["named_c < n", "named_c < other_c"] {
+        assert_eq!(
+            read(context(), sql).raises(),
+            Raises::Only(pg::INDETERMINATE_COLLATION),
+            "{sql}"
+        );
+    }
 }
 
 #[test]

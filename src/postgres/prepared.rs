@@ -240,20 +240,13 @@ impl PreparedComparison {
             PairRule::ConflictingCollations => {
                 Rule::Raises(ComparisonError::IndeterminateCollation)
             }
-            PairRule::Open { .. } => Rule::Undecided,
+            PairRule::Open { .. } | PairRule::CrossType { .. } => Rule::Undecided,
             PairRule::Ordered
             | PairRule::Category(Category::Number | Category::Boolean | Category::Timestamp) => {
                 Rule::Values
             }
-            PairRule::Bpchar => {
-                if TextRules::conflicting(left_collation, right_collation) {
-                    Rule::Raises(ComparisonError::IndeterminateCollation)
-                } else {
-                    text()
-                }
-            }
             PairRule::Float8 => Rule::Float8,
-            PairRule::Category(Category::Text(..)) => text(),
+            PairRule::Bpchar | PairRule::Category(Category::Text(..)) => text(),
             PairRule::Category(Category::Enum(labels)) => Rule::Labels(labels.to_vec()),
             // Text elements order under their collation, which decides only
             // what its rules allow.
