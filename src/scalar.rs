@@ -301,10 +301,9 @@ pub(crate) enum ValueOrder<'a> {
 }
 
 impl<'a> ValueOrder<'a> {
-    /// The order of the values of `ty`, `None` for `real`, whose values are
-    /// never folded, for text under a collation that does not order by byte,
-    /// for a type the evaluator does not model, and for an array of any of
-    /// these.
+    /// The order of the values of `ty`, `None` for `real`, for text under a
+    /// collation that does not order by byte, for a type the evaluator does
+    /// not model, and for an array of any of these.
     pub(crate) fn of<C: Context>(
         evaluation: &crate::Evaluation<C::Type>,
         context: &'a C,

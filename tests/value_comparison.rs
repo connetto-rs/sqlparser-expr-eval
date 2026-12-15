@@ -125,6 +125,14 @@ fn a_prepared_comparison_answers_as_the_literals_evaluate() {
         ("0.1", "CAST(0.1 AS double precision)"),
         ("CAST(9007199254740993 AS bigint)", "CAST(9007199254740992 AS double precision)"),
         ("1e400", "CAST(1 AS double precision)"),
+        // `real`, widened exactly against a number of another type.
+        ("CAST('0.1' AS real)", "0.1"),
+        ("CAST('0.1' AS real)", "CAST('0.1' AS real)"),
+        ("CAST('0.1' AS real)", "CAST(0.1 AS double precision)"),
+        ("CAST(16777217 AS real)", "CAST(16777216 AS bigint)"),
+        ("CAST('-0' AS real)", "0"),
+        ("CAST('NaN' AS real)", "CAST('Infinity' AS real)"),
+        ("1e400", "CAST(1 AS real)"),
         // Booleans.
         ("true", "false"),
         ("false", "false"),
@@ -167,6 +175,9 @@ fn a_prepared_comparison_answers_as_the_literals_evaluate() {
             );
             let truth = comparison.apply(left_view.as_ref(), right_view.as_ref());
             assert_eq!(truth, evaluated(&sql, truth), "{sql}");
+            if comparison.always_decides() {
+                assert_ne!(truth, Truth::Undecided, "{sql}");
+            }
         }
     }
 }
@@ -206,8 +217,57 @@ fn a_prepared_membership_answers_as_the_literals_evaluate() {
             );
             let truth = membership.apply(value_value.as_ref().map(PgValueRef::from).as_ref());
             assert_eq!(truth, evaluated(&sql, truth), "{sql}");
+            if membership.always_decides() {
+                assert_ne!(truth, Truth::Undecided, "{sql}");
+            }
         }
     }
+}
+
+#[test]
+fn a_prepared_comparison_says_whether_it_decides_every_pair() {
+    let builtin = |ty| (Type::Builtin(ty), TextRules::DEFAULT);
+    let text = |rules| (Type::Builtin(BuiltinType::Text), rules);
+    let texts = |rules| (Type::Builtin(BuiltinType::TextArray), rules);
+    let case_insensitive = TextRules { identity_equality: false, ..named(7) };
+    let (eq, lt) = (ComparisonOperator::Eq, ComparisonOperator::Lt);
+    for (left, operator, right, decides) in [
+        (builtin(BuiltinType::Integer), lt, builtin(BuiltinType::DoublePrecision), true),
+        (builtin(BuiltinType::Real), eq, builtin(BuiltinType::DoublePrecision), true),
+        (builtin(BuiltinType::Real), lt, builtin(BuiltinType::Numeric(None)), true),
+        (text(TextRules::DEFAULT), eq, text(TextRules::DEFAULT), true),
+        (text(TextRules::DEFAULT), ComparisonOperator::IsDistinctFrom, text(TextRules::C), true),
+        (text(TextRules::C), lt, text(TextRules::DEFAULT), true),
+        (text(named(1)), eq, text(named(2)), true),
+        (texts(TextRules::DEFAULT), eq, texts(TextRules::DEFAULT), true),
+        (texts(TextRules::C), lt, texts(TextRules::C), true),
+        // The database collation orders text in a way the evaluator does not
+        // know, and a non-deterministic or unknown collation leaves distinct
+        // texts open even under `=`.
+        (text(TextRules::DEFAULT), lt, text(TextRules::DEFAULT), false),
+        (text(case_insensitive), eq, text(case_insensitive), false),
+        (text(TextRules::UNKNOWN), eq, text(TextRules::UNKNOWN), false),
+        (texts(TextRules::DEFAULT), lt, texts(TextRules::DEFAULT), false),
+        (texts(case_insensitive), eq, texts(case_insensitive), false),
+        (builtin(BuiltinType::Inet), eq, builtin(BuiltinType::Inet), false),
+        (builtin(BuiltinType::RealArray), eq, builtin(BuiltinType::RealArray), false),
+    ] {
+        let comparison = prepared((&left.0, left.1), operator, (&right.0, right.1));
+        assert_eq!(comparison.always_decides(), decides, "{left:?} {operator:?} {right:?}");
+    }
+}
+
+#[test]
+fn a_membership_without_a_non_null_element_decides_under_any_comparison() {
+    let inet = Type::Builtin(BuiltinType::Inet);
+    let open =
+        prepared((&inet, TextRules::DEFAULT), ComparisonOperator::Eq, (&inet, TextRules::DEFAULT));
+    let membership = |elements: Vec<Option<PgValue>>| {
+        PreparedMembership::new(open.clone(), Quantifier::Any, elements)
+    };
+    assert!(membership(vec![]).always_decides());
+    assert!(membership(vec![None, None]).always_decides());
+    assert!(!membership(vec![None, Some(PgValue::Text("10.0.0.1".into()))]).always_decides());
 }
 
 #[test]

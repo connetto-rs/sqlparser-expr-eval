@@ -1407,6 +1407,7 @@ fn typed_members<H: Clone + Ord + Debug>(values: Values, null: bool) -> Evaluati
         match value {
             PgValue::Integer(_) => Some(Type::Builtin(BuiltinType::Bigint)),
             PgValue::Numeric(_) => Some(Type::Builtin(BuiltinType::Numeric(None))),
+            PgValue::Float4(_) => Some(Type::Builtin(BuiltinType::Real)),
             PgValue::Float8(_) => Some(Type::Builtin(BuiltinType::DoublePrecision)),
             PgValue::Boolean(_) => Some(Type::Builtin(BuiltinType::Boolean)),
             PgValue::Date(_) => Some(Type::Builtin(BuiltinType::Date)),

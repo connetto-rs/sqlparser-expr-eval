@@ -1355,8 +1355,8 @@ pub(super) fn coerce_to<C: Context>(
             super::fold::reinterpret_unknown(evaluation, ty, context).with_collation(collation)
         }
         (_, ScalarType::Float | ScalarType::Other) => {
-            // A listed value reads as `double precision` through the cast.
-            if scalar::is_double_precision(ty, context)
+            // A listed value reads as the float type through the cast.
+            if target == ScalarType::Float
                 && let Values::Listed(listed) = evaluation.values()
                 && let fold = scalar::cast_datums(listed, |datum| {
                     scalar::cast(datum, evaluation.ty(), ty, context)
@@ -1568,36 +1568,39 @@ pub(super) fn in_target<D: EvalDialect, C: Context>(
     }
     let (o, error) = match target {
         InTarget::List(list) => {
-            let mut o = Outcomes { truth: false, falsity: true, null: false };
             let mut error = value.may_raise();
             let mut ty = value.ty().cloned();
-            let mut members = Vec::new();
+            let mut members = Vec::with_capacity(list.len());
+            let mut kinds = Vec::with_capacity(list.len());
             for member in list {
+                kinds.push(Member::of(member));
                 let member = forward(state, member)?;
                 let (joined, refused) = joined_type(ty.as_ref(), member.ty(), state.context);
                 ty = joined;
                 error |= refused;
                 members.push(member);
             }
-            // The list's untyped literals are read as the type it joins to.
-            let value = if value.scalar(state.context) == ScalarType::UnknownLiteral {
-                coerce_to(value, ty.as_ref(), state.context)
-            } else {
-                value
+            let constant = |nested: bool| -> Vec<bool> {
+                kinds
+                    .iter()
+                    .map(|kind| *kind == Member::Constant || (nested && *kind == Member::Nested))
+                    .collect()
             };
-            error |= value.may_raise();
-            for member in members {
-                let member = if member.scalar(state.context) == ScalarType::UnknownLiteral {
-                    coerce_to(member, ty.as_ref(), state.context)
-                } else {
-                    member
-                };
-                error |= member.may_raise();
-                let cmp = comparison_evals(state, value.clone(), &BinaryOperator::Eq, member);
-                error |= cmp.error;
-                o = support::or_outcomes(o, cmp.outcomes());
-            }
-            (o, error)
+            let read =
+                |constant: &[bool]| list_reading(state, &value, &members, constant, ty.as_ref());
+            // A nested query may or may not read a column of the outer row,
+            // so one such member is read both ways and several leave the
+            // list open.
+            let (o, raises) = match kinds.iter().filter(|kind| **kind == Member::Nested).count() {
+                0 => read(&constant(false)),
+                1 => {
+                    let (outer, outer_raises) = read(&constant(false));
+                    let (own, own_raises) = read(&constant(true));
+                    (outer.union(own), outer_raises || own_raises)
+                }
+                _ => (Outcomes::ANY, true),
+            };
+            (o, error || raises)
         }
         InTarget::Subquery(subquery) => {
             let SubqueryOperand { compared: cmp, rows, .. } =
@@ -1621,6 +1624,111 @@ pub(super) fn in_target<D: EvalDialect, C: Context>(
     };
     let o = if negated { support::not_outcomes(o) } else { o };
     Ok(Evaluation::condition(o, error))
+}
+
+/// How PostgreSQL's `IN` reads a member of its list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Member {
+    /// The member reads a column of the row.
+    Column,
+    /// The member reads no column.
+    Constant,
+    /// The member reads no column outside a nested query, which may read
+    /// one of the outer row.
+    Nested,
+}
+
+impl Member {
+    fn of(expression: &Expr) -> Self {
+        let mut walk = MemberWalk { depth: 0, nested: false };
+        if sqlparser_walk::walk(expression, &mut walk).is_break() {
+            Self::Column
+        } else if walk.nested {
+            Self::Nested
+        } else {
+            Self::Constant
+        }
+    }
+}
+
+/// Looks for a column reference outside every nested query.
+struct MemberWalk {
+    depth: usize,
+    nested: bool,
+}
+
+impl sqlparser::ast::Visitor for MemberWalk {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &Query) -> core::ops::ControlFlow<()> {
+        self.depth += 1;
+        self.nested = true;
+        core::ops::ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &Query) -> core::ops::ControlFlow<()> {
+        self.depth -= 1;
+        core::ops::ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expression: &Expr) -> core::ops::ControlFlow<()> {
+        if self.depth == 0 && crate::predicate::is_column_reference(expression) {
+            core::ops::ControlFlow::Break(())
+        } else {
+            core::ops::ControlFlow::Continue(())
+        }
+    }
+}
+
+/// The outcomes of `value IN (members)` and whether it may raise, read as
+/// PostgreSQL's `transformAExprIn` does. Two or more `constant` members are
+/// cast to the type common to them and the value, and the other members
+/// compare one by one with the untyped literals read as `joined`, the type
+/// of the whole list.
+fn list_reading<D: EvalDialect, C: Context>(
+    state: &State<'_, D, C>,
+    value: &Evaluation<C::Type>,
+    members: &[Evaluation<C::Type>],
+    constant: &[bool],
+    joined: Option<&Type<C::Type>>,
+) -> (Outcomes, bool) {
+    let context = &*state.context;
+    let untyped = |evaluation: &Evaluation<C::Type>, ty: Option<&Type<C::Type>>| {
+        if evaluation.scalar(context) == ScalarType::UnknownLiteral {
+            coerce_to(evaluation.clone(), ty, context)
+        } else {
+            evaluation.clone()
+        }
+    };
+    let mut constants =
+        members.iter().zip(constant).filter_map(|(member, constant)| constant.then_some(member));
+    let common = if constant.iter().filter(|constant| **constant).count() > 1 {
+        constants.try_fold(value.ty().cloned(), |ty, member| {
+            match joined_type(ty.as_ref(), member.ty(), context) {
+                (_, true) => None,
+                (joined, false) => Some(joined),
+            }
+        })
+    } else {
+        None
+    };
+    let pairwise = untyped(value, joined);
+    let cast = common.as_ref().map(|common| untyped(value, common.as_ref()));
+    let mut outcomes = Outcomes::FALSE;
+    let mut raises = pairwise.may_raise();
+    for (member, constant) in members.iter().zip(constant) {
+        let (value, member) = match (&common, &cast) {
+            (Some(common), Some(cast)) if *constant => {
+                (cast, coerce_to(member.clone(), common.as_ref(), context))
+            }
+            _ => (&pairwise, untyped(member, joined)),
+        };
+        raises |= value.may_raise() || member.may_raise();
+        let compared = comparison_evals(state, value.clone(), &BinaryOperator::Eq, member);
+        raises |= compared.error;
+        outcomes = support::or_outcomes(outcomes, compared.outcomes());
+    }
+    (outcomes, raises)
 }
 
 /// The forward evaluation of `LIKE`, `ILIKE` and `SIMILAR TO`; `NOT` keeps
@@ -1775,7 +1883,7 @@ fn value_any_all<D: EvalDialect, C: Context>(
             let mut values = BTreeSet::new();
             let mut null = false;
             let mut error = value.may_raise() || row;
-            let mut ty = value.ty().cloned();
+            let mut ty = None;
             let mut collation = TextRules::DEFAULT;
             let mut evaluations = Vec::new();
             for element in &elements {
@@ -1789,6 +1897,12 @@ fn value_any_all<D: EvalDialect, C: Context>(
                 }
                 evaluations.push(evaluation);
             }
+            // The array takes its type from its elements alone, and one of
+            // untyped literals reads as the value's.
+            let ty = match ty {
+                Some(ty) if !ty.scalar(state.context).is_untyped() => Some(ty),
+                _ => value.ty().cloned(),
+            };
             // Sub-arrays make a multidimensional array, whose every element
             // is a member.
             if !row
@@ -2338,7 +2452,7 @@ mod tests {
     use alloc::collections::BTreeSet;
     use core::ops::Bound;
 
-    use sql_values::postgres::{BuiltinType, PgArray, PgNumeric, PgValue};
+    use sql_values::postgres::{BuiltinType, PgArray, PgFloat4, PgNumeric, PgValue};
     use sqlparser::ast::{Expr, Function, FunctionArguments, ObjectName, ObjectNamePart};
 
     use crate::{
@@ -3759,7 +3873,8 @@ mod tests {
         assert!(read("CASE WHEN false THEN '' ELSE 0.0 END").may_raise());
         let float = read("CASE WHEN true THEN 2147483647 ELSE 1.5::real END");
         assert_eq!(float.ty().cloned(), Some(Type::Builtin(BuiltinType::Real)));
-        assert!(float.constant_value().is_none());
+        // PostgreSQL 18.7 reads the integer as the `real` 2147483648.
+        assert_eq!(float.constant_value(), Some(&PgValue::Float4(PgFloat4::from(2_147_483_648.0))));
         assert!(read("x = ANY (ARRAY['1'])").may_raise());
         assert!(read("'a' = ANY (ARRAY[x])").may_raise());
         assert!(read("'1' IN ('', 1)").may_raise());

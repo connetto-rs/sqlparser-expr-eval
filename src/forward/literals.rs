@@ -290,7 +290,7 @@ pub(super) fn collate<D: EvalDialect, C: Context>(
 
 #[cfg(test)]
 mod tests {
-    use sql_values::postgres::{IntegerType, PgValue};
+    use sql_values::postgres::{IntegerType, PgFloat4, PgValue};
     use sqlparser::{
         ast::{DataType, TimezoneInfo, TypedString, Value, ValueWithSpan},
         tokenizer::Span,
@@ -492,8 +492,7 @@ mod tests {
         assert!(bad.always_raises());
     }
 
-    /// A typed literal reads through the type's input function, and one of a
-    /// type whose values are not modelled is left unknown.
+    /// A typed literal reads through the type's input function.
     #[test]
     fn a_typed_literal_reads_through_the_input_function() {
         let integer = super::typed_string(
@@ -507,7 +506,7 @@ mod tests {
             &typed(DataType::Real, Value::SingleQuotedString("1.5".to_string())),
         );
         assert_eq!(float.scalar(&ctx()), ScalarType::Float);
-        assert!(float.may_raise());
+        assert_eq!(float.constant(), Some(&PgValue::Float4(PgFloat4::from(1.5))));
     }
 
     /// A typed literal that is not a string is left unknown.
