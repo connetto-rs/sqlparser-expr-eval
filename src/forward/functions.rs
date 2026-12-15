@@ -680,7 +680,7 @@ fn fold_round<C: Context>(
                     Some(Evaluation::new(
                         returns,
                         null,
-                        Raises::Any,
+                        Raises::Only(pg::NUMERIC_VALUE_OUT_OF_RANGE),
                         Values::Unlisted(Unlisted::any()),
                     ))
                 }
@@ -709,7 +709,7 @@ fn fold_round<C: Context>(
                             Some(Evaluation::new(
                                 returns,
                                 null,
-                                Raises::Any,
+                                Raises::Only(pg::NUMERIC_VALUE_OUT_OF_RANGE),
                                 Values::Unlisted(Unlisted::any()),
                             ))
                         }
@@ -760,7 +760,7 @@ fn fold_whole<C: Context>(
         return Some(Evaluation::new(
             returns,
             argument.may_be_null(),
-            Raises::Any,
+            Raises::Only(pg::NUMERIC_VALUE_OUT_OF_RANGE),
             Values::Unlisted(Unlisted::any()),
         ));
     };
@@ -1242,7 +1242,7 @@ fn fold_substring<Handle: Clone + Ord + Debug>(
                     return Some(Evaluation::new(
                         returns,
                         arguments.iter().any(Evaluation::may_be_null),
-                        Raises::Any,
+                        Raises::Only(pg::SUBSTRING_ERROR),
                         Values::Unlisted(Unlisted::any()),
                     ));
                 }
