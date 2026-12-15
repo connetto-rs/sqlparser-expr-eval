@@ -1627,6 +1627,9 @@ pub(crate) fn arithmetic_type<C: Context>(
         (ScalarType::UnknownLiteral, scalar) if scalar.is_number() => {
             right.cloned().map(without_numeric_typmod)
         }
+        (ScalarType::Float, ScalarType::Float) if scalar::is_double_precision(right, context) => {
+            right.cloned()
+        }
         (ScalarType::Float, _) => left.cloned(),
         (_, ScalarType::Float) => right.cloned(),
         _ => None,

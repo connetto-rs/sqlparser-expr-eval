@@ -12,7 +12,7 @@ use sqlparser_expr_eval::{
     NullResult, Order, Outcomes, PostgreSqlOptions, QueryEvaluation, Relation, Rows, Subject,
     TextRules, Type, Values, Volatility, evaluate, implied,
     sql_values::postgres::{
-        BuiltinType, IntervalTypmod, PgArray, PgFloat8, PgNumeric, PgValue, TimePrecision,
+        BuiltinType, IntervalTypmod, PgArray, PgFloat4, PgFloat8, PgNumeric, PgValue, TimePrecision,
     },
 };
 
@@ -1686,6 +1686,72 @@ fn double_precision_folds_as_postgresql_does() {
         assert_eq!(evaluation.ty(), Some(ty), "{sql}");
         assert!(!evaluation.may_raise(), "{sql}");
     }
+}
+
+#[test]
+fn real_compares_as_postgresql_widens_it() {
+    let real =
+        Evaluation::known(PgValue::Float4(PgFloat4::from(2.0)), Type::Builtin(BuiltinType::Real));
+    // Each answer is PostgreSQL 18.7's, with `r` a `real` column holding 2.
+    // An `IN` list of two or more members reading no column casts them to
+    // the common type, `real` here, and compares any other member alone.
+    for (sql, expected) in [
+        ("CAST('0.1' AS real) = 0.1", false),
+        ("CAST('0.1' AS real) > 0.1", true),
+        ("CAST('0.1' AS real) = CAST('0.1' AS real)", true),
+        ("CAST('0.1' AS real) = CAST(0.1 AS double precision)", false),
+        ("CAST(16777217 AS real) = CAST(16777216 AS bigint)", true),
+        ("CAST('16777217' AS real) = 16777217", false),
+        ("CAST('-0' AS real) = 0", true),
+        ("CAST('1.5' AS real) = CAST('1.5' AS numeric)", true),
+        ("CAST('NaN' AS real) = CAST('NaN' AS double precision)", true),
+        ("CAST('NaN' AS real) > CAST('Infinity' AS real)", true),
+        ("CAST('0.1' AS real) IN (0.1)", false),
+        ("CAST('0.1' AS real) IN (0.1, 2)", true),
+        ("CAST('0.1' AS real) NOT IN (0.1, 2)", false),
+        ("CAST('0.1' AS real) IN ('0.1', 2)", true),
+        ("CAST('0.1' AS real) IN (CAST(0.1 AS double precision), 2)", false),
+        ("0.1 IN (CAST('0.1' AS real), 0.2)", false),
+        ("CAST('0.1' AS real) IN (r, 0.1)", false),
+        ("CAST('0.1' AS real) IN (r, 0.1, 0.2)", true),
+        ("CAST('0.1' AS real) = ANY(ARRAY[0.1])", false),
+        ("CAST('0.1' AS real) = ANY(ARRAY[0.1, CAST('0.1' AS real)])", true),
+        ("CASE WHEN false THEN CAST('1.5' AS real) ELSE 0.1 END = CAST('0.1' AS real)", true),
+        (
+            "CASE WHEN false THEN CAST('1.5' AS real) ELSE CAST(0.1 AS double precision) END = CAST(0.1 AS double precision)",
+            true,
+        ),
+        (
+            "COALESCE(CAST(NULL AS real), CAST(0.1 AS double precision)) = CAST(0.1 AS double precision)",
+            true,
+        ),
+    ] {
+        let evaluation = read(Ctx::with_columns(vec![("r".into(), real.clone())]), sql);
+        assert_eq!(evaluation.constant(), Some(&PgValue::Boolean(expected)), "{sql}");
+        assert!(!evaluation.may_raise(), "{sql}");
+    }
+    // PostgreSQL 18.7 refuses `1e39` as it casts the list to `real`.
+    assert!(read(context(), "CAST(1 AS real) IN (1e39, 1)").may_raise());
+}
+
+#[test]
+fn a_real_column_in_a_list_of_reals_holds_one_of_them() {
+    let context =
+        || Ctx::with_columns(vec![("r".into(), column(Type::Builtin(BuiltinType::Real), false))]);
+    let guarantees =
+        restrict(context(), "r IN (CAST('0.1' AS real), CAST('2' AS real))", Outcomes::TRUE);
+    // PostgreSQL 18.7 answers each for `r` holding either member.
+    assert_eq!(outcomes_under(context(), "r = 0.1", &guarantees), Outcomes::FALSE);
+    assert_eq!(outcomes_under(context(), "r < 3", &guarantees), Outcomes::TRUE);
+}
+
+#[test]
+fn two_nested_queries_in_a_list_leave_it_open() {
+    // PostgreSQL 18.7 answers `true`, casting both uncorrelated members to
+    // `real`, which a correlated one would have kept from the cast.
+    let evaluation = read(context(), "CAST('0.1' AS real) IN ((SELECT 0.1), (SELECT 0.2))");
+    assert!(evaluation.outcomes().truth);
+    assert!(evaluation.outcomes().falsity);
 }
 
 #[test]

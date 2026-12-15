@@ -134,7 +134,7 @@ enum Rule {
     /// Texts compare under the resolved collation, a `char(n)` without its
     /// trailing spaces.
     Text(TextRules),
-    /// Numbers compare as `double precision`.
+    /// Numbers compare as `double precision`, a `real` widened exactly.
     Float8,
     /// The collations conflict, so every pair raises.
     Raises(ComparisonError),
@@ -177,7 +177,7 @@ impl PreparedComparison {
             PairRule::ConflictingCollations => {
                 Rule::Raises(ComparisonError::IndeterminateCollation)
             }
-            PairRule::Open { .. } | PairRule::Real => Rule::Undecided,
+            PairRule::Open { .. } => Rule::Undecided,
             PairRule::Ordered
             | PairRule::Category(Category::Number | Category::Boolean | Category::Timestamp) => {
                 Rule::Values
@@ -233,6 +233,23 @@ impl PreparedComparison {
         if self.operator.strict() { equal } else { self.distinctness(equal) }
     }
 
+    /// Whether [`apply`](Self::apply) answers every pair of non-`NULL` values
+    /// of the operand types with something other than [`Truth::Undecided`].
+    #[must_use]
+    pub fn always_decides(&self) -> bool {
+        match &self.rule {
+            Rule::Values | Rule::Labels(_) | Rule::Float8 | Rule::Raises(_) => true,
+            Rule::Text(rules) => {
+                if matches!(self.operator.binary(), BinaryOperator::Eq | BinaryOperator::NotEq) {
+                    rules.identity_equality
+                } else {
+                    rules.byte_order
+                }
+            }
+            Rule::Undecided => false,
+        }
+    }
+
     /// The answer of `IS [NOT] DISTINCT FROM` once its operands are `equal`.
     fn distinctness(&self, equal: Truth) -> Truth {
         if self.operator == ComparisonOperator::IsDistinctFrom { equal.negated() } else { equal }
@@ -286,6 +303,7 @@ fn float8(value: &PgValueRef<'_>) -> Result<Option<PgFloat8>, ComparisonError> {
                 .map(Some)
                 .map_err(|_| ComparisonError::NumericValueOutOfRange)
         }
+        PgValueRef::Float4(float) => Ok(Some(PgFloat8::from(*float))),
         PgValueRef::Float8(float) => Ok(Some(*float)),
         _ => Ok(None),
     }
@@ -319,6 +337,13 @@ impl PreparedMembership {
         elements: impl IntoIterator<Item = Option<PgValue>>,
     ) -> Self {
         Self { comparison, quantifier, elements: elements.into_iter().collect() }
+    }
+
+    /// Whether [`apply`](Self::apply) answers every value of the compared
+    /// type with something other than [`Truth::Undecided`].
+    #[must_use]
+    pub fn always_decides(&self) -> bool {
+        self.comparison.always_decides() || self.elements.iter().all(Option::is_none)
     }
 
     /// What PostgreSQL answers for `value`, `None` standing for `NULL`. The

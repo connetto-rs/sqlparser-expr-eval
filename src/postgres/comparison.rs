@@ -33,10 +33,10 @@ pub(crate) enum PairRule<'catalog> {
     /// Two `char(n)` values, compared as text without trailing spaces under
     /// the collation the two sides resolve to.
     Bpchar,
-    /// Numbers compared as `double precision`.
+    /// Numbers compared as `double precision`, as the `float8` operators and
+    /// the `float48` ones that widen a `real` side exactly compare them. Two
+    /// `real` values order alike widened.
     Float8,
-    /// Numbers with a `real` side, whose values the evaluator never holds.
-    Real,
     /// A category the evaluator compares values in.
     Category(Category<'catalog>),
 }
@@ -91,14 +91,7 @@ impl<'catalog> PairRule<'catalog> {
         }
         let float = |side: &Evaluation<C::Type>| side.scalar(context) == ScalarType::Float;
         if matches!(category, Category::Number) && (float(left) || float(right)) {
-            let double_precision = |side: &Evaluation<C::Type>| {
-                !float(side) || scalar::is_double_precision(side.ty(), context)
-            };
-            return if double_precision(left) && double_precision(right) {
-                Self::Float8
-            } else {
-                Self::Real
-            };
+            return Self::Float8;
         }
         Self::Category(category)
     }
@@ -150,23 +143,15 @@ pub(super) fn comparison<C: Context>(
             Comparison::new(rows, error)
         }
         PairRule::Float8 => float8_comparison(&left, op, &right, error, context),
-        PairRule::Real => {
-            // `real` holds no listed value, and a `numeric` side may pass its
-            // range.
-            let numeric = |side: &Evaluation<C::Type>| side.scalar(context) == ScalarType::Numeric;
-            let error = error || numeric(&left) || numeric(&right);
-            Comparison::new(pair_analysis(&left, &right, &Category::Number, op), error)
-        }
         PairRule::Category(category) => {
             Comparison::new(pair_analysis(&left, &right, &category, op), error)
         }
     }
 }
 
-/// The comparison of two numbers at least one of which is a `double
-/// precision`, as PostgreSQL's float operators compare them once the other
-/// side is read as the float type, a `numeric` side raising past the float
-/// range.
+/// The comparison of two numbers at least one of which is a float, as
+/// PostgreSQL's float operators compare them once each side is read as
+/// `double precision`, a `numeric` side raising past its range.
 fn float8_comparison<C: Context>(
     left: &Evaluation<C::Type>,
     op: &BinaryOperator,
@@ -187,7 +172,7 @@ fn float8_comparison<C: Context>(
             )
         }
         // A listed float has no place in the intervals the number pairs read.
-        _ if [left, right].iter().any(|side| lists_float8(side.values())) => RowKinds::ANY,
+        _ if [left, right].iter().any(|side| lists_float(side.values())) => RowKinds::ANY,
         _ => pair_analysis(left, right, &Category::Number, op),
     };
     Comparison::new(rows, error)
@@ -220,9 +205,9 @@ fn float8_values<C: Context>(
     (decided.then_some(values), raises)
 }
 
-/// Whether the set lists a `double precision` value.
-fn lists_float8(values: &Values) -> bool {
-    matches!(values, Values::Listed(listed) if listed.iter().any(|value| matches!(value, PgValue::Float8(_))))
+/// Whether the set lists a `real` or `double precision` value.
+fn lists_float(values: &Values) -> bool {
+    matches!(values, Values::Listed(listed) if listed.iter().any(|value| matches!(value, PgValue::Float4(_) | PgValue::Float8(_))))
 }
 
 /// Whether `side` is a `json`, which PostgreSQL compares with no value.
