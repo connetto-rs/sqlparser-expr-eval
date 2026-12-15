@@ -1735,6 +1735,26 @@ fn real_compares_as_postgresql_widens_it() {
 }
 
 #[test]
+fn a_real_column_in_a_list_of_reals_holds_one_of_them() {
+    let context =
+        || Ctx::with_columns(vec![("r".into(), column(Type::Builtin(BuiltinType::Real), false))]);
+    let guarantees =
+        restrict(context(), "r IN (CAST('0.1' AS real), CAST('2' AS real))", Outcomes::TRUE);
+    // PostgreSQL 18.7 answers each for `r` holding either member.
+    assert_eq!(outcomes_under(context(), "r = 0.1", &guarantees), Outcomes::FALSE);
+    assert_eq!(outcomes_under(context(), "r < 3", &guarantees), Outcomes::TRUE);
+}
+
+#[test]
+fn two_nested_queries_in_a_list_leave_it_open() {
+    // PostgreSQL 18.7 answers `true`, casting both uncorrelated members to
+    // `real`, which a correlated one would have kept from the cast.
+    let evaluation = read(context(), "CAST('0.1' AS real) IN ((SELECT 0.1), (SELECT 0.2))");
+    assert!(evaluation.outcomes().truth);
+    assert!(evaluation.outcomes().falsity);
+}
+
+#[test]
 fn a_refused_double_precision_operation_always_raises() {
     // Each refusal is PostgreSQL 18.7's.
     for sql in [
