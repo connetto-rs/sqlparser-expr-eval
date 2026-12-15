@@ -27,6 +27,10 @@ name = "evaluation"
 harness = false
 
 [[bench]]
+name = "prepared"
+harness = false
+
+[[bench]]
 name = "minimal"
 harness = false
 required-features = ["std"]

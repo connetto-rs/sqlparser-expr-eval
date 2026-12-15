@@ -2,6 +2,7 @@
 //! once, for a consumer that applies one comparison to many value pairs.
 
 use alloc::{string::String, vec::Vec};
+use core::cmp::Ordering;
 
 use sql_values::postgres::{PgFloat8, PgValue, PgValueRef};
 use sqlparser::ast::BinaryOperator;
@@ -10,7 +11,7 @@ use super::comparison::PairRule;
 use crate::{
     Context, Type,
     domain::{Evaluation, Values},
-    forward::fold::{Category, ordered_truth, text_truth},
+    forward::fold::Category,
     scalar::{ScalarType, TextRules, ValueOrder},
 };
 
@@ -85,14 +86,6 @@ pub enum Truth {
 }
 
 impl Truth {
-    fn of(truth: Option<bool>) -> Self {
-        match truth {
-            Some(true) => Self::True,
-            Some(false) => Self::False,
-            None => Self::Undecided,
-        }
-    }
-
     fn negated(self) -> Self {
         match self {
             Self::True => Self::False,
@@ -124,6 +117,66 @@ impl ComparisonError {
     }
 }
 
+/// The orderings of two non-`NULL` values under which an operator holds,
+/// `IS [NOT] DISTINCT FROM` holding as `<>` and `=` do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Holds {
+    less: bool,
+    equal: bool,
+    greater: bool,
+}
+
+impl Holds {
+    const fn of(operator: ComparisonOperator) -> Self {
+        let (less, equal, greater) = match operator {
+            ComparisonOperator::Eq | ComparisonOperator::IsNotDistinctFrom => (false, true, false),
+            ComparisonOperator::NotEq | ComparisonOperator::IsDistinctFrom => (true, false, true),
+            ComparisonOperator::Lt => (true, false, false),
+            ComparisonOperator::LtEq => (true, true, false),
+            ComparisonOperator::Gt => (false, false, true),
+            ComparisonOperator::GtEq => (false, true, true),
+        };
+        Self { less, equal, greater }
+    }
+
+    /// Whether the operator reads only whether the values are equal.
+    const fn equality(self) -> bool {
+        self.less == self.greater
+    }
+
+    #[inline]
+    fn truth(self, ordering: Ordering) -> Truth {
+        let holds = match ordering {
+            Ordering::Less => self.less,
+            Ordering::Equal => self.equal,
+            Ordering::Greater => self.greater,
+        };
+        if holds { Truth::True } else { Truth::False }
+    }
+}
+
+/// What decides two texts that differ in their bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Differing {
+    /// Their byte order, under a collation that orders by byte.
+    Bytes,
+    /// Their inequality, under an equality operator and a collation that
+    /// equates only identical texts.
+    Unequal,
+    /// Nothing the evaluator models.
+    Open,
+}
+
+impl Differing {
+    const fn of(rules: TextRules, holds: Holds) -> Self {
+        match (holds.equality(), rules.identity_equality, rules.byte_order) {
+            (true, true, _) => Self::Unequal,
+            (false, _, true) => Self::Bytes,
+            _ => Self::Open,
+        }
+    }
+}
+
 /// How a prepared comparison decides a pair of non-`NULL` values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Rule {
@@ -132,8 +185,8 @@ enum Rule {
     /// Enum labels, and arrays of them, compare in declaration order.
     Labels(Vec<String>),
     /// Texts compare under the resolved collation, a `char(n)` without its
-    /// trailing spaces.
-    Text(TextRules),
+    /// trailing spaces, identical texts as equal.
+    Text(Differing),
     /// Numbers compare as `double precision`, a `real` widened exactly.
     Float8,
     /// The collations conflict, so every pair raises.
@@ -147,6 +200,7 @@ enum Rule {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedComparison {
     operator: ComparisonOperator,
+    holds: Holds,
     rule: Rule,
 }
 
@@ -171,7 +225,13 @@ impl PreparedComparison {
         if left.is_untyped() || right.is_untyped() {
             return None;
         }
-        let rules = || TextRules::resolved(left_collation, right_collation);
+        let holds = Holds::of(operator);
+        let text = || {
+            Rule::Text(Differing::of(
+                TextRules::resolved(left_collation, right_collation).unwrap_or(TextRules::UNKNOWN),
+                holds,
+            ))
+        };
         let rule = match PairRule::of(&left, &operator.binary(), &right, context) {
             PairRule::Refused => return None,
             PairRule::ConflictingCollations => {
@@ -186,13 +246,11 @@ impl PreparedComparison {
                 if TextRules::conflicting(left_collation, right_collation) {
                     Rule::Raises(ComparisonError::IndeterminateCollation)
                 } else {
-                    Rule::Text(rules().unwrap_or(TextRules::UNKNOWN))
+                    text()
                 }
             }
             PairRule::Float8 => Rule::Float8,
-            PairRule::Category(Category::Text(..)) => {
-                Rule::Text(rules().unwrap_or(TextRules::UNKNOWN))
-            }
+            PairRule::Category(Category::Text(..)) => text(),
             PairRule::Category(Category::Enum(labels)) => Rule::Labels(labels.to_vec()),
             // Text elements order under their collation, which decides only
             // what its rules allow.
@@ -213,24 +271,23 @@ impl PreparedComparison {
                 }
             }
         };
-        Some(Self { operator, rule })
+        Some(Self { operator, holds, rule })
     }
 
     /// What PostgreSQL answers for `left` against `right`, `None` standing
     /// for `NULL`. A value of another type than its side's gives
     /// [`Truth::Undecided`].
+    #[inline]
     #[must_use]
     pub fn apply(&self, left: Option<&PgValueRef<'_>>, right: Option<&PgValueRef<'_>>) -> Truth {
-        let (left, right) = match (left, right) {
-            (Some(left), Some(right)) => (left, right),
-            _ if self.operator.strict() => return Truth::Null,
-            (None, None) => {
-                return self.distinctness(Truth::True);
-            }
-            _ => return self.distinctness(Truth::False),
-        };
-        let equal = self.pair(left, right);
-        if self.operator.strict() { equal } else { self.distinctness(equal) }
+        match (left, right) {
+            (Some(left), Some(right)) => self.pair(left, right),
+            _ if self.operator.strict() => Truth::Null,
+            // `IS [NOT] DISTINCT FROM` reads two `NULL`s as equal and a
+            // `NULL` as unequal to any value.
+            (None, None) => self.holds.truth(Ordering::Equal),
+            _ => self.holds.truth(Ordering::Less),
+        }
     }
 
     /// Whether [`apply`](Self::apply) answers every pair of non-`NULL` values
@@ -239,42 +296,32 @@ impl PreparedComparison {
     pub fn always_decides(&self) -> bool {
         match &self.rule {
             Rule::Values | Rule::Labels(_) | Rule::Float8 | Rule::Raises(_) => true,
-            Rule::Text(rules) => {
-                if matches!(self.operator.binary(), BinaryOperator::Eq | BinaryOperator::NotEq) {
-                    rules.identity_equality
-                } else {
-                    rules.byte_order
-                }
-            }
+            Rule::Text(differing) => *differing != Differing::Open,
             Rule::Undecided => false,
         }
     }
 
-    /// The answer of `IS [NOT] DISTINCT FROM` once its operands are `equal`.
-    fn distinctness(&self, equal: Truth) -> Truth {
-        if self.operator == ComparisonOperator::IsDistinctFrom { equal.negated() } else { equal }
-    }
-
     /// The operator applied to two non-`NULL` values.
+    #[inline]
     fn pair(&self, left: &PgValueRef<'_>, right: &PgValueRef<'_>) -> Truth {
-        let op = self.operator.binary();
+        let holds = self.holds;
         match &self.rule {
-            Rule::Values => Truth::of(ordered_truth(&op, ValueOrder::Values.compare(left, right))),
-            Rule::Labels(labels) => {
-                Truth::of(ordered_truth(&op, ValueOrder::Labels(labels).compare(left, right)))
-            }
-            Rule::Text(rules) => {
-                match (text(left), text(right)) {
-                    (Some(left), Some(right)) => Truth::of(text_truth(*rules, &op, left, right)),
+            Rule::Values => holds.truth(left.cmp(right)),
+            Rule::Labels(labels) => holds.truth(ValueOrder::Labels(labels).compare(left, right)),
+            Rule::Text(differing) => {
+                match (text(left), text(right), differing) {
+                    (Some(left), Some(right), Differing::Bytes) => {
+                        holds.truth(left.as_bytes().cmp(right.as_bytes()))
+                    }
+                    (Some(left), Some(right), _) if left == right => holds.truth(Ordering::Equal),
+                    (Some(_), Some(_), Differing::Unequal) => holds.truth(Ordering::Less),
                     _ => Truth::Undecided,
                 }
             }
             Rule::Float8 => {
                 match (float8(left), float8(right)) {
                     (Err(error), _) | (_, Err(error)) => Truth::Raises(error),
-                    (Ok(Some(left)), Ok(Some(right))) => {
-                        Truth::of(ordered_truth(&op, left.cmp(&right)))
-                    }
+                    (Ok(Some(left)), Ok(Some(right))) => holds.truth(left.cmp(&right)),
                     _ => Truth::Undecided,
                 }
             }
@@ -285,6 +332,7 @@ impl PreparedComparison {
 }
 
 /// The text a value compares by, a `char(n)` without its trailing spaces.
+#[inline]
 fn text<'a>(value: &'a PgValueRef<'_>) -> Option<&'a str> {
     match value {
         PgValueRef::Bpchar(bpchar) => Some(bpchar.as_text()),
@@ -295,6 +343,7 @@ fn text<'a>(value: &'a PgValueRef<'_>) -> Option<&'a str> {
 
 /// A number read as `double precision`, as PostgreSQL's implicit cast reads
 /// it, `None` for a value that is not a number.
+#[inline]
 fn float8(value: &PgValueRef<'_>) -> Result<Option<PgFloat8>, ComparisonError> {
     match value {
         PgValueRef::Integer(integer) => Ok(Some(PgFloat8::from_integer(*integer))),
