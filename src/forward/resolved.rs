@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use sql_values::postgres::BuiltinType;
 use sqlparser::ast::{
-    BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, InTarget,
+    BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, InTarget, LikeKind,
 };
 
 use super::{State, fold, forward, functions};
@@ -371,7 +371,7 @@ pub(super) fn evaluate<D: EvalDialect, C: Context>(
         Expr::Case { operand, conditions, else_result, .. } => {
             conditional(state, expression, operand.as_deref(), conditions, else_result.as_deref())
         }
-        Expr::Like { expr, pattern, escape_char, .. }
+        Expr::Like { kind: LikeKind::Like, expr, pattern, escape_char, .. }
         | Expr::ILike { expr, pattern, escape_char, .. }
         | Expr::SimilarTo { expr, pattern, escape_char, .. } => {
             pattern_match(state, expression, expr, pattern, escape_char.as_deref())

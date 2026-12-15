@@ -1,6 +1,6 @@
 //! Volatility of operations and their inserted conversions.
 
-use sqlparser::ast::{BinaryOperator, Expr};
+use sqlparser::ast::{BinaryOperator, Expr, LikeKind};
 
 use crate::{CastDescription, Coercion, CoercionStep, Context, OperatorCoercions, Volatility};
 
@@ -133,7 +133,7 @@ pub(crate) fn volatility<C: Context>(
                 },
             )?
         }
-        Expr::Like { .. } | Expr::ILike { .. } | Expr::SimilarTo { .. } => {
+        Expr::Like { kind: LikeKind::Like, .. } | Expr::ILike { .. } | Expr::SimilarTo { .. } => {
             context.pattern_coercions(expression)?.map_or(
                 Ok(Volatility::Volatile),
                 |resolution| {

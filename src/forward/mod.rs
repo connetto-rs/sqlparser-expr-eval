@@ -20,7 +20,7 @@ pub use chain::{ChainReadings, closed_range};
 pub use effects::function_volatility;
 pub(crate) use facts::address;
 pub use facts::{EvaluationSettings, ExpressionFacts, NodeFacts, OccurrenceFacts, TermFacts};
-use sqlparser::ast::Expr;
+use sqlparser::ast::{Expr, LikeKind};
 
 use super::{
     context::Context, dialect::EvalDialect, domain::Evaluation, guarantees::Guarantees, syntax,
@@ -482,7 +482,7 @@ fn evaluate_node<D: EvalDialect, C: Context>(
         Expr::Between { expr, negated, low, high } => {
             fold::between(state, expr, low, high, *negated)
         }
-        Expr::Like { expr, pattern, escape_char, .. }
+        Expr::Like { kind: LikeKind::Like, expr, pattern, escape_char, .. }
         | Expr::ILike { expr, pattern, escape_char, .. } => {
             functions::like(state, expr, pattern, escape_char.as_deref(), false)
         }

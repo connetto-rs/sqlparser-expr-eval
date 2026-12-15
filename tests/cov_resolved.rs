@@ -6,7 +6,7 @@ use core::convert::Infallible;
 use sql_values::postgres::{BuiltinType, PgValue};
 use sqlparser::{
     ast::{BinaryOperator, Expr, Function, UnaryOperator},
-    dialect::PostgreSqlDialect,
+    dialect::{OracleDialect, PostgreSqlDialect},
     parser::Parser,
 };
 use sqlparser_expr_eval::*;
@@ -597,6 +597,40 @@ fn pattern_plans_preserve_null_and_function_results() {
     catalog.pattern.as_mut().expect("pattern plan").escape_function = Some(1);
     for source in ["NULL LIKE 'a' ESCAPE '!'", "NULL LIKE 'a'"] {
         assert_eq!(reading(source, &mut catalog).outcomes(), Outcomes::NULL, "{source}");
+    }
+}
+
+#[test]
+fn a_pattern_plan_never_reads_an_oracle_character_counting_like() {
+    let mut catalog = Catalog {
+        pattern: Some(PatternCoercions {
+            operator: 1,
+            subject: None,
+            pattern: None,
+            escape: None,
+            escape_function: None,
+        }),
+        operator: Some(operator(BinaryOperator::Eq, BuiltinType::Boolean)),
+        ..Catalog::default()
+    };
+    let reading = |source: &str, catalog: &mut Catalog| {
+        let expression = Parser::new(&OracleDialect {})
+            .try_with_sql(source)
+            .expect("SQL tokenizes")
+            .parse_expr()
+            .expect("expression parses");
+        evaluate(
+            &expression,
+            &PostgreSqlDialect {},
+            &PostgreSqlOptions::default(),
+            catalog,
+            &Guarantees::new(),
+        )
+        .expect("infallible catalog")
+    };
+    assert!(reading("NULL LIKE 'a'", &mut catalog).is_always_null());
+    for kind in ["LIKEC", "LIKE2", "LIKE4"] {
+        assert!(!reading(&format!("NULL {kind} 'a'"), &mut catalog).is_always_null(), "{kind}");
     }
 }
 

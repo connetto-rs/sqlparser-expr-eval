@@ -2,7 +2,9 @@ use alloc::vec;
 use core::ops::ControlFlow;
 
 use sql_values::postgres::BuiltinType;
-use sqlparser::ast::{BinaryOperator, Expr, Function, FunctionArguments, InTarget, Visitor};
+use sqlparser::ast::{
+    BinaryOperator, Expr, Function, FunctionArguments, InTarget, LikeKind, Visitor,
+};
 
 use crate::{
     CalleeKind, Context, EvalDialect, Guarantees, Type, Volatility, resolution_effects, support,
@@ -42,7 +44,7 @@ pub(super) fn node<C: Context>(context: &mut C, expression: &Expr) -> Result<Vol
         | Expr::Tuple(_)
         | Expr::Array(_)
         | Expr::Case { .. }
-        | Expr::Like { .. }
+        | Expr::Like { kind: LikeKind::Like, .. }
         | Expr::ILike { .. }
         | Expr::SimilarTo { .. }
         | Expr::AnyOp { .. }
