@@ -65,6 +65,18 @@ impl<'catalog> PairRule<'catalog> {
             if valid_op && bpchar(left) && bpchar(right) {
                 return Self::Bpchar;
             }
+            // `date_cmp_timestamptz` and `timestamp_cmp_timestamptz` read the
+            // session `TimeZone` and never raise.
+            let zoned = |side: &Evaluation<C::Type>, other: &Evaluation<C::Type>| {
+                matches!(side.ty().and_then(Type::builtin), Some(BuiltinType::TimestampTz(_)))
+                    && matches!(
+                        other.ty().and_then(Type::builtin),
+                        Some(BuiltinType::Date | BuiltinType::Timestamp(_))
+                    )
+            };
+            if valid_op && (zoned(left, right) || zoned(right, left)) {
+                return Self::Open { raises: false };
+            }
             if !valid_op || !ordered_builtin(left.ty(), right.ty()) {
                 return Self::Open { raises: true };
             }
@@ -1044,7 +1056,6 @@ mod tests {
             "g = g",
             "c = c",
             "o = o",
-            "e > d",
             "p = b",
             "p = 'x'",
             "b = ANY (ARRAY(SELECT p FROM t))",

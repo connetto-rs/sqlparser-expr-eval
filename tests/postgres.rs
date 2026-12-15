@@ -548,6 +548,41 @@ fn a_possible_raise_of_one_sqlstate_names_it() {
 }
 
 #[test]
+fn a_comparison_across_datetime_types_never_raises() {
+    let context = || {
+        Ctx::with_columns(vec![
+            ("d".into(), column(Type::Builtin(BuiltinType::Date), false)),
+            ("t".into(), column(Type::Builtin(BuiltinType::Timestamp(None)), false)),
+            ("tz".into(), column(Type::Builtin(BuiltinType::TimestampTz(None)), false)),
+        ])
+    };
+    // PostgreSQL 18 compares a date past the timestamp range without raising.
+    let raising = [
+        "d = t",
+        "d < t",
+        "d <> t",
+        "d = tz",
+        "t >= tz",
+        "d IS DISTINCT FROM t",
+        "d BETWEEN t AND tz",
+        "d IN (t)",
+        "d IN (t, tz)",
+        "d = ANY(ARRAY[t])",
+        "NULLIF(d, t)",
+        "CASE d WHEN t THEN 1 END",
+    ]
+    .into_iter()
+    .filter(|sql| read(context(), sql).may_raise())
+    .collect::<Vec<_>>();
+    assert_eq!(raising, Vec::<&str>::new());
+    // A join of the two types converts the date, which may raise.
+    assert_eq!(
+        read(context(), "COALESCE(d, t)").raises(),
+        Raises::Only(pg::DATETIME_FIELD_OVERFLOW)
+    );
+}
+
+#[test]
 fn a_refused_operator_or_cast_over_a_raising_operand_names_no_sqlstate() {
     for sql in ["CAST(1 / 0 AS date)", "1 / 0 = true", "1 / 0 + true"] {
         let evaluation = read(context(), sql);
