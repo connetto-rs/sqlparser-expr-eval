@@ -5,10 +5,10 @@ use core::ops::Bound;
 
 use sql_values::postgres::{
     BuiltinType, Float8Error, IntegerType, IntervalTypmod, PgFloat8, PgInterval, PgNumeric,
-    PgTimeZone, PgTimestamp, PgValue,
+    PgTimeZone, PgTimestamp, PgValue, ShiftError,
 };
 use sqlparser::ast::BinaryOperator;
-use sqlstate::pg;
+use sqlstate::{SqlState, pg};
 
 use crate::{
     Raises,
@@ -88,7 +88,12 @@ pub(crate) fn arithmetic<C: Context>(
     }
     // A float that is not a pair of constants may overflow or divide by zero.
     if matches!(category, ScalarType::Float | ScalarType::Unknown) {
-        let raises = raises | Raises::Any.when(category == ScalarType::Float);
+        let refused = if matches!(op, BinaryOperator::Divide | BinaryOperator::Modulo) {
+            Raises::Any
+        } else {
+            Raises::Only(pg::NUMERIC_VALUE_OUT_OF_RANGE)
+        };
+        let raises = raises | refused.when(category == ScalarType::Float);
         return Evaluation::new(ty, null, raises, Values::Unlisted(Unlisted::any()));
     }
     let scale = if category == ScalarType::Numeric {
@@ -319,7 +324,7 @@ fn date_days<C: Context>(
                     Evaluation::new(
                         integer_type,
                         null,
-                        Raises::Any,
+                        raises | Raises::Only(pg::DATETIME_FIELD_OVERFLOW),
                         Values::Unlisted(Unlisted::any()),
                     )
                 }
@@ -351,7 +356,12 @@ fn date_days<C: Context>(
         // date stays finite.
         let date = Type::Builtin(BuiltinType::Date);
         let values = Values::Unlisted(Unlisted::over(Some(&date), &[temporal]));
-        return Some(Evaluation::new(date, null, Raises::Any, values));
+        return Some(Evaluation::new(
+            date,
+            null,
+            raises | Raises::Only(pg::DATETIME_FIELD_OVERFLOW),
+            values,
+        ));
     };
     let mut values = BTreeSet::new();
     let mut raises = raises;
@@ -495,8 +505,8 @@ fn datetime_arithmetic<C: Context>(
                 Ok(value) => {
                     values.insert(value);
                 }
-                Err(true) => raises |= Raises::Any,
-                Err(false) => return open(ty),
+                Err(Some(sqlstate)) => raises |= Raises::Only(sqlstate),
+                Err(None) => return open(ty),
             }
         }
     }
@@ -504,26 +514,28 @@ fn datetime_arithmetic<C: Context>(
 }
 
 /// The fold of `left op right` over two datetimes or a datetime and an
-/// `interval`, `Err(true)` when it raises and `Err(false)` when it reads the
-/// session `TimeZone`, which a `timestamptz` shift by months or days and a
-/// `timestamptz` meeting another datetime type do. `zone` stands for any
-/// zone.
+/// `interval`, `Err` with the SQLSTATE it raises, or `Err(None)` when it
+/// reads the session `TimeZone`, which a `timestamptz` shift by months or
+/// days and a `timestamptz` meeting another datetime type do. `zone` stands
+/// for any zone.
 fn fold_datetime(
     left: &PgValue,
     op: &BinaryOperator,
     right: &PgValue,
     zone: Option<&PgTimeZone>,
-) -> Result<PgValue, bool> {
+) -> Result<PgValue, Option<SqlState>> {
+    let raised = |error: ShiftError| Some(error.sqlstate());
     // A date past the `timestamp` range raises.
-    let timestamp = |datetime: &PgValue| datetime.as_timestamp().ok_or(true);
+    let timestamp =
+        |datetime: &PgValue| datetime.as_timestamp().ok_or(Some(pg::DATETIME_FIELD_OVERFLOW));
     let difference = |later: PgTimestamp, earlier: PgTimestamp| {
-        PgInterval::timestamp_difference(later, earlier).map(PgValue::Interval).map_err(|_| true)
+        PgInterval::timestamp_difference(later, earlier).map(PgValue::Interval).map_err(raised)
     };
-    let shifted = |at: Result<PgTimestamp, _>| at.map(PgValue::Timestamp).map_err(|_| true);
+    let shifted = |at: Result<PgTimestamp, _>| at.map(PgValue::Timestamp).map_err(raised);
     let any_zone = |shift: &PgInterval| {
-        zone.filter(|_| !shift.is_finite() || (shift.months == 0 && shift.days == 0)).ok_or(false)
+        zone.filter(|_| !shift.is_finite() || (shift.months == 0 && shift.days == 0)).ok_or(None)
     };
-    let instant = |at: Result<_, _>| at.map(PgValue::TimestampTz).map_err(|_| true);
+    let instant = |at: Result<_, _>| at.map(PgValue::TimestampTz).map_err(raised);
     match (left, op, right) {
         (
             PgValue::Date(_) | PgValue::Timestamp(_),
@@ -533,7 +545,7 @@ fn fold_datetime(
         (PgValue::TimestampTz(later), BinaryOperator::Minus, PgValue::TimestampTz(earlier)) => {
             PgInterval::timestamptz_difference(*later, *earlier)
                 .map(PgValue::Interval)
-                .map_err(|_| true)
+                .map_err(raised)
         }
         (
             at @ (PgValue::Date(_) | PgValue::Timestamp(_)),
@@ -557,7 +569,7 @@ fn fold_datetime(
         (PgValue::TimestampTz(at), BinaryOperator::Minus, PgValue::Interval(shift)) => {
             instant(shift.subtract_from_timestamptz(*at, any_zone(shift)?))
         }
-        _ => Err(false),
+        _ => Err(None),
     }
 }
 

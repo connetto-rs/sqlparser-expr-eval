@@ -1727,11 +1727,13 @@ pub(crate) fn datetime_widened<Handle: Clone + Ord + Debug>(
     let null = evaluation.may_be_null();
     let unlisted = || Values::Unlisted(Unlisted::over(Some(target), &[evaluation]));
     if from != BuiltinType::Date || to != BuiltinType::Timestamp(None) {
-        let raises = evaluation.raises() | Raises::Any.when(chain == 0);
+        let raises =
+            evaluation.raises() | Raises::Only(pg::DATETIME_FIELD_OVERFLOW).when(chain == 0);
         return Some(Evaluation::new(target.clone(), null, raises, unlisted()));
     }
     let Values::Listed(listed) = evaluation.values() else {
-        return Some(Evaluation::new(target.clone(), null, Raises::Any, unlisted()));
+        let raises = evaluation.raises() | Raises::Only(pg::DATETIME_FIELD_OVERFLOW);
+        return Some(Evaluation::new(target.clone(), null, raises, unlisted()));
     };
     let mut raises = evaluation.raises();
     let mut values = BTreeSet::new();

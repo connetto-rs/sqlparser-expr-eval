@@ -510,6 +510,44 @@ fn a_constant_that_always_raises_answers_the_sqlstate_postgresql_raises() {
 }
 
 #[test]
+fn a_possible_raise_of_one_sqlstate_names_it() {
+    let numeric = || Type::Builtin(BuiltinType::Numeric(None));
+    let context = || {
+        Ctx::with_columns(vec![
+            ("x".into(), column(Type::Builtin(BuiltinType::Text), false)),
+            ("id".into(), column(Type::Builtin(BuiltinType::Integer), false)),
+            ("d".into(), column(Type::Builtin(BuiltinType::Date), false)),
+            ("t".into(), column(Type::Builtin(BuiltinType::Timestamp(None)), false)),
+            ("tz".into(), column(Type::Builtin(BuiltinType::TimestampTz(None)), false)),
+            ("f".into(), column(Type::Builtin(BuiltinType::DoublePrecision), false)),
+            ("n".into(), column(numeric(), false)),
+        ])
+        .with_callee("round", builtin_callee(Builtin::Round, numeric()))
+        .with_callee("ceil", builtin_callee(Builtin::Ceil, numeric()))
+        .with_callee("substr", builtin_callee(Builtin::Substring, Type::Builtin(BuiltinType::Text)))
+    };
+    // Each SQLSTATE is the one PostgreSQL 18 raises for the refused rows.
+    for (sql, sqlstate) in [
+        ("f + f", pg::NUMERIC_VALUE_OUT_OF_RANGE),
+        ("f * n", pg::NUMERIC_VALUE_OUT_OF_RANGE),
+        ("round(n)", pg::NUMERIC_VALUE_OUT_OF_RANGE),
+        ("round(9.5, id)", pg::NUMERIC_VALUE_OUT_OF_RANGE),
+        ("ceil(n)", pg::NUMERIC_VALUE_OUT_OF_RANGE),
+        ("substr(x, 1, id)", pg::SUBSTRING_ERROR),
+        ("d - d", pg::DATETIME_FIELD_OVERFLOW),
+        ("d + id", pg::DATETIME_FIELD_OVERFLOW),
+        ("COALESCE(d, t)", pg::DATETIME_FIELD_OVERFLOW),
+        ("COALESCE(d, tz)", pg::DATETIME_FIELD_OVERFLOW),
+        ("TIMESTAMP '294276-12-31 23:59:59' + INTERVAL '1 day'", pg::DATETIME_FIELD_OVERFLOW),
+        ("DATE '5874897-12-31' - TIMESTAMP '2024-01-01'", pg::DATETIME_FIELD_OVERFLOW),
+    ] {
+        assert_eq!(read(context(), sql).raises(), Raises::Only(sqlstate), "{sql}");
+    }
+    // Division may also divide by zero.
+    assert_eq!(read(context(), "f / f").raises(), Raises::Any);
+}
+
+#[test]
 fn a_refused_operator_or_cast_over_a_raising_operand_names_no_sqlstate() {
     for sql in ["CAST(1 / 0 AS date)", "1 / 0 = true", "1 / 0 + true"] {
         let evaluation = read(context(), sql);
