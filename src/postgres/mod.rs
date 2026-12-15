@@ -20,7 +20,7 @@ pub use prepared::{
 };
 use sql_values::postgres::{BuiltinType, PgValue};
 use sqlparser::{
-    ast::{BinaryOperator, CastKind, DataType, Expr, Function, Value},
+    ast::{BinaryOperator, CastKind, DataType, Expr, Function, UnaryOperator, Value},
     dialect::PostgreSqlDialect,
 };
 
@@ -153,6 +153,17 @@ impl EvalDialect for PostgreSqlDialect {
     ) -> Evaluation<C::Type> {
         let _ = options;
         arithmetic::arithmetic(left, op, right, context)
+    }
+
+    fn prefix_operator<C: Context>(
+        &self,
+        op: UnaryOperator,
+        inner: &Evaluation<C::Type>,
+        options: &PostgreSqlOptions,
+        context: &C,
+    ) -> Option<Evaluation<C::Type>> {
+        let _ = options;
+        arithmetic::prefix(op, inner, context)
     }
 
     fn unary_plus_preserves<C: Context>(

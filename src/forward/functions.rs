@@ -282,7 +282,7 @@ fn nulling_argument<Handle: Clone + Ord + Debug>(
 
 /// The folds of the builtins the core recognises, `None` where the values
 /// stay unknown.
-pub(super) fn fold_builtin<C: Context>(
+pub(crate) fn fold_builtin<C: Context>(
     builtin: Builtin,
     arguments: &[Evaluation<C::Type>],
     returns: Option<Type<C::Type>>,

@@ -8,6 +8,8 @@ mod effects;
 mod facts;
 pub(crate) mod fold;
 mod functions;
+
+pub(crate) use functions::fold_builtin;
 mod literals;
 mod resolved;
 mod rows;

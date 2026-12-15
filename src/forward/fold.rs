@@ -1451,9 +1451,14 @@ pub(super) fn unary<D: EvalDialect, C: Context>(
             .with_collation(inner.collation()))
         }
         _ => {
+            let inner = forward(state, expr)?;
+            if let Some(result) =
+                state.dialect.prefix_operator(op, &inner, state.options, state.context)
+            {
+                return Ok(result);
+            }
             // An operator the reading does not model may raise or answer
             // `NULL`.
-            forward(state, expr)?;
             Ok(Evaluation::new(None, true, Raises::Any, Values::Unlisted(Unlisted::any())))
         }
     }

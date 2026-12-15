@@ -7,14 +7,17 @@ use sql_values::postgres::{
     BuiltinType, Float8Error, IntegerType, IntervalTypmod, PgFloat8, PgInterval, PgNumeric,
     PgTimeZone, PgTimestamp, PgValue, ShiftError,
 };
-use sqlparser::ast::BinaryOperator;
+use sqlparser::ast::{BinaryOperator, UnaryOperator};
 use sqlstate::{SqlState, pg};
 
 use crate::{
     Raises,
-    context::Context,
+    context::{Builtin, Context},
     domain::{Evaluation, Interval, Unlisted, Values},
-    forward::fold::{arithmetic_type, interval_contains_zero, neg_bound},
+    forward::{
+        fold::{arithmetic_type, interval_contains_zero, neg_bound, without_numeric_typmod},
+        fold_builtin,
+    },
     scalar::{self, ScalarType, Type},
     support::{intervals_disjoint, number_bounds},
 };
@@ -119,6 +122,53 @@ pub(crate) fn arithmetic<C: Context>(
     let raises = raises | Raises::Only(pg::NUMERIC_VALUE_OUT_OF_RANGE).when(quotient_overflows);
     let (values, raises) = interval_values(op, &category, &left_interval, &right_interval, raises);
     Evaluation::new(ty, null, raises, values).with_numeric_scale(scale)
+}
+
+/// The prefix operator `op` over `inner`: `@` the absolute value, `|/` the
+/// square root, `||/` the cube root and `~` the bitwise not of an integer.
+/// `None` for another operator, and for an operand whose type the reading
+/// does not model or that is untyped, where PostgreSQL may pick among
+/// several operators.
+pub(crate) fn prefix<C: Context>(
+    op: UnaryOperator,
+    inner: &Evaluation<C::Type>,
+    context: &C,
+) -> Option<Evaluation<C::Type>> {
+    let scalar = inner.scalar(context);
+    let number = scalar.is_number() || scalar == ScalarType::Float;
+    let (exists, builtin) = match op {
+        UnaryOperator::PGAbs => (number, Some(Builtin::Abs)),
+        UnaryOperator::PGSquareRoot => (number, Some(Builtin::Sqrt)),
+        UnaryOperator::PGCubeRoot => (number, None),
+        UnaryOperator::BitwiseNot => (matches!(scalar, ScalarType::Integer(_)), None),
+        _ => return None,
+    };
+    if !exists {
+        // PostgreSQL picks the operator from the operand type before it reads
+        // a value, so a modelled type without one raises whatever its value.
+        return modelled(&scalar).then(|| Evaluation::raising(None, Some(pg::UNDEFINED_FUNCTION)));
+    }
+    let returns = if matches!(op, UnaryOperator::PGAbs | UnaryOperator::BitwiseNot) {
+        inner.ty().cloned().map(without_numeric_typmod)
+    } else {
+        Some(Type::Builtin(BuiltinType::DoublePrecision))
+    };
+    if inner.is_always_null() {
+        return Some(Evaluation::null(returns).with_raises(inner.raises()));
+    }
+    let folded = builtin
+        .and_then(|builtin| {
+            fold_builtin(builtin, core::slice::from_ref(inner), returns.clone(), context)
+        })
+        .unwrap_or_else(|| {
+            // `||/` reads a `numeric` as `double precision`, which may
+            // overflow.
+            let read = Raises::Only(pg::NUMERIC_VALUE_OUT_OF_RANGE)
+                .when(op == UnaryOperator::PGCubeRoot && scalar == ScalarType::Numeric);
+            Evaluation::new(returns, inner.may_be_null(), read, Values::Unlisted(Unlisted::any()))
+        });
+    let raises = inner.raises() | folded.raises();
+    Some(folded.with_raises(raises))
 }
 
 /// Whether a `numeric` quotient may pass the largest `numeric`, as a dividend

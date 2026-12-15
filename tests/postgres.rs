@@ -2079,6 +2079,63 @@ fn sqrt_raises_only_on_a_negative_argument() {
 }
 
 #[test]
+fn a_prefix_operator_raises_only_what_postgresql_raises_for_its_operand_type() {
+    let context = || {
+        Ctx::with_columns(vec![
+            ("i".into(), column(Type::Builtin(BuiltinType::Integer), false)),
+            ("n".into(), column(Type::Builtin(BuiltinType::Numeric(None)), false)),
+            ("r".into(), column(Type::Builtin(BuiltinType::Real), false)),
+            ("f".into(), column(Type::Builtin(BuiltinType::DoublePrecision), false)),
+            ("x".into(), column(Type::Builtin(BuiltinType::Text), false)),
+            ("j".into(), column(Type::Builtin(BuiltinType::Integer), true)),
+        ])
+    };
+    let integer = Type::Builtin(BuiltinType::Integer);
+    let numeric = Type::Builtin(BuiltinType::Numeric(None));
+    let real = Type::Builtin(BuiltinType::Real);
+    let double = Type::Builtin(BuiltinType::DoublePrecision);
+    let overflow = Raises::Only(pg::NUMERIC_VALUE_OUT_OF_RANGE);
+    let negative = Raises::Only(pg::INVALID_ARGUMENT_FOR_POWER_FUNCTION);
+    // Each reading is the one PostgreSQL 18 gives the operator over the type.
+    for (sql, ty, raises) in [
+        ("@i", &integer, overflow),
+        ("@n", &numeric, Raises::Never),
+        ("@r", &real, Raises::Never),
+        ("@f", &double, Raises::Never),
+        ("|/i", &double, negative),
+        ("|/r", &double, negative),
+        ("|/f", &double, negative),
+        ("|/n", &double, Raises::Any),
+        ("||/i", &double, Raises::Never),
+        ("||/r", &double, Raises::Never),
+        ("||/f", &double, Raises::Never),
+        ("||/n", &double, overflow),
+        ("~i", &integer, Raises::Never),
+    ] {
+        let evaluation = read(context(), sql);
+        assert_eq!(evaluation.ty(), Some(ty), "{sql}");
+        assert_eq!(evaluation.raises(), raises, "{sql}");
+        assert!(!evaluation.may_be_null(), "{sql}");
+    }
+    // The operators are strict.
+    for sql in ["@j", "|/j", "||/j", "~j"] {
+        assert!(read(context(), sql).may_be_null(), "{sql}");
+    }
+    let null = read(context(), "|/CAST(NULL AS integer)");
+    assert!(null.is_always_null());
+    assert_eq!(null.raises(), Raises::Never);
+    assert_eq!(read(context(), "@CAST(-5 AS integer)").constant(), Some(&PgValue::Integer(5)));
+    // An interval's operators are not modelled, so the reading stays open.
+    let interval = read(context(), "@CAST(x AS interval)");
+    assert_eq!((interval.ty(), interval.raises()), (None, Raises::Any));
+    for sql in ["@x", "|/x", "||/x", "~x", "~n", "~f"] {
+        let evaluation = read(context(), sql);
+        assert!(evaluation.always_raises(), "{sql}");
+        assert_eq!(evaluation.raises(), Raises::Only(pg::UNDEFINED_FUNCTION), "{sql}");
+    }
+}
+
+#[test]
 fn a_real_column_compares_raising_only_past_the_double_precision_range() {
     assert!(!read(measured(), "weight < 2").may_raise());
     // PostgreSQL 18.7 refuses `1e400` as it reads it as `double precision`.
