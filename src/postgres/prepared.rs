@@ -87,6 +87,7 @@ pub enum Truth {
 }
 
 impl Truth {
+    #[inline]
     fn negated(self) -> Self {
         match self {
             Self::True => Self::False,
@@ -400,6 +401,7 @@ impl PreparedMembership {
     /// What PostgreSQL answers for `value`, `None` standing for `NULL`. The
     /// first element that settles the quantifier stops the comparison, so an
     /// error a later element would raise is never reached.
+    #[inline]
     #[must_use]
     pub fn apply(&self, value: Option<&PgValueRef<'_>>) -> Truth {
         let settles = match self.quantifier {
@@ -416,8 +418,13 @@ impl PreparedMembership {
         }
         let mut null = false;
         for element in &self.elements {
-            let element = element.as_ref().map(PgValueRef::from);
-            match self.comparison.apply(value, element.as_ref()) {
+            let answer = match (value, element) {
+                (Some(value), Some(element)) => {
+                    self.comparison.pair(value, &PgValueRef::from(element))
+                }
+                _ => self.comparison.apply(value, element.as_ref().map(PgValueRef::from).as_ref()),
+            };
+            match answer {
                 Truth::Null => null = true,
                 // An undecided element may settle the quantifier or raise
                 // before the ones after it.
