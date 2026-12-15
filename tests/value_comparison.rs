@@ -5,7 +5,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser_expr_eval::{
     Collation, ComparisonOperator, Evaluation, Guarantees, PostgreSqlOptions, PreparedComparison,
     PreparedMembership, Quantifier, TextRules, Truth, Type, evaluate,
-    sql_values::postgres::{BuiltinType, PgValue},
+    sql_values::postgres::{BuiltinType, PgBpchar, PgValue, PgValueRef},
 };
 
 #[expect(dead_code, reason = "the comparisons read no callee and no unlisted column")]
@@ -161,7 +161,11 @@ fn a_prepared_comparison_answers_as_the_literals_evaluate() {
             let sql = format!("{left} {spelling} {right}");
             let comparison =
                 prepared((&left_type, left_collation), operator, (&right_type, right_collation));
-            let truth = comparison.apply(left_value.as_ref(), right_value.as_ref());
+            let (left_view, right_view) = (
+                left_value.as_ref().map(PgValueRef::from),
+                right_value.as_ref().map(PgValueRef::from),
+            );
+            let truth = comparison.apply(left_view.as_ref(), right_view.as_ref());
             assert_eq!(truth, evaluated(&sql, truth), "{sql}");
         }
     }
@@ -200,7 +204,7 @@ fn a_prepared_membership_answers_as_the_literals_evaluate() {
                 quantifier,
                 elements.iter().map(|(_, (_, _, element))| element.clone()),
             );
-            let truth = membership.apply(value_value.as_ref());
+            let truth = membership.apply(value_value.as_ref().map(PgValueRef::from).as_ref());
             assert_eq!(truth, evaluated(&sql, truth), "{sql}");
         }
     }
@@ -211,23 +215,29 @@ fn a_type_pair_postgresql_cannot_compare_is_refused() {
     let context = context();
     let integer = Type::Builtin(BuiltinType::Integer);
     let text = Type::Builtin(BuiltinType::Text);
-    let refused = PreparedComparison::new(
-        &integer,
-        TextRules::DEFAULT,
-        ComparisonOperator::Eq,
-        &text,
-        TextRules::DEFAULT,
-        &context,
-    );
-    assert_eq!(refused, None);
+    let json = Type::Builtin(BuiltinType::Json);
+    let jsonb = Type::Builtin(BuiltinType::Jsonb);
+    for (left, right) in
+        [(&integer, &text), (&json, &json), (&json, &jsonb), (&jsonb, &json), (&text, &json)]
+    {
+        for (_, operator) in OPERATORS {
+            let refused = PreparedComparison::new(
+                left,
+                TextRules::DEFAULT,
+                operator,
+                right,
+                TextRules::DEFAULT,
+                &context,
+            );
+            assert_eq!(refused, None, "{left:?} {operator:?} {right:?}");
+        }
+    }
 }
 
 #[test]
 fn char_values_compare_without_trailing_spaces() {
     let bpchar = Type::Builtin(BuiltinType::Bpchar(None));
-    let padded = |text: &str| {
-        PgValue::Bpchar(sqlparser_expr_eval::sql_values::postgres::PgBpchar::new(text.to_owned()))
-    };
+    let padded = |text| PgValueRef::Bpchar(PgBpchar::new(text));
     for (left, rules, operator, right, expected) in [
         ("ab  ", TextRules::DEFAULT, ComparisonOperator::Eq, "ab", Truth::True),
         ("ab  ", TextRules::DEFAULT, ComparisonOperator::Lt, "ab", Truth::False),

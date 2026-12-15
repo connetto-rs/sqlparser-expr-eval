@@ -27,7 +27,8 @@ pub(crate) enum PairRule<'catalog> {
     /// have no such operator.
     Open { raises: bool },
     /// Values of one built-in type compared by value, as `uuid`, the zoned
-    /// and zoneless times, `interval` and the equality of `jsonb` are.
+    /// and zoneless times, `interval`, `bytea` and the equality of `jsonb`
+    /// are.
     Ordered,
     /// Two `char(n)` values, compared as text without trailing spaces under
     /// the collation the two sides resolve to.
@@ -49,6 +50,9 @@ impl<'catalog> PairRule<'catalog> {
         right: &Evaluation<C::Type>,
         context: &'catalog C,
     ) -> Self {
+        if json(left, context) || json(right, context) {
+            return Self::Refused;
+        }
         let modelled =
             !left.scalar(context).is_unmodelled() && !right.scalar(context).is_unmodelled();
         let valid_op = ordered_truth(op, core::cmp::Ordering::Equal).is_some();
@@ -63,7 +67,9 @@ impl<'catalog> PairRule<'catalog> {
                 return Self::Open { raises: true };
             }
             return match left.ty().and_then(Type::builtin).map(BuiltinType::catalog_name) {
-                Some("uuid" | "timestamptz" | "time" | "timetz" | "interval") => Self::Ordered,
+                Some("uuid" | "timestamptz" | "time" | "timetz" | "interval" | "bytea") => {
+                    Self::Ordered
+                }
                 // `jsonb` orders its strings under the database collation, so
                 // only its equality compares by value.
                 Some("jsonb") if matches!(op, BinaryOperator::Eq | BinaryOperator::NotEq) => {
@@ -121,7 +127,9 @@ pub(super) fn comparison<C: Context>(
     }
     let modelled = !left.scalar(context).is_unmodelled() && !right.scalar(context).is_unmodelled();
     if left.is_always_null() || right.is_always_null() {
-        let refused = modelled && comparison_category(&left, &right, context).is_none();
+        let refused = (modelled && comparison_category(&left, &right, context).is_none())
+            || json(&left, context)
+            || json(&right, context);
         return Comparison::new(RowKinds::NONE, error || refused);
     }
     match PairRule::of(&left, op, &right, context) {
@@ -215,6 +223,11 @@ fn float8_values<C: Context>(
 /// Whether the set lists a `double precision` value.
 fn lists_float8(values: &Values) -> bool {
     matches!(values, Values::Listed(listed) if listed.iter().any(|value| matches!(value, PgValue::Float8(_))))
+}
+
+/// Whether `side` is a `json`, which PostgreSQL compares with no value.
+fn json<C: Context>(side: &Evaluation<C::Type>, context: &C) -> bool {
+    side.ty().is_some_and(|ty| matches!(ty.base(context).builtin(), Some(BuiltinType::Json)))
 }
 
 /// Whether both operands use the same ordered built-in type.
@@ -977,6 +990,25 @@ mod tests {
         let result = comparison(operand("a"), &BinaryOperator::Eq, operand("A"));
         assert!(result.rows.may_be_true());
         assert!(result.rows.may_be_false());
+    }
+
+    /// PostgreSQL has no operator between a `json` and any value, so the
+    /// comparison raises whatever the values, `NULL` included.
+    #[test]
+    fn a_json_comparison_raises() {
+        for condition in [
+            "j = j",
+            "j < j",
+            "j = b",
+            "b <> j",
+            "j IN (j)",
+            "CAST(NULL AS json) = CAST(NULL AS json)",
+            "CAST(NULL AS json) = j",
+        ] {
+            let result = read(typed_columns(), condition);
+            assert!(result.may_raise(), "{condition} raises");
+            assert!(!result.may_be_true() && !result.may_be_false(), "{condition} has no truth");
+        }
     }
 
     #[test]

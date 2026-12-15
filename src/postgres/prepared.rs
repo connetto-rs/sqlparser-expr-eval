@@ -3,7 +3,7 @@
 
 use alloc::{string::String, vec::Vec};
 
-use sql_values::postgres::{PgFloat8, PgValue};
+use sql_values::postgres::{PgFloat8, PgValue, PgValueRef};
 use sqlparser::ast::BinaryOperator;
 
 use super::comparison::PairRule;
@@ -220,7 +220,7 @@ impl PreparedComparison {
     /// for `NULL`. A value of another type than its side's gives
     /// [`Truth::Undecided`].
     #[must_use]
-    pub fn apply(&self, left: Option<&PgValue>, right: Option<&PgValue>) -> Truth {
+    pub fn apply(&self, left: Option<&PgValueRef<'_>>, right: Option<&PgValueRef<'_>>) -> Truth {
         let (left, right) = match (left, right) {
             (Some(left), Some(right)) => (left, right),
             _ if self.operator.strict() => return Truth::Null,
@@ -239,7 +239,7 @@ impl PreparedComparison {
     }
 
     /// The operator applied to two non-`NULL` values.
-    fn pair(&self, left: &PgValue, right: &PgValue) -> Truth {
+    fn pair(&self, left: &PgValueRef<'_>, right: &PgValueRef<'_>) -> Truth {
         let op = self.operator.binary();
         match &self.rule {
             Rule::Values => Truth::of(ordered_truth(&op, ValueOrder::Values.compare(left, right))),
@@ -268,25 +268,25 @@ impl PreparedComparison {
 }
 
 /// The text a value compares by, a `char(n)` without its trailing spaces.
-fn text(value: &PgValue) -> Option<&str> {
+fn text<'a>(value: &'a PgValueRef<'_>) -> Option<&'a str> {
     match value {
-        PgValue::Bpchar(bpchar) => Some(bpchar.as_text()),
-        PgValue::Text(text) => Some(text),
+        PgValueRef::Bpchar(bpchar) => Some(bpchar.as_text()),
+        PgValueRef::Text(text) => Some(text),
         _ => None,
     }
 }
 
 /// A number read as `double precision`, as PostgreSQL's implicit cast reads
 /// it, `None` for a value that is not a number.
-fn float8(value: &PgValue) -> Result<Option<PgFloat8>, ComparisonError> {
+fn float8(value: &PgValueRef<'_>) -> Result<Option<PgFloat8>, ComparisonError> {
     match value {
-        PgValue::Integer(integer) => Ok(Some(PgFloat8::from_integer(*integer))),
-        PgValue::Numeric(numeric) => {
+        PgValueRef::Integer(integer) => Ok(Some(PgFloat8::from_integer(*integer))),
+        PgValueRef::Numeric(numeric) => {
             PgFloat8::from_numeric(numeric)
                 .map(Some)
                 .map_err(|_| ComparisonError::NumericValueOutOfRange)
         }
-        PgValue::Float8(float) => Ok(Some(*float)),
+        PgValueRef::Float8(float) => Ok(Some(*float)),
         _ => Ok(None),
     }
 }
@@ -325,7 +325,7 @@ impl PreparedMembership {
     /// first element that settles the quantifier stops the comparison, so an
     /// error a later element would raise is never reached.
     #[must_use]
-    pub fn apply(&self, value: Option<&PgValue>) -> Truth {
+    pub fn apply(&self, value: Option<&PgValueRef<'_>>) -> Truth {
         let settles = match self.quantifier {
             Quantifier::Any => Truth::True,
             Quantifier::All => Truth::False,
@@ -340,6 +340,7 @@ impl PreparedMembership {
         }
         let mut null = false;
         for element in &self.elements {
+            let element = element.as_ref().map(PgValueRef::from);
             match self.comparison.apply(value, element.as_ref()) {
                 Truth::Null => null = true,
                 // An undecided element may settle the quantifier or raise
@@ -386,10 +387,29 @@ mod tests {
         .expect("numeric compares with double precision");
         let huge = PgValue::Numeric(PgNumeric::parse("1e400").expect("a numeric"));
         let one = PgValue::Float8(PgFloat8::from_integer(1));
+        let (huge, one) = (PgValueRef::from(&huge), PgValueRef::from(&one));
         let truth = comparison.apply(Some(&huge), Some(&one));
         assert_eq!(truth, Truth::Raises(ComparisonError::NumericValueOutOfRange));
         assert!(matches!(truth, Truth::Raises(error) if error.sqlstate() == "22003"));
         assert_eq!(comparison.apply(None, Some(&one)), Truth::Null);
+    }
+
+    /// The answers PostgreSQL 18 gives, `byteacmp` ordering bytes unsigned
+    /// and a prefix before the longer value.
+    #[test]
+    fn bytea_compares_bytewise_with_a_prefix_first() {
+        for (left, operator, right, expected) in [
+            (&[1][..], ComparisonOperator::Lt, &[1, 0][..], Truth::True),
+            (&[2], ComparisonOperator::Gt, &[1, 0], Truth::True),
+            (&[0xff], ComparisonOperator::Gt, &[0x7f], Truth::True),
+            (&[], ComparisonOperator::Lt, &[0], Truth::True),
+            (&[1, 2], ComparisonOperator::Eq, &[1, 2], Truth::True),
+            (&[1, 2], ComparisonOperator::IsDistinctFrom, &[1, 3], Truth::True),
+        ] {
+            let truth = prepared(BuiltinType::Bytea, operator)
+                .apply(Some(&PgValueRef::Bytea(left)), Some(&PgValueRef::Bytea(right)));
+            assert_eq!(truth, expected, "{left:?} {operator:?} {right:?}");
+        }
     }
 
     #[test]
@@ -424,22 +444,23 @@ mod tests {
 
     #[test]
     fn values_the_evaluator_cannot_order_stay_undecided() {
-        let reals = PgValue::Array(sql_values::postgres::PgArray::new(alloc::vec![None]));
+        let reals = sql_values::postgres::PgArray::new(alloc::vec![None]);
+        let reals = PgValueRef::Array(&reals);
         let comparison = prepared(BuiltinType::RealArray, ComparisonOperator::Eq);
         assert_eq!(comparison.apply(Some(&reals), Some(&reals)), Truth::Undecided);
         // A value of another type than its side's settles nothing.
-        let number = PgValue::Integer(1);
+        let number = PgValueRef::Integer(1);
         let text = prepared(BuiltinType::Text, ComparisonOperator::Eq);
         assert_eq!(text.apply(Some(&number), Some(&number)), Truth::Undecided);
         let float = prepared(BuiltinType::DoublePrecision, ComparisonOperator::Eq);
-        let word = PgValue::Text("one".into());
+        let word = PgValueRef::Text("one");
         assert_eq!(float.apply(Some(&word), Some(&word)), Truth::Undecided);
     }
 
     #[test]
     fn a_membership_stops_at_the_first_settling_element() {
         let comparison = prepared(BuiltinType::Integer, ComparisonOperator::Eq);
-        let one = PgValue::Integer(1);
+        let one = PgValueRef::Integer(1);
         let list = |elements: &[Option<i64>], quantifier| {
             PreparedMembership::new(
                 comparison.clone(),

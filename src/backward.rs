@@ -1389,9 +1389,9 @@ fn listed_union<D: EvalDialect, C: Context>(
 
 /// The members of an `IN` list or an `ANY`/`ALL` array, typed by their
 /// constants so each compares under its own type: integers as `bigint`,
-/// which holds every one, integers among `numeric`s as `numeric`s, `jsonb`
-/// and `uuid` as the unmodelled types a column of each reads as, and text
-/// untyped, as the literal a column reads under its own type.
+/// which holds every one, integers among `numeric`s as `numeric`s, `jsonb`,
+/// `uuid` and `bytea` as the unmodelled types a column of each reads as, and
+/// text untyped, as the literal a column reads under its own type.
 fn typed_members<H: Clone + Ord + Debug>(values: Values, null: bool) -> Evaluation<H> {
     let Values::Listed(listed) = values else {
         return Evaluation::new(None, null, false, values);
@@ -1406,6 +1406,7 @@ fn typed_members<H: Clone + Ord + Debug>(values: Values, null: bool) -> Evaluati
             PgValue::Timestamp(_) => Some(Type::Builtin(BuiltinType::Timestamp(None))),
             PgValue::Jsonb(_) => Some(Type::Builtin(BuiltinType::Jsonb)),
             PgValue::Uuid(_) => Some(Type::Builtin(BuiltinType::Uuid)),
+            PgValue::Bytea(_) => Some(Type::Builtin(BuiltinType::Bytea)),
             PgValue::Bpchar(_) => Some(Type::Builtin(BuiltinType::Bpchar(None))),
             PgValue::TimestampTz(_) => Some(Type::Builtin(BuiltinType::TimestampTz(None))),
             PgValue::Time(_) => Some(Type::Builtin(BuiltinType::Time(None))),

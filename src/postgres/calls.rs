@@ -483,7 +483,11 @@ pub(crate) fn extremum<C: Context>(
             .map(|evaluation| evaluation.constant().map(|datum| (datum, *evaluation)))
             .collect();
         constants?.into_iter().reduce(|best, candidate| {
-            if order.compare(candidate.0, best.0) == wanted { candidate } else { best }
+            if order.compare(&candidate.0.into(), &best.0.into()) == wanted {
+                candidate
+            } else {
+                best
+            }
         })
     });
     let evaluation = if let Some((datum, selected)) = best {
