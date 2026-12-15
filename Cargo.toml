@@ -32,6 +32,10 @@ name = "prepared"
 harness = false
 
 [[bench]]
+name = "prepared_column"
+harness = false
+
+[[bench]]
 name = "minimal"
 harness = false
 required-features = ["std"]
