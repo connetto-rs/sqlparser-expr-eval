@@ -133,7 +133,7 @@ enum Rule {
     Labels(Vec<String>),
     /// Texts compare under the resolved collation, a `char(n)` without its
     /// trailing spaces.
-    Text { rules: TextRules, padded: bool },
+    Text(TextRules),
     /// Numbers compare as `double precision`.
     Float8,
     /// The collations conflict, so every pair raises.
@@ -186,12 +186,12 @@ impl PreparedComparison {
                 if TextRules::conflicting(left_collation, right_collation) {
                     Rule::Raises(ComparisonError::IndeterminateCollation)
                 } else {
-                    Rule::Text { rules: rules().unwrap_or(TextRules::UNKNOWN), padded: true }
+                    Rule::Text(rules().unwrap_or(TextRules::UNKNOWN))
                 }
             }
             PairRule::Float8 => Rule::Float8,
             PairRule::Category(Category::Text(..)) => {
-                Rule::Text { rules: rules().unwrap_or(TextRules::UNKNOWN), padded: false }
+                Rule::Text(rules().unwrap_or(TextRules::UNKNOWN))
             }
             PairRule::Category(Category::Enum(labels)) => Rule::Labels(labels.to_vec()),
             // Text elements order under their collation, which decides only
@@ -217,7 +217,8 @@ impl PreparedComparison {
     }
 
     /// What PostgreSQL answers for `left` against `right`, `None` standing
-    /// for `NULL`. Each value is one of its prepared type.
+    /// for `NULL`. A value of another type than its side's gives
+    /// [`Truth::Undecided`].
     #[must_use]
     pub fn apply(&self, left: Option<&PgValue>, right: Option<&PgValue>) -> Truth {
         let (left, right) = match (left, right) {
@@ -245,8 +246,8 @@ impl PreparedComparison {
             Rule::Labels(labels) => {
                 Truth::of(ordered_truth(&op, ValueOrder::Labels(labels).compare(left, right)))
             }
-            Rule::Text { rules, padded } => {
-                match (text(left, *padded), text(right, *padded)) {
+            Rule::Text(rules) => {
+                match (text(left), text(right)) {
                     (Some(left), Some(right)) => Truth::of(text_truth(*rules, &op, left, right)),
                     _ => Truth::Undecided,
                 }
@@ -267,10 +268,10 @@ impl PreparedComparison {
 }
 
 /// The text a value compares by, a `char(n)` without its trailing spaces.
-fn text(value: &PgValue, padded: bool) -> Option<&str> {
+fn text(value: &PgValue) -> Option<&str> {
     match value {
-        PgValue::Bpchar(bpchar) if padded => Some(bpchar.as_text()),
-        PgValue::Text(text) if !padded => Some(text),
+        PgValue::Bpchar(bpchar) => Some(bpchar.as_text()),
+        PgValue::Text(text) => Some(text),
         _ => None,
     }
 }
@@ -385,11 +386,54 @@ mod tests {
         .expect("numeric compares with double precision");
         let huge = PgValue::Numeric(PgNumeric::parse("1e400").expect("a numeric"));
         let one = PgValue::Float8(PgFloat8::from_integer(1));
-        assert_eq!(
-            comparison.apply(Some(&huge), Some(&one)),
-            Truth::Raises(ComparisonError::NumericValueOutOfRange)
-        );
+        let truth = comparison.apply(Some(&huge), Some(&one));
+        assert_eq!(truth, Truth::Raises(ComparisonError::NumericValueOutOfRange));
+        assert!(matches!(truth, Truth::Raises(error) if error.sqlstate() == "22003"));
         assert_eq!(comparison.apply(None, Some(&one)), Truth::Null);
+    }
+
+    #[test]
+    fn the_strict_binary_operators_read_as_comparisons() {
+        for operator in [
+            ComparisonOperator::Eq,
+            ComparisonOperator::NotEq,
+            ComparisonOperator::Lt,
+            ComparisonOperator::LtEq,
+            ComparisonOperator::Gt,
+            ComparisonOperator::GtEq,
+        ] {
+            assert_eq!(ComparisonOperator::from_binary(&operator.binary()), Some(operator));
+        }
+        assert_eq!(ComparisonOperator::from_binary(&BinaryOperator::Plus), None);
+    }
+
+    #[test]
+    fn an_untyped_side_is_refused() {
+        let text = Type::Builtin(BuiltinType::Text);
+        let unknown = Type::Builtin(BuiltinType::Unknown);
+        let comparison = PreparedComparison::new(
+            &unknown,
+            TextRules::DEFAULT,
+            ComparisonOperator::Eq,
+            &text,
+            TextRules::DEFAULT,
+            &ColumnContext::new(),
+        );
+        assert_eq!(comparison, None);
+    }
+
+    #[test]
+    fn values_the_evaluator_cannot_order_stay_undecided() {
+        let reals = PgValue::Array(sql_values::postgres::PgArray::new(alloc::vec![None]));
+        let comparison = prepared(BuiltinType::RealArray, ComparisonOperator::Eq);
+        assert_eq!(comparison.apply(Some(&reals), Some(&reals)), Truth::Undecided);
+        // A value of another type than its side's settles nothing.
+        let number = PgValue::Integer(1);
+        let text = prepared(BuiltinType::Text, ComparisonOperator::Eq);
+        assert_eq!(text.apply(Some(&number), Some(&number)), Truth::Undecided);
+        let float = prepared(BuiltinType::DoublePrecision, ComparisonOperator::Eq);
+        let word = PgValue::Text("one".into());
+        assert_eq!(float.apply(Some(&word), Some(&word)), Truth::Undecided);
     }
 
     #[test]

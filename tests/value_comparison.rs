@@ -243,9 +243,8 @@ fn char_values_compare_without_trailing_spaces() {
         );
     }
     let conflicting = prepared((&bpchar, named(1)), ComparisonOperator::Eq, (&bpchar, named(2)));
-    assert_eq!(
-        conflicting.apply(Some(&padded("a")), Some(&padded("a"))),
-        Truth::Raises(sqlparser_expr_eval::ComparisonError::IndeterminateCollation)
-    );
+    let truth = conflicting.apply(Some(&padded("a")), Some(&padded("a")));
+    assert_eq!(truth, Truth::Raises(sqlparser_expr_eval::ComparisonError::IndeterminateCollation));
+    assert!(matches!(truth, Truth::Raises(error) if error.sqlstate() == "42P22"));
     assert_eq!(conflicting.apply(None, Some(&padded("a"))), Truth::Null);
 }

@@ -745,6 +745,13 @@ mod tests {
     }
 
     #[test]
+    fn a_non_comparison_operator_between_comparable_values_is_refused() {
+        let result = comparison(int(IntegerType::Integer), &BinaryOperator::Plus, numeric());
+        assert_eq!(result.rows, crate::RowKinds::NONE);
+        assert!(result.error);
+    }
+
+    #[test]
     fn an_always_null_side_raises_only_for_a_refused_pair() {
         let refused = read(ColumnContext::new(), "NULL::int = '5'::text");
         assert!(refused.may_raise());
