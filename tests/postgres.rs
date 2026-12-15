@@ -2043,6 +2043,42 @@ fn a_double_precision_builtin_of_a_column_raises_only_where_it_refuses_a_value()
 }
 
 #[test]
+fn sqrt_raises_only_on_a_negative_argument() {
+    let context = |returns: BuiltinType| {
+        Ctx::with_columns(vec![
+            ("i".into(), column(Type::Builtin(BuiltinType::Integer), false)),
+            ("r".into(), column(Type::Builtin(BuiltinType::Real), false)),
+            ("f".into(), column(Type::Builtin(BuiltinType::DoublePrecision), false)),
+            ("n".into(), column(Type::Builtin(BuiltinType::Numeric(None)), false)),
+        ])
+        .with_callee("sqrt", builtin_callee(Builtin::Sqrt, Type::Builtin(returns)))
+    };
+    let negative = Raises::Only(pg::INVALID_ARGUMENT_FOR_POWER_FUNCTION);
+    for sql in ["sqrt(i)", "sqrt(r)", "sqrt(f)"] {
+        assert_eq!(read(context(BuiltinType::DoublePrecision), sql).raises(), negative, "{sql}");
+    }
+    let numeric = || context(BuiltinType::Numeric(None));
+    assert_eq!(read(numeric(), "sqrt(n)").raises(), negative);
+    let nonnegative = restrict(numeric(), "n >= 0", Outcomes::TRUE);
+    let evaluation = evaluate(
+        &parse("sqrt(n)"),
+        &PostgreSqlDialect {},
+        &PostgreSqlOptions::default(),
+        &mut numeric(),
+        &nonnegative,
+    )
+    .expect("the context resolves");
+    assert_eq!(evaluation.raises(), Raises::Never);
+    // An untyped literal is read through the numeric input, which may refuse
+    // it.
+    assert_eq!(read(numeric(), "sqrt('4')").raises(), Raises::Any);
+    assert_eq!(read(numeric(), "sqrt(CAST(4 AS NUMERIC))").raises(), Raises::Never);
+    let refused = read(numeric(), "sqrt(CAST(-1 AS NUMERIC))");
+    assert!(refused.always_raises());
+    assert_eq!(refused.raises(), negative);
+}
+
+#[test]
 fn a_real_column_compares_raising_only_past_the_double_precision_range() {
     assert!(!read(measured(), "weight < 2").may_raise());
     // PostgreSQL 18.7 refuses `1e400` as it reads it as `double precision`.
