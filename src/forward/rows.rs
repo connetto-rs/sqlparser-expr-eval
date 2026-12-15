@@ -3,22 +3,23 @@
 
 use sql_values::postgres::BuiltinType;
 use sqlparser::ast::{BinaryOperator, Expr};
+use sqlstate::pg;
 
 use super::{State, fold, forward, functions, resolved};
-use crate::{Context, EvalDialect, Evaluation, Outcomes, Type, support};
+use crate::{Context, EvalDialect, Evaluation, Outcomes, Raises, Type, support};
 
 /// The field readings of a row comparison combined under `AND` or `OR`.
 struct Chain {
     and: bool,
     outcomes: Outcomes,
-    error: bool,
+    raises: Raises,
     deciding: bool,
 }
 
 impl Chain {
     fn new(and: bool) -> Self {
         let outcomes = if and { Outcomes::TRUE } else { Outcomes::FALSE };
-        Self { and, outcomes, error: false, deciding: false }
+        Self { and, outcomes, raises: Raises::Never, deciding: false }
     }
 
     fn push<Handle: Clone + Ord + core::fmt::Debug>(&mut self, field: &Evaluation<Handle>) {
@@ -26,7 +27,7 @@ impl Chain {
         let combine = if self.and { support::and_outcomes_set } else { support::or_outcomes_set };
         self.outcomes = combine(self.outcomes, outcomes);
         self.deciding |= if self.and { outcomes.falsity } else { outcomes.truth };
-        self.error |= field.may_raise();
+        self.raises |= field.raises();
     }
 
     /// The combined reading, where a field that decides the chain may run
@@ -34,7 +35,7 @@ impl Chain {
     fn finish<Handle: Clone + Ord + core::fmt::Debug>(self) -> Evaluation<Handle> {
         let decided = if self.and { Outcomes::FALSE } else { Outcomes::TRUE };
         let outcomes = if self.deciding { self.outcomes.union(decided) } else { self.outcomes };
-        Evaluation::condition(outcomes, self.error)
+        Evaluation::condition(outcomes, self.raises)
     }
 }
 
@@ -47,7 +48,10 @@ pub(super) fn comparison<D: EvalDialect, C: Context>(
     right: &[&Expr],
 ) -> Result<Evaluation<C::Type>, C::Error> {
     if left.len() != right.len() {
-        return Ok(Evaluation::raising(Type::Builtin(BuiltinType::Boolean)));
+        return Ok(Evaluation::raising(
+            Type::Builtin(BuiltinType::Boolean),
+            Some(pg::SYNTAX_ERROR),
+        ));
     }
     let mut chain = Chain::new(*op == BinaryOperator::Eq);
     for (left, right) in left.iter().zip(right) {
@@ -66,7 +70,10 @@ pub(super) fn resolved<D: EvalDialect, C: Context>(
     right: &[&Expr],
 ) -> Result<Option<Evaluation<C::Type>>, C::Error> {
     if left.len() != right.len() {
-        return Ok(Some(Evaluation::raising(Type::Builtin(BuiltinType::Boolean))));
+        return Ok(Some(Evaluation::raising(
+            Type::Builtin(BuiltinType::Boolean),
+            Some(pg::SYNTAX_ERROR),
+        )));
     }
     let Some(comparisons) = state.context.row_coercions(occurrence)? else {
         return resolved::unresolved_operands(state, left.iter().chain(right).copied());
@@ -98,7 +105,10 @@ pub(super) fn distinct<D: EvalDialect, C: Context>(
     negated: bool,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     if left.len() != right.len() {
-        return Ok(Evaluation::raising(Type::Builtin(BuiltinType::Boolean)));
+        return Ok(Evaluation::raising(
+            Type::Builtin(BuiltinType::Boolean),
+            Some(pg::SYNTAX_ERROR),
+        ));
     }
     let mut chain = Chain::new(false);
     for (left, right) in left.iter().zip(right) {
@@ -106,7 +116,7 @@ pub(super) fn distinct<D: EvalDialect, C: Context>(
     }
     let distinct = chain.finish();
     Ok(if negated {
-        Evaluation::condition(support::not_outcomes(distinct.outcomes()), distinct.may_raise())
+        Evaluation::condition(support::not_outcomes(distinct.outcomes()), distinct.raises())
     } else {
         distinct
     })
@@ -117,6 +127,7 @@ mod tests {
     use sql_values::postgres::BuiltinType;
 
     use crate::{
+        Raises,
         domain::{Evaluation, Outcomes},
         scalar::Type,
         test_context::{ColumnContext, read},
@@ -129,7 +140,7 @@ mod tests {
                 name,
                 Evaluation::unknown(Type::Builtin(BuiltinType::Integer))
                     .with_null(false)
-                    .with_error(false),
+                    .with_raises(Raises::Never),
             )
         })
     }

@@ -8,7 +8,7 @@ use sqlparser::{
 };
 use sqlparser_expr_eval::{
     CallCoercions, CallResolution, Callee, Coercion, CoercionStep, Context, Evaluation, Guarantees,
-    OperatorCoercions, Outcomes, PostgreSqlOptions, Resolved, TextRules, Type, Volatility,
+    OperatorCoercions, Outcomes, PostgreSqlOptions, Raises, Resolved, TextRules, Type, Volatility,
     coercion_volatility, evaluate, implied,
     sql_values::postgres::{BuiltinType, PgValue},
 };
@@ -35,7 +35,7 @@ impl Context for PartialCatalog {
             Some(Resolved {
                 reference: identifier.value.clone(),
                 evaluation: Evaluation::unknown(Type::Builtin(BuiltinType::Boolean))
-                    .with_error(false),
+                    .with_raises(Raises::Never),
             })
         } else {
             None
@@ -197,7 +197,7 @@ impl Context for UntypedCast {
 
     fn expression(&mut self, expression: &Expr) -> Result<Option<Evaluation<u32>>, Infallible> {
         Ok(matches!(expression, Expr::Cast { .. })
-            .then(|| Evaluation::unknown(None).with_error(false)))
+            .then(|| Evaluation::unknown(None).with_raises(Raises::Never)))
     }
 }
 

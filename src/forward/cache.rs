@@ -65,6 +65,7 @@ impl<Reference: Clone + Ord, Handle: Clone + Ord + Debug> ReadCache<Reference, H
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Raises;
 
     #[test]
     fn cache_keys_include_guarantees_budget_depth_and_collection() {
@@ -121,7 +122,7 @@ mod tests {
             1,
             Reading {
                 guarantees: Guarantees::new(),
-                evaluation: Evaluation::condition(crate::Outcomes::TRUE, false),
+                evaluation: Evaluation::condition(crate::Outcomes::TRUE, Raises::Never),
                 budget: 0,
                 spent: 0,
                 depth: 0,

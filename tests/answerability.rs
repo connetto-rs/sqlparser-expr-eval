@@ -11,7 +11,7 @@ use sqlparser::{
 };
 use sqlparser_expr_eval::{
     Answerability, Builtin, Callee, CalleeKind, Context, EvalDialect, Evaluation, Guarantees,
-    NullInput, NullResult, PostgreSqlOptions, Resolved, Type, Unlisted, Values, Volatility,
+    NullInput, NullResult, PostgreSqlOptions, Raises, Resolved, Type, Unlisted, Values, Volatility,
     answerability, evaluate,
     sql_values::postgres::{BuiltinType, PgArray, PgNumeric, PgValue},
 };
@@ -53,7 +53,7 @@ impl Context for Rule {
         };
         let ty = Type::Builtin(ty);
         let evaluation = match &self.binding {
-            None => Evaluation::new(ty, nullable, false, Values::Unlisted(Unlisted::any())),
+            None => Evaluation::new(ty, nullable, Raises::Never, Values::Unlisted(Unlisted::any())),
             Some(binding) => {
                 match binding.iter().find(|(bound, _)| *bound == name) {
                     Some((_, Some(value))) => Evaluation::known(value.clone(), ty),
@@ -117,8 +117,9 @@ impl Context for Rule {
             Some(Evaluation::known(PgValue::Numeric(PgNumeric::from(1)), numeric))
         } else {
             // An opaque body reads without values as any number.
-            (callee.token == OPAQUE)
-                .then(|| Evaluation::new(numeric, false, false, Values::Unlisted(Unlisted::any())))
+            (callee.token == OPAQUE).then(|| {
+                Evaluation::new(numeric, false, Raises::Never, Values::Unlisted(Unlisted::any()))
+            })
         })
     }
 }

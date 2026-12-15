@@ -6,6 +6,7 @@ use sqlparser_expr_eval::{
     Collation, ComparisonOperator, Evaluation, Guarantees, PostgreSqlOptions, PreparedComparison,
     PreparedMembership, Quantifier, TextRules, Truth, Type, evaluate,
     sql_values::postgres::{BuiltinType, PgBpchar, PgValue, PgValueRef},
+    sqlstate::pg,
 };
 
 #[expect(dead_code, reason = "the comparisons read no callee and no unlisted column")]
@@ -315,6 +316,8 @@ fn char_values_compare_without_trailing_spaces() {
     let conflicting = prepared((&bpchar, named(1)), ComparisonOperator::Eq, (&bpchar, named(2)));
     let truth = conflicting.apply(Some(&padded("a")), Some(&padded("a")));
     assert_eq!(truth, Truth::Raises(sqlparser_expr_eval::ComparisonError::IndeterminateCollation));
-    assert!(matches!(truth, Truth::Raises(error) if error.sqlstate() == "42P22"));
+    assert!(
+        matches!(truth, Truth::Raises(error) if error.sqlstate() == pg::INDETERMINATE_COLLATION)
+    );
     assert_eq!(conflicting.apply(None, Some(&padded("a"))), Truth::Null);
 }

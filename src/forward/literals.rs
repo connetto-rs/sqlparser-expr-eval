@@ -13,6 +13,7 @@ use super::{
     },
     State, forward,
 };
+use crate::Raises;
 
 /// The forward evaluation of a literal, typed the way PostgreSQL types it.
 pub(super) fn value<H: Clone + Ord + core::fmt::Debug>(value: &ValueWithSpan) -> Evaluation<H> {
@@ -53,7 +54,7 @@ pub(super) fn interval<H: Clone + Ord + core::fmt::Debug>(
 ) -> Evaluation<H> {
     let Some(BuiltinType::Interval(modifier)) = crate::data_type::interval_literal_type(interval)
     else {
-        return Evaluation::raising(None);
+        return Evaluation::raising(None, None);
     };
     let ty = Type::Builtin(BuiltinType::Interval(modifier));
     let Expr::Value(value) = interval.value.as_ref() else {
@@ -66,7 +67,7 @@ pub(super) fn interval<H: Clone + Ord + core::fmt::Debug>(
     };
     match sql_values::postgres::parse_interval_typmod(text, modifier) {
         Ok(value) => Evaluation::known(PgValue::Interval(value), ty),
-        Err(_) => Evaluation::raising(ty),
+        Err(_) => Evaluation::raising(ty, None),
     }
 }
 
@@ -96,7 +97,7 @@ pub(super) fn typed_string<C: Context>(
                 evaluation
             }
         }
-        Cast::Raises => Evaluation::raising(ty),
+        Cast::Raises(sqlstate) => Evaluation::raising(ty, Some(sqlstate)),
         Cast::Null | Cast::Unknown => Evaluation::unknown(ty),
     }
 }
@@ -128,7 +129,16 @@ pub(super) fn cast<D: EvalDialect, C: Context>(
         record_identity(state, occurrence, expr, &source, data_type);
         if source.always_raises() {
             state.volatility = crate::Volatility::Volatile;
-            return Ok(Evaluation::raising(state.context.data_type(data_type)));
+            let ty = state.context.data_type(data_type);
+            // PostgreSQL refuses a missing cast before it runs the source.
+            let castable = match source.ty() {
+                Some(source_type) => {
+                    state.context.explicit_cast(occurrence, source_type)?.is_some()
+                }
+                None => false,
+            };
+            let sqlstate = source.raises().sqlstate().filter(|_| castable);
+            return Ok(Evaluation::raising(ty, sqlstate));
         }
         let unknown = Type::Builtin(BuiltinType::Unknown);
         let source_type = match source.ty() {
@@ -227,9 +237,10 @@ pub(super) fn checked<C: Context>(
     if !context.cast_checks(handle)? {
         return Ok(converted.with_type(identity));
     }
-    let raises = converted.may_raise();
+    let raises = converted.raises();
     let checked = context.checked_cast(handle, converted)?.with_type(identity);
-    Ok(if raises { checked.with_error(true) } else { checked })
+    let raises = raises | checked.raises();
+    Ok(checked.with_raises(raises))
 }
 
 /// Whether `node` is a cast or a typed literal whose type checks the
@@ -284,7 +295,7 @@ pub(super) fn collate<D: EvalDialect, C: Context>(
     Ok(if operand.collatable(state.context) {
         operand.with_collation(rules)
     } else {
-        operand.with_error(true)
+        operand.with_raises(Raises::Any)
     })
 }
 

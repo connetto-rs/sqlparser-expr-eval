@@ -10,8 +10,8 @@ use sqlparser::{
 };
 use sqlparser_expr_eval::{
     Callee, Coercion, CoercionStep, CommonType, CommonTypeKind, Context, Evaluation,
-    EvaluationSettings, ExpressionFacts, Guarantees, PostgreSqlOptions, Resolved, Type, Volatility,
-    builtin_type, evaluate_with_facts, sql_values::postgres::BuiltinType,
+    EvaluationSettings, ExpressionFacts, Guarantees, PostgreSqlOptions, Raises, Resolved, Type,
+    Volatility, builtin_type, evaluate_with_facts, sql_values::postgres::BuiltinType,
 };
 
 /// The domain `d` over `text[]`.
@@ -41,7 +41,7 @@ impl Context for Catalog {
                 Resolved {
                     reference: 1,
                     evaluation: Evaluation::unknown(Type::Builtin(BuiltinType::Integer))
-                        .with_error(false),
+                        .with_raises(Raises::Never),
                 }
             },
         ))

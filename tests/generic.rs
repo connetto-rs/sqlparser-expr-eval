@@ -7,7 +7,7 @@ use alloc::collections::BTreeSet;
 
 use sqlparser_expr_eval::{
     Builtin, Callee, CalleeKind, Collation, Evaluation, Guarantees, NullInput, NullResult,
-    Outcomes, TextRules, Type, Unlisted, Values, Volatility, evaluate, implied,
+    Outcomes, Raises, TextRules, Type, Unlisted, Values, Volatility, evaluate, implied,
     sql_values::postgres::{BuiltinType, PgValue},
     syntax,
 };
@@ -204,7 +204,7 @@ fn an_all_over_a_null_member_reads_null_when_it_equals_the_rest() {
         Evaluation::new(
             Type::Builtin(BuiltinType::Integer),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([PgValue::Integer(value)])),
         )
     };
@@ -221,7 +221,7 @@ fn an_any_over_a_null_member_reads_null_when_it_is_apart() {
         Evaluation::new(
             Type::Builtin(BuiltinType::Integer),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([PgValue::Integer(value)])),
         )
     };
@@ -254,8 +254,8 @@ fn a_try_cast_may_be_null() {
 /// The strings `check` lists for the untyped `x` compared under `rules`, `None`
 /// when unlisted.
 fn untyped_listed(rules: TextRules, check: &str) -> Option<BTreeSet<PgValue>> {
-    let x =
-        Evaluation::new(None, true, false, Values::Unlisted(Unlisted::any())).with_collation(rules);
+    let x = Evaluation::new(None, true, Raises::Never, Values::Unlisted(Unlisted::any()))
+        .with_collation(rules);
     let guarantees = imply(Ctx::with_columns(vec![("x".into(), x)]), check, Outcomes::NOT_FALSE);
     let Values::Listed(listed) = guarantees.reference(&"x".to_owned())?.values() else {
         return None;

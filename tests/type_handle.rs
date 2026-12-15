@@ -10,7 +10,8 @@ use sqlparser::{
     parser::Parser,
 };
 use sqlparser_expr_eval::{
-    Callee, Context, Evaluation, Guarantees, PostgreSqlOptions, Resolved, Type, evaluate,
+    Callee, Context, Evaluation, Guarantees, PostgreSqlOptions, Raises, Resolved, Type, evaluate,
+    sqlstate::pg,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -72,9 +73,12 @@ impl Context for Catalog {
         Ok(match converted.constant() {
             Some(PgValue::Integer(value)) if *value > 0 => converted,
             Some(PgValue::Integer(_)) => {
-                Evaluation::raising(Type::Catalog(Handle::PositiveInteger))
+                Evaluation::raising(
+                    Type::Catalog(Handle::PositiveInteger),
+                    Some(pg::CHECK_VIOLATION),
+                )
             }
-            _ => converted.with_error(true),
+            _ => converted.with_raises(Raises::Any),
         })
     }
 }

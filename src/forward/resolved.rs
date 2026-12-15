@@ -10,7 +10,7 @@ use sqlparser::ast::{
 use super::{State, fold, forward, functions};
 use crate::{
     CallArgument, Coercion, Context, EvalDialect, Evaluation, MembershipElement, OperatorCoercions,
-    Outcomes, Type, Unlisted, Values, coerce,
+    Outcomes, Raises, Type, Unlisted, Values, coerce,
 };
 
 /// The result of a call or an operator the catalog does not resolve, of
@@ -23,7 +23,7 @@ pub(super) fn unresolved_operands<'expression, D: EvalDialect, C: Context>(
     for expression in operands {
         let value = forward(state, expression)?;
         if value.always_raises() {
-            return Ok(Some(Evaluation::raising(None)));
+            return Ok(Some(Evaluation::raising(None, None)));
         }
         values.push(value);
     }
@@ -66,11 +66,11 @@ fn common_call<D: EvalDialect, C: Context>(
         return unresolved_operands(state, inputs.iter().copied().take(count));
     };
     if matches!(kind, crate::CommonTypeKind::Greatest | crate::CommonTypeKind::Least) {
-        let raises = values.iter().any(Evaluation::may_raise)
-            || values.windows(2).any(|pair| {
+        let raises = values.iter().map(Evaluation::raises).collect::<Raises>()
+            | Raises::Any.when(values.windows(2).any(|pair| {
                 pair[0].scalar(state.context).is_text()
                     && pair[0].collation() != pair[1].collation()
-            });
+            }));
         return Ok(Some(crate::postgres::extremum(
             kind == crate::CommonTypeKind::Least,
             &values,
@@ -82,9 +82,9 @@ fn common_call<D: EvalDialect, C: Context>(
     let collation = Evaluation::derived_collation(&values, state.context);
     let mut result = Evaluation::impossible(target.clone());
     let mut reachable = true;
-    let mut raises = false;
+    let mut raises = Raises::Never;
     for value in values {
-        raises |= value.may_raise();
+        raises |= value.raises();
         if reachable {
             reachable = value.may_be_null();
             result = result.join(&value.with_null(false));
@@ -94,7 +94,7 @@ fn common_call<D: EvalDialect, C: Context>(
         result
             .with_type(target)
             .with_null(reachable)
-            .with_error(raises)
+            .with_raises(raises)
             .with_derived_collation(collation, state.context),
     ))
 }
@@ -132,7 +132,7 @@ fn nullif<D: EvalDialect, C: Context>(
         value = value.with_null(true);
     }
     Ok(Some(
-        value.with_error(comparison.may_raise()).with_derived_collation(collation, state.context),
+        value.with_raises(comparison.raises()).with_derived_collation(collation, state.context),
     ))
 }
 
@@ -336,7 +336,7 @@ pub(super) fn evaluate<D: EvalDialect, C: Context>(
             } else {
                 crate::support::and_outcomes(low.outcomes(), high.outcomes())
             };
-            Ok(Some(Evaluation::condition(outcomes, low.may_raise() || high.may_raise())))
+            Ok(Some(Evaluation::condition(outcomes, low.raises() | high.raises())))
         }
         Expr::In { expr, target: InTarget::List(list), negated, .. } => {
             membership(state, expression, expr, list, *negated)
@@ -352,7 +352,7 @@ pub(super) fn evaluate<D: EvalDialect, C: Context>(
             Ok(Some(if *negated {
                 Evaluation::condition(
                     crate::support::not_outcomes(result.outcomes()),
-                    result.may_raise(),
+                    result.raises(),
                 )
             } else {
                 result
@@ -445,7 +445,7 @@ fn operator_values<D: EvalDialect, C: Context>(
                     .map(|value| value.with_type(description.returns));
                 }
                 let comparison = fold::comparison_evals(state, left, &builtin, right);
-                Evaluation::condition(comparison.outcomes(), comparison.error)
+                Evaluation::condition(comparison.outcomes(), comparison.raises)
             }
             BinaryOperator::Plus
             | BinaryOperator::Minus
@@ -467,7 +467,7 @@ fn operator_values<D: EvalDialect, C: Context>(
                     None => false,
                 };
                 if nulled {
-                    Evaluation::null(None).with_error(left.may_raise() || right.may_raise())
+                    Evaluation::null(None).with_raises(left.raises() | right.raises())
                 } else {
                     state
                         .dialect
@@ -550,7 +550,7 @@ fn conditional<D: EvalDialect, C: Context>(
     let collation = Evaluation::derived_collation(&results, state.context);
     let mut result = Evaluation::impossible(target.clone());
     let mut reachable = true;
-    let mut raises = false;
+    let mut raises = Raises::Never;
     for (position, (branch, value)) in
         conditions.iter().zip(results.iter().skip(offset)).enumerate()
     {
@@ -567,14 +567,14 @@ fn conditional<D: EvalDialect, C: Context>(
             }
             None => crate::support::as_condition(condition, state.context),
         };
-        raises |= condition.may_raise() || value.may_raise();
+        raises |= condition.raises() | value.raises();
         if reachable && condition.may_be_true() {
             result = result.join(value);
         }
         reachable &= condition.may_be_false() || condition.may_be_null();
     }
     if let Some(default) = results.first().filter(|_| default.is_some()) {
-        raises |= default.may_raise();
+        raises |= default.raises();
         if reachable {
             result = result.join(default);
         }
@@ -584,7 +584,7 @@ fn conditional<D: EvalDialect, C: Context>(
     Ok(Some(
         result
             .with_type(target)
-            .with_error(raises)
+            .with_raises(raises)
             .with_derived_collation(collation, state.context),
     ))
 }
@@ -643,12 +643,12 @@ fn quantified<D: EvalDialect, C: Context>(
                 return Ok(Some(Evaluation::unknown(None)));
             }
             let mut elements = Vec::with_capacity(array.elem.len());
-            let mut raises = false;
+            let mut raises = Raises::Never;
             let mut element_type = None;
             for (expression, conversion) in array.elem.iter().zip(conversions) {
                 let value = forward(state, expression)?;
                 let value = operand(state.context, value, conversion.as_ref())?;
-                raises |= value.may_raise();
+                raises |= value.raises();
                 element_type = value.ty().cloned();
                 if value.is_always_null() {
                     elements.push(None);
@@ -663,7 +663,7 @@ fn quantified<D: EvalDialect, C: Context>(
                 sql_values::postgres::PgValue::Array(sql_values::postgres::PgArray::new(elements)),
                 array_type,
             )
-            .with_error(raises)
+            .with_raises(raises)
         }
     };
     let right = operand(state.context, right, array.as_ref())?;
@@ -722,12 +722,17 @@ fn pattern_match<D: EvalDialect, C: Context>(
     if let Some(function) = description.function {
         return Ok(Some(function_value(state.context, &function, &values)?));
     }
-    let raises = values.iter().any(Evaluation::may_raise);
+    let raises = values.iter().map(Evaluation::raises).collect();
     if values.iter().any(Evaluation::is_always_null) {
-        return Ok(Some(Evaluation::null(description.returns).with_error(raises)));
+        return Ok(Some(Evaluation::null(description.returns).with_raises(raises)));
     }
     let null = values.iter().any(Evaluation::may_be_null);
-    Ok(Some(Evaluation::new(description.returns, null, true, Values::Unlisted(Unlisted::any()))))
+    Ok(Some(Evaluation::new(
+        description.returns,
+        null,
+        Raises::Any,
+        Values::Unlisted(Unlisted::any()),
+    )))
 }
 
 fn compare_array<D: EvalDialect, C: Context>(
@@ -739,16 +744,17 @@ fn compare_array<D: EvalDialect, C: Context>(
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let element_type = right.ty().and_then(|identity| identity.element(state.context));
     let mut outcomes = if right.may_be_null() { Outcomes::NULL } else { Outcomes::NONE };
-    let mut raises = left.may_raise() || right.may_raise();
+    let mut raises = left.raises() | right.raises();
     let Values::Listed(arrays) = right.values() else {
-        let element =
-            Evaluation::unknown(element_type).with_error(false).with_collation(right.collation());
+        let element = Evaluation::unknown(element_type)
+            .with_raises(Raises::Never)
+            .with_collation(right.collation());
         let compared = operator(state, comparison, left.clone(), element, None)?;
         // Over several elements the quantifier takes an outcome one of them
         // takes, and over none it takes `false` for `ANY` and `true` for `ALL`.
         let empty = if any { Outcomes::FALSE } else { Outcomes::TRUE };
         let outcomes = outcomes.union(empty).union(compared.outcomes());
-        return Ok(Evaluation::condition(outcomes, raises || compared.may_raise()));
+        return Ok(Evaluation::condition(outcomes, raises | compared.raises()));
     };
     let left = operand(state.context, left.clone(), comparison.left.as_ref())?;
     for value in arrays {
@@ -763,7 +769,7 @@ fn compare_array<D: EvalDialect, C: Context>(
             };
             let value = operand(state.context, value, comparison.right.as_ref())?;
             let compared = operator_values(state, comparison, left.clone(), value, None)?;
-            raises |= compared.may_raise();
+            raises |= compared.raises();
             reading = if any {
                 crate::support::or_outcomes(reading, compared.outcomes())
             } else {
@@ -790,7 +796,7 @@ fn membership<D: EvalDialect, C: Context>(
     }
     let value = forward(state, tested)?;
     let mut outcomes = if negated { Outcomes::TRUE } else { Outcomes::FALSE };
-    let mut raises = value.may_raise();
+    let mut raises = value.raises();
     let mut array_values = Vec::new();
     for (expression, member) in list.iter().zip(&resolution.elements) {
         let member_value = forward(state, expression)?;
@@ -803,7 +809,7 @@ fn membership<D: EvalDialect, C: Context>(
                     member_value,
                     Some((tested, expression)),
                 )?;
-                raises |= compared.may_raise();
+                raises |= compared.raises();
                 outcomes = if negated {
                     crate::support::and_outcomes(outcomes, compared.outcomes())
                 } else {
@@ -823,7 +829,7 @@ fn membership<D: EvalDialect, C: Context>(
         let constructed = construct_array(&array_values, array_type);
         let converted = operand(state.context, constructed, array.array.as_ref())?;
         let compared = compare_array(state, &array.comparison, &value, &converted, !negated)?;
-        raises |= compared.may_raise();
+        raises |= compared.raises();
         outcomes = if negated {
             crate::support::and_outcomes(outcomes, compared.outcomes())
         } else {
@@ -839,23 +845,23 @@ fn construct_array<Handle: Clone + Ord + core::fmt::Debug>(
     values: &[Evaluation<Handle>],
     target: Option<Type<Handle>>,
 ) -> Evaluation<Handle> {
-    let raises = values.iter().any(Evaluation::may_raise);
+    let raises: Raises = values.iter().map(Evaluation::raises).collect();
     let mut elements = Vec::with_capacity(values.len());
     for value in values {
         if value.always_raises() {
-            return Evaluation::raising(target);
+            return Evaluation::raising(target, raises.sqlstate());
         }
         if value.is_always_null() {
             elements.push(None);
         } else if let Some(value) = value.constant() {
             elements.push(Some(value.clone()));
         } else {
-            return Evaluation::unknown(target).with_null(false).with_error(raises);
+            return Evaluation::unknown(target).with_null(false).with_raises(raises);
         }
     }
     Evaluation::known(
         sql_values::postgres::PgValue::Array(sql_values::postgres::PgArray::new(elements)),
         target,
     )
-    .with_error(raises)
+    .with_raises(raises)
 }

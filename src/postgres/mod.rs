@@ -122,8 +122,12 @@ impl EvalDialect for PostgreSqlDialect {
         }
         known.then(|| {
             let null = left.may_be_null() || right.may_be_null();
-            let error = left.may_raise() || right.may_raise();
-            Evaluation::new(Type::Builtin(BuiltinType::Text), null, error, Values::Listed(out))
+            Evaluation::new(
+                Type::Builtin(BuiltinType::Text),
+                null,
+                left.raises() | right.raises(),
+                Values::Listed(out),
+            )
         })
     }
 
@@ -183,8 +187,8 @@ impl EvalDialect for PostgreSqlDialect {
     ) -> Option<Evaluation<C::Type>> {
         let _ = options;
         calls::value_function(name, arguments, context).or_else(|| {
-            let error = arguments.iter().any(Evaluation::may_raise);
-            calls::name_recognised(name, arguments, error, context)
+            let raises = arguments.iter().map(Evaluation::raises).collect();
+            calls::name_recognised(name, arguments, raises, context)
         })
     }
 
@@ -464,7 +468,7 @@ mod tests {
 
     use super::PostgreSqlOptions;
     use crate::{
-        Type,
+        Raises, Type,
         domain::{Evaluation, Outcomes, Unlisted, Values},
         evaluate, implied,
         test_context::{ColumnContext, parse},
@@ -475,7 +479,7 @@ mod tests {
         Evaluation::new(
             Type::Builtin(BuiltinType::Text),
             true,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         )
     }

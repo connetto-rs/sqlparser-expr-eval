@@ -11,8 +11,8 @@ use sqlparser::{
 };
 use sqlparser_expr_eval::{
     Callee, Coercion, CoercionStep, CommonType, CommonTypeKind, Context, Evaluation, Guarantees,
-    OperatorCoercions, OperatorDescription, Outcomes, PostgreSqlOptions, Resolved, Subject, Type,
-    implied, implied_comparison,
+    OperatorCoercions, OperatorDescription, Outcomes, PostgreSqlOptions, Raises, Resolved, Subject,
+    Type, implied, implied_comparison,
     sql_values::postgres::{BuiltinType, PgValue},
 };
 
@@ -86,7 +86,7 @@ impl Context for Grants {
                 reference: identifier.value.clone(),
                 evaluation: Evaluation::unknown(Type::Builtin(BuiltinType::Text))
                     .with_null(false)
-                    .with_error(false),
+                    .with_raises(Raises::Never),
             }
         }))
     }

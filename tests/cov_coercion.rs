@@ -9,8 +9,8 @@ use sqlparser::{
 };
 use sqlparser_expr_eval::{
     Callee, CalleeKind, CastDescription, CastFunctionArity, Coercion, CoercionStep, Context,
-    Evaluation, Guarantees, NullInput, NullResult, PostgreSqlOptions, Resolved, Type, Values,
-    Volatility, coerce, evaluate,
+    Evaluation, Guarantees, NullInput, NullResult, PostgreSqlOptions, Raises, Resolved, Type,
+    Values, Volatility, coerce, evaluate,
 };
 
 #[derive(Default)]
@@ -217,7 +217,7 @@ fn literal_conversion_tracks_failure_and_unknown_output() {
     for source in [BuiltinType::Text, BuiltinType::Unknown] {
         let target = Type::Builtin(BuiltinType::Varchar(None));
         let result = convert(
-            Evaluation::unknown(Type::Builtin(source)).with_error(false),
+            Evaluation::unknown(Type::Builtin(source)).with_raises(Raises::Never),
             target.clone(),
             CoercionStep::LiteralInput { type_name: target.clone() },
         );

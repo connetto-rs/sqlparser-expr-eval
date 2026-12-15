@@ -48,7 +48,8 @@ impl Context for Catalog {
                 } else if identifier.value == "two" {
                     Evaluation::known(PgValue::Integer(2), Type::Builtin(BuiltinType::Integer))
                 } else {
-                    Evaluation::unknown(Type::Builtin(BuiltinType::Integer)).with_error(false)
+                    Evaluation::unknown(Type::Builtin(BuiltinType::Integer))
+                        .with_raises(Raises::Never)
                 },
             })
         } else {
@@ -65,7 +66,7 @@ impl Context for Catalog {
     fn expression(&mut self, expression: &Expr) -> Result<Option<Evaluation<u32>>, Infallible> {
         Ok((self.override_root
             && matches!(expression, Expr::BinaryOp { op: BinaryOperator::And, .. }))
-        .then(|| Evaluation::condition(Outcomes::FALSE, false)))
+        .then(|| Evaluation::condition(Outcomes::FALSE, Raises::Never)))
     }
     fn root_conversion(&mut self, _: &Expr) -> Result<Option<Coercion<u32, u32>>, Infallible> {
         Ok(self.convert_root.then(|| conversion(BuiltinType::Boolean)))

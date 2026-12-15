@@ -15,7 +15,7 @@ use sqlparser::{
 use sqlparser_expr_eval::{
     Builtin, CallArgument, CallCoercions, CallResolution, Callee, CalleeKind, Coercion,
     CoercionStep, Context, Evaluation, Guarantees, MembershipCoercions, MembershipElement,
-    NullInput, NullResult, OperatorCoercions, OperatorDescription, PostgreSqlOptions,
+    NullInput, NullResult, OperatorCoercions, OperatorDescription, PostgreSqlOptions, Raises,
     RangeCoercions, Resolved, TextRules, Type, Volatility, evaluate,
 };
 
@@ -83,7 +83,7 @@ impl Context for Catalog {
                     reference: identifier.value.clone(),
                     evaluation: Evaluation::unknown(Type::Builtin(BuiltinType::Integer))
                         .with_null(identifier.value == "c")
-                        .with_error(false),
+                        .with_raises(Raises::Never),
                 })
             }
             Expr::Identifier(identifier) if identifier.value == "plain" => {
@@ -91,7 +91,7 @@ impl Context for Catalog {
                     reference: identifier.value.clone(),
                     evaluation: Evaluation::unknown(Type::Builtin(BuiltinType::Text))
                         .with_null(false)
-                        .with_error(false)
+                        .with_raises(Raises::Never)
                         .with_collation(TextRules::C),
                 })
             }
@@ -100,7 +100,7 @@ impl Context for Catalog {
                     reference: identifier.value.clone(),
                     evaluation: Evaluation::unknown(Type::Catalog(1))
                         .with_null(false)
-                        .with_error(false),
+                        .with_raises(Raises::Never),
                 })
             }
             _ => None,

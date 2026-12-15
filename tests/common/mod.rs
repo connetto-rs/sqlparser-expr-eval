@@ -11,7 +11,7 @@ use sqlparser::{
 };
 use sqlparser_expr_eval::{
     Builtin, Callee, CalleeKind, Context, Evaluation, Guarantees, NullInput, NullResult,
-    QueryEvaluation, Resolved, TextRules, Type, Unlisted, Values, Volatility, builtin_type,
+    QueryEvaluation, Raises, Resolved, TextRules, Type, Unlisted, Values, Volatility, builtin_type,
 };
 
 /// What a checking type's checks make of a value converted to it.
@@ -191,7 +191,7 @@ impl Context for Ctx {
 
 /// A non-raising column of `ty` with unlisted values, nullable when `null`.
 pub fn column(ty: Type<String>, null: bool) -> Evaluation<String> {
-    Evaluation::new(ty, null, false, Values::Unlisted(Unlisted::any()))
+    Evaluation::new(ty, null, Raises::Never, Values::Unlisted(Unlisted::any()))
 }
 
 /// The expression of `SELECT expression`, parsed as PostgreSQL.

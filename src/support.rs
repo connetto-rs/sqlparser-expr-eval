@@ -9,6 +9,7 @@ use sqlparser::ast::{
     FunctionArguments, InTarget, ObjectName, Query, SetExpr, Statement, TableFactor,
     TableFunctionArgs, Value, Visitor,
 };
+use sqlstate::pg;
 
 use super::{
     context::{Callee, CalleeKind, Context, Resolved, Volatility},
@@ -19,6 +20,7 @@ use super::{
     scalar::{ScalarType, Type},
     syntax::{argument_expression, is_reference, plain_arguments, unnest},
 };
+use crate::Raises;
 
 /// Resolves `expression` through the context when it is a reference,
 /// `None` otherwise.
@@ -576,7 +578,7 @@ pub(crate) fn prune<C: Context>(
     let mut pruned = Evaluation::new(
         evaluation.ty().cloned(),
         evaluation.may_be_null() && outcomes.null,
-        evaluation.may_raise(),
+        evaluation.raises(),
         values,
     )
     .with_collation(evaluation.collation());
@@ -806,12 +808,14 @@ pub(crate) fn as_condition<C: Context>(
             )
         }
         // No engine reads an array as a condition.
-        ScalarType::Array => Evaluation::raising(Type::Builtin(BuiltinType::Boolean)),
+        ScalarType::Array => {
+            Evaluation::raising(Type::Builtin(BuiltinType::Boolean), Some(pg::DATATYPE_MISMATCH))
+        }
         _ => {
             Evaluation::new(
                 Type::Builtin(BuiltinType::Boolean),
                 evaluation.may_be_null(),
-                true,
+                Raises::Any,
                 Values::Unlisted(crate::domain::Unlisted::any()),
             )
         }
@@ -854,7 +858,7 @@ mod tests {
 
     use super::{and_outcomes, intervals_disjoint, not_outcomes, number_bounds, or_outcomes};
     use crate::{
-        PostgreSqlOptions,
+        PostgreSqlOptions, Raises,
         context::{Callee, CalleeKind, Context, NullInput, NullResult, Resolved, Volatility},
         domain::{Evaluation, Interval, Outcomes, Unlisted, Values},
         guarantees::Subject,
@@ -920,7 +924,7 @@ mod tests {
     }
 
     fn listed(ty: Type, values: &[PgValue]) -> Evaluation {
-        Evaluation::new(ty, false, false, Values::Listed(values.iter().cloned().collect()))
+        Evaluation::new(ty, false, Raises::Never, Values::Listed(values.iter().cloned().collect()))
     }
 
     fn integers(values: &[i64]) -> Vec<PgValue> {
@@ -1108,7 +1112,7 @@ mod tests {
         let boolean = Evaluation::new(
             Type::Builtin(BuiltinType::Boolean),
             true,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([PgValue::Boolean(false), PgValue::Boolean(true)])),
         );
         let pruned = prune(&boolean, Outcomes { truth: true, falsity: false, null: true });
@@ -1123,7 +1127,7 @@ mod tests {
         let numbers = Evaluation::new(
             int4,
             true,
-            false,
+            Raises::Never,
             Values::Listed(integers(&[1, 2]).into_iter().collect()),
         );
         let pruned = prune(&numbers, Outcomes::NULL);
@@ -1133,7 +1137,7 @@ mod tests {
         let unlisted = Evaluation::new(
             Type::Builtin(BuiltinType::Numeric(None)),
             true,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         );
         let pruned = prune(&unlisted, Outcomes::NULL);
@@ -1233,14 +1237,14 @@ mod tests {
         let unlisted = Evaluation::new(
             Type::Builtin(BuiltinType::Numeric(None)),
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted { numbers: interval(2, 3), ..Unlisted::any() }),
         );
         assert!(values_share(&listed(int4.clone(), &integers(&[1, 2])), &unlisted));
         let excluded = Evaluation::new(
             Type::Builtin(BuiltinType::Numeric(None)),
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted {
                 numbers: Interval {
                     low: Bound::Excluded(PgNumeric::from(2)),
@@ -1255,7 +1259,7 @@ mod tests {
             Evaluation::new(
                 Type::Builtin(BuiltinType::Numeric(None)),
                 false,
-                false,
+                Raises::Never,
                 Values::Unlisted(Unlisted { numbers: interval(low, high), ..Unlisted::any() }),
             )
         };
@@ -1264,11 +1268,11 @@ mod tests {
         // two unlisted text sets share a value when both may hold some text
         let text = Type::Builtin(BuiltinType::Text);
         let text_set =
-            Evaluation::new(text.clone(), false, false, Values::Unlisted(Unlisted::any()));
+            Evaluation::new(text.clone(), false, Raises::Never, Values::Unlisted(Unlisted::any()));
         let empty_text = Evaluation::new(
             text,
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted {
                 length: Interval { low: Bound::Included(5), high: Bound::Included(3) },
                 ..Unlisted::any()
@@ -1280,7 +1284,7 @@ mod tests {
         let date = Evaluation::new(
             Type::Builtin(BuiltinType::Date),
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         );
         assert!(values_share(&date, &date));
@@ -1327,7 +1331,8 @@ mod tests {
         assert!(truth.may_be_true() && !truth.may_be_false() && !truth.may_raise());
         assert!(super::as_condition(literal("a"), &ColumnContext::new()).always_raises());
         let any = Values::Unlisted(Unlisted::any());
-        let unlisted = Evaluation::new(Type::Builtin(BuiltinType::Unknown), false, false, any);
+        let unlisted =
+            Evaluation::new(Type::Builtin(BuiltinType::Unknown), false, Raises::Never, any);
         assert!(super::as_condition(unlisted, &ColumnContext::new()).may_raise());
         let impossible = Evaluation::impossible(Type::Builtin(BuiltinType::Integer));
         assert!(super::as_condition(impossible, &ColumnContext::new()).is_impossible());

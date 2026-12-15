@@ -5,10 +5,11 @@ use alloc::{string::String, vec::Vec};
 
 use sql_values::postgres::{PgFloat8, PgValue, PgValueRef};
 use sqlparser::ast::BinaryOperator;
+use sqlstate::{SqlState, pg};
 
 use super::comparison::PairRule;
 use crate::{
-    Context, Type,
+    Context, Raises, Type,
     domain::{Evaluation, Values},
     forward::fold::{Category, ordered_truth, text_truth},
     scalar::{ScalarType, TextRules, ValueOrder},
@@ -116,10 +117,10 @@ pub enum ComparisonError {
 impl ComparisonError {
     /// The SQLSTATE PostgreSQL reports the error with.
     #[must_use]
-    pub const fn sqlstate(self) -> &'static str {
+    pub const fn sqlstate(self) -> SqlState {
         match self {
-            Self::IndeterminateCollation => "42P22",
-            Self::NumericValueOutOfRange => "22003",
+            Self::IndeterminateCollation => pg::INDETERMINATE_COLLATION,
+            Self::NumericValueOutOfRange => pg::NUMERIC_VALUE_OUT_OF_RANGE,
         }
     }
 }
@@ -165,7 +166,8 @@ impl PreparedComparison {
         context: &C,
     ) -> Option<Self> {
         let side = |ty: &Type<C::Type>, collation| {
-            Evaluation::new(ty.clone(), false, false, Values::none()).with_collation(collation)
+            Evaluation::new(ty.clone(), false, Raises::Never, Values::none())
+                .with_collation(collation)
         };
         let (left, right) = (side(left_type, left_collation), side(right_type, right_collation));
         if left.is_untyped() || right.is_untyped() {
@@ -415,7 +417,9 @@ mod tests {
         let (huge, one) = (PgValueRef::from(&huge), PgValueRef::from(&one));
         let truth = comparison.apply(Some(&huge), Some(&one));
         assert_eq!(truth, Truth::Raises(ComparisonError::NumericValueOutOfRange));
-        assert!(matches!(truth, Truth::Raises(error) if error.sqlstate() == "22003"));
+        assert!(
+            matches!(truth, Truth::Raises(error) if error.sqlstate() == pg::NUMERIC_VALUE_OUT_OF_RANGE)
+        );
         assert_eq!(comparison.apply(None, Some(&one)), Truth::Null);
     }
 

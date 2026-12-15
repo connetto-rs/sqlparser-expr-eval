@@ -10,7 +10,7 @@ use sqlparser::{
 use sqlparser_expr_eval::{
     Callee, CalleeKind, CastDescription, CastFunctionArity, Coercion, CoercionStep, CommonType,
     CommonTypeKind, Context, Evaluation, EvaluationSettings, Guarantees, NullInput, NullResult,
-    OperatorCoercions, OperatorDescription, Outcomes, PostgreSqlOptions, Resolved, Type,
+    OperatorCoercions, OperatorDescription, Outcomes, PostgreSqlOptions, Raises, Resolved, Type,
     Volatility, evaluate, evaluate_with_facts, implied,
     sql_values::postgres::{BuiltinType, PgValue},
 };
@@ -58,7 +58,7 @@ impl Context for Catalog {
         };
         Ok(Some(Resolved {
             reference: identifier.value.clone(),
-            evaluation: Evaluation::unknown(Type::Builtin(identity)).with_error(false),
+            evaluation: Evaluation::unknown(Type::Builtin(identity)).with_raises(Raises::Never),
         }))
     }
 

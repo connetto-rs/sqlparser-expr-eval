@@ -10,8 +10,8 @@ use sqlparser::ast::{
 };
 
 use crate::{
-    Callee, Comparison, Context, Evaluation, Interval, Order, Outcomes, ScalarType, Type, Unlisted,
-    Values,
+    Callee, Comparison, Context, Evaluation, Interval, Order, Outcomes, Raises, ScalarType, Type,
+    Unlisted, Values,
     forward::fold::{arithmetic_type, interval_contains_zero, standard_comparison},
     pattern_lengths,
     support::number_bounds,
@@ -82,8 +82,8 @@ pub trait EvalDialect {
         context: &C,
     ) -> Comparison {
         let _ = options;
-        let error = left.may_raise() || right.may_raise();
-        standard_comparison(&left, op, &right, error, context)
+        let raises = left.raises() | right.raises();
+        standard_comparison(&left, op, &right, raises, context)
     }
 
     /// The total order every comparison between a `left` and a `right`
@@ -142,7 +142,12 @@ pub trait EvalDialect {
         let divisor_may_be_zero = matches!(op, BinaryOperator::Divide | BinaryOperator::Modulo)
             && interval_contains_zero(&number_bounds(right.values()));
         let null = left.may_be_null() || right.may_be_null();
-        Evaluation::new(ty, null || divisor_may_be_zero, true, Values::Unlisted(Unlisted::any()))
+        Evaluation::new(
+            ty,
+            null || divisor_may_be_zero,
+            Raises::Any,
+            Values::Unlisted(Unlisted::any()),
+        )
     }
 
     /// Whether `+inner` keeps `inner`'s values, as a sign over a number does.
@@ -176,7 +181,7 @@ pub trait EvalDialect {
             // A typed `NULL` may name a cast that does not exist.
             let typed = !source.is_untyped();
             let refused = typed && to.as_ref() != source.ty();
-            return Evaluation::null(to).with_error(source.may_raise() || refused);
+            return Evaluation::null(to).with_raises(source.raises() | Raises::Any.when(refused));
         }
         // A `numeric(p, s)` typmod, a narrower `float` or a `varchar(0)` may
         // refuse the value.
@@ -195,8 +200,8 @@ pub trait EvalDialect {
                     }))
                     | DataType::CharVarying(Some(CharacterLength::IntegerLength { length: 0, .. }))
             );
-        let error = source.may_raise() || to.as_ref() != source.ty() || bounded;
-        source.with_type(to).with_values(Values::Unlisted(Unlisted::any())).with_error(error)
+        let raises = source.raises() | Raises::Any.when(to.as_ref() != source.ty() || bounded);
+        source.with_type(to).with_values(Values::Unlisted(Unlisted::any())).with_raises(raises)
     }
 
     /// The result of a call the dialect recognises by name before the context
@@ -512,7 +517,7 @@ impl EvalDialect for sqlparser::dialect::SQLiteDialect {
         }
         let null = subject.may_be_null() || pattern.may_be_null();
         let outcomes = Outcomes { truth: true, falsity: true, null };
-        Some(Evaluation::condition(outcomes, subject.may_raise() || pattern.may_raise()))
+        Some(Evaluation::condition(outcomes, subject.raises() | pattern.raises()))
     }
 
     /// The one-argument `date`, `time` and `datetime` answer text of fixed
@@ -543,7 +548,7 @@ impl EvalDialect for sqlparser::dialect::SQLiteDialect {
         }
         let length = Interval { low: Bound::Included(shortest), high: Bound::Included(longest) };
         let values = Values::Unlisted(Unlisted { length, ..Unlisted::any() });
-        Some(Evaluation::new(text, true, argument.may_raise(), values))
+        Some(Evaluation::new(text, true, argument.raises(), values))
     }
 }
 
