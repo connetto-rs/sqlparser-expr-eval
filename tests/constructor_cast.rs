@@ -11,7 +11,7 @@ use sqlparser::{
 use sqlparser_expr_eval::{
     Callee, Coercion, CoercionStep, CommonType, CommonTypeKind, Context, Evaluation,
     EvaluationSettings, ExpressionFacts, Guarantees, PostgreSqlOptions, Raises, Resolved, Type,
-    Volatility, builtin_type, evaluate_with_facts, sql_values::postgres::BuiltinType,
+    Volatility, builtin_type, evaluate_with_facts, sql_values::postgres::BuiltinType, sqlstate::pg,
 };
 
 /// The domain `d` over `text[]`.
@@ -36,15 +36,26 @@ impl Context for Catalog {
     }
 
     fn reference(&mut self, expression: &Expr) -> Result<Option<Resolved<u32, u32>>, Infallible> {
-        Ok(matches!(expression, Expr::Identifier(identifier) if identifier.value == "i").then(
-            || {
-                Resolved {
+        let Expr::Identifier(identifier) = expression else { return Ok(None) };
+        Ok(match identifier.value.as_str() {
+            "i" => {
+                Some(Resolved {
                     reference: 1,
                     evaluation: Evaluation::unknown(Type::Builtin(BuiltinType::Integer))
                         .with_raises(Raises::Never),
-                }
-            },
-        ))
+                })
+            }
+            "raising" => {
+                Some(Resolved {
+                    reference: 2,
+                    evaluation: Evaluation::raising(
+                        Type::Builtin(BuiltinType::Integer),
+                        Some(pg::DIVISION_BY_ZERO),
+                    ),
+                })
+            }
+            _ => None,
+        })
     }
 
     fn callees(&mut self, _: &Function) -> Result<Vec<Callee<u32>>, Infallible> {
@@ -249,6 +260,15 @@ fn an_empty_constructor_takes_the_cast_type() {
     assert_eq!(facts.occurrences().pushed_cast(operand(&expression)), Some(&[][..]));
     assert_eq!(facts.evaluation().ty(), Some(&Type::Builtin(BuiltinType::TextArray)));
     assert!(!facts.evaluation().may_raise());
+}
+
+#[test]
+fn a_raising_element_raises_the_cast_with_its_sqlstate() {
+    let expression = parse("ARRAY[raising]::text[]");
+    let mut catalog = Catalog::default();
+    let facts = facts(&expression, &mut catalog);
+    assert!(facts.evaluation().always_raises());
+    assert_eq!(facts.evaluation().raises(), Raises::Only(pg::DIVISION_BY_ZERO));
 }
 
 #[test]

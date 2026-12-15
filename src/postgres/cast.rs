@@ -301,8 +301,7 @@ fn states_modifier(data_type: &DataType) -> bool {
 fn apply_typmod(value: &PgNumeric, typmod: NumericTypmod) -> Result<PgNumeric, Raises> {
     match cast_value(CastValue::Numeric(value.clone()), BuiltinType::Numeric(Some(typmod))) {
         Ok(Some(CastValue::Numeric(rounded))) => Ok(rounded),
-        Err(error) => Err(Raises::of(error.sqlstate())),
-        Ok(_) => Err(Raises::Any),
+        result => Err(Raises::of(result.err().and_then(|error| error.sqlstate()))),
     }
 }
 

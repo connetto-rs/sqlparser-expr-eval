@@ -35,15 +35,26 @@ impl Context for Catalog {
     type Error = Infallible;
 
     fn reference(&mut self, expression: &Expr) -> Result<Option<Resolved<u32, u32>>, Self::Error> {
-        Ok(matches!(expression, Expr::Identifier(identifier) if identifier.value == "x").then(
-            || {
-                Resolved {
+        let Expr::Identifier(identifier) = expression else { return Ok(None) };
+        Ok(match identifier.value.as_str() {
+            "x" => {
+                Some(Resolved {
                     reference: 1,
                     evaluation: Evaluation::unknown(Type::Builtin(BuiltinType::Boolean))
                         .with_raises(Raises::Never),
-                }
-            },
-        ))
+                })
+            }
+            "raising" => {
+                Some(Resolved {
+                    reference: 2,
+                    evaluation: Evaluation::raising(
+                        Type::Builtin(BuiltinType::Integer),
+                        Some(pg::DIVISION_BY_ZERO),
+                    ),
+                })
+            }
+            _ => None,
+        })
     }
     fn callees(&mut self, _: &Function) -> Result<Vec<Callee<u32>>, Self::Error> {
         Ok(Vec::new())
@@ -239,6 +250,16 @@ fn unresolved_catalog_cast_is_unknown() {
     let value = read("1::integer", Mode::Unresolved);
     assert!(value.constant().is_none());
     assert!(value.may_raise());
+}
+
+#[test]
+fn a_cast_of_a_raising_source_keeps_its_sqlstate_only_where_the_cast_exists() {
+    let cast = read("raising::uuid", Mode::Opaque);
+    assert!(cast.always_raises());
+    assert_eq!(cast.raises(), Raises::Only(pg::DIVISION_BY_ZERO));
+    let missing = read("raising::uuid", Mode::Unresolved);
+    assert!(missing.always_raises());
+    assert_eq!(missing.raises().sqlstate(), None);
 }
 
 #[test]

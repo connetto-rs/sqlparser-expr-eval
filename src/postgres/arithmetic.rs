@@ -575,16 +575,14 @@ fn fold_arithmetic(
         if b == 0 && matches!(op, BinaryOperator::Divide | BinaryOperator::Modulo) {
             return Err(Raises::Only(pg::DIVISION_BY_ZERO));
         }
+        // Two `i64` operands never overflow `i128`.
         let result = match op {
-            BinaryOperator::Plus => a.checked_add(b),
-            BinaryOperator::Minus => a.checked_sub(b),
-            BinaryOperator::Multiply => a.checked_mul(b),
-            BinaryOperator::Divide => Some(a / b),
-            BinaryOperator::Modulo => Some(a % b),
+            BinaryOperator::Plus => a + b,
+            BinaryOperator::Minus => a - b,
+            BinaryOperator::Multiply => a * b,
+            BinaryOperator::Divide => a / b,
+            BinaryOperator::Modulo => a % b,
             _ => return Err(Raises::Any),
-        };
-        let Some(result) = result else {
-            return Err(out_of_range);
         };
         let (lo, hi) = bounds.unwrap_or((i64::MIN, i64::MAX));
         if result < i128::from(lo) || result > i128::from(hi) {
@@ -1841,6 +1839,17 @@ mod tests {
         );
         assert!(matches!(values, Values::Unlisted(_)));
         assert_eq!(error, Raises::Never);
+
+        // a constant zero divisor raises division by zero
+        assert_eq!(
+            fold_arithmetic(
+                &PgValue::Integer(1),
+                &BinaryOperator::Modulo,
+                &PgValue::Integer(0),
+                None
+            ),
+            Err(Raises::Only(pg::DIVISION_BY_ZERO))
+        );
 
         // an integer divisor that may be zero may also overflow the minimum
         let (_, error) = interval_values(
