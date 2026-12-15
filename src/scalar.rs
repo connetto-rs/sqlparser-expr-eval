@@ -10,7 +10,7 @@ use core::{cmp::Ordering, convert::Infallible, fmt::Debug};
 
 use sql_values::postgres::{
     BuiltinType, CastError, CastValue, IntegerType, PgArray, PgFloat8, PgNumeric, PgValue,
-    cast_value, number_constant,
+    PgValueRef, cast_value, number_constant,
 };
 use sqlparser::ast::{ArrayElemTypeDef, DataType};
 #[cfg(test)]
@@ -332,9 +332,13 @@ impl<'a> ValueOrder<'a> {
     }
 
     /// The order of `left` to `right`.
-    pub(crate) fn compare(self, left: &PgValue, right: &PgValue) -> Ordering {
+    pub(crate) fn compare(self, left: &PgValueRef<'_>, right: &PgValueRef<'_>) -> Ordering {
         match (self, left, right) {
-            (Self::Labels(enumeration), PgValue::Text(left_label), PgValue::Text(right_label)) => {
+            (
+                Self::Labels(enumeration),
+                PgValueRef::Text(left_label),
+                PgValueRef::Text(right_label),
+            ) => {
                 enumeration
                     .iter()
                     .position(|label| label == left_label)
@@ -342,7 +346,7 @@ impl<'a> ValueOrder<'a> {
             }
             // `array_cmp` orders the elements first, a `NULL` after every
             // label, and two arrays of the same labels in the value order.
-            (Self::Labels(_), PgValue::Array(left_array), PgValue::Array(right_array)) => {
+            (Self::Labels(_), PgValueRef::Array(left_array), PgValueRef::Array(right_array)) => {
                 left_array.elements().iter().map(|element| self.element_key(element.as_ref())).cmp(
                     right_array.elements().iter().map(|element| self.element_key(element.as_ref())),
                 )
@@ -363,16 +367,16 @@ impl<'a> ValueOrder<'a> {
 }
 
 /// A value in the order of its type.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct Ordered<'a> {
     order: ValueOrder<'a>,
-    value: &'a PgValue,
+    value: PgValueRef<'a>,
 }
 
 impl<'a> Ordered<'a> {
     /// `value` in `order`.
     pub(crate) fn new(order: ValueOrder<'a>, value: &'a PgValue) -> Self {
-        Self { order, value }
+        Self { order, value: value.into() }
     }
 }
 
@@ -392,7 +396,7 @@ impl PartialOrd for Ordered<'_> {
 
 impl Ord for Ordered<'_> {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.order.compare(self.value, other.value)
+        self.order.compare(&self.value, &other.value)
     }
 }
 
