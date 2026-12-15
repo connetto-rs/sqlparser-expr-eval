@@ -28,6 +28,9 @@ pub(crate) enum PairRule<'catalog> {
     /// Values the evaluator does not model. `raises` when the types may
     /// have no such operator.
     Open { raises: bool },
+    /// Values of two built-in types PostgreSQL compares through a cross-type
+    /// operator or an implicit cast, which raise only `raises`.
+    CrossType { raises: Raises },
     /// Values of one built-in type compared by value, as `uuid`, the zoned
     /// and zoneless times, `interval`, `bytea` and the equality of `jsonb`
     /// are.
@@ -63,19 +66,16 @@ impl<'catalog> PairRule<'catalog> {
                 matches!(side.ty().and_then(Type::builtin), Some(BuiltinType::Bpchar(_)))
             };
             if valid_op && bpchar(left) && bpchar(right) {
+                if TextRules::conflicting(left.collation(), right.collation()) {
+                    return Self::ConflictingCollations;
+                }
                 return Self::Bpchar;
             }
-            // `date_cmp_timestamptz` and `timestamp_cmp_timestamptz` read the
-            // session `TimeZone` and never raise.
-            let zoned = |side: &Evaluation<C::Type>, other: &Evaluation<C::Type>| {
-                matches!(side.ty().and_then(Type::builtin), Some(BuiltinType::TimestampTz(_)))
-                    && matches!(
-                        other.ty().and_then(Type::builtin),
-                        Some(BuiltinType::Date | BuiltinType::Timestamp(_))
-                    )
-            };
-            if valid_op && (zoned(left, right) || zoned(right, left)) {
-                return Self::Open { raises: false };
+            if valid_op && let Some(raises) = cross_type_raises(left.ty(), right.ty()) {
+                if TextRules::conflicting(left.collation(), right.collation()) {
+                    return Self::ConflictingCollations;
+                }
+                return Self::CrossType { raises };
             }
             if !valid_op || !ordered_builtin(left.ty(), right.ty()) {
                 return Self::Open { raises: true };
@@ -155,12 +155,16 @@ pub(super) fn comparison<C: Context>(
             };
             Comparison::new(RowKinds::NONE, raises | Raises::Only(conflict))
         }
-        // An unmodelled type may have the operator, with any outcome, and a
-        // `char(n)` value set may carry a collation that conflicts.
-        PairRule::Open { raises: true } | PairRule::Bpchar => {
+        // An unmodelled type may have the operator, with any outcome.
+        PairRule::Open { raises: true } => {
             crate::forward::fold::standard_comparison(&left, op, &right, Raises::Any, context)
         }
-        PairRule::Open { raises: false } => Comparison::new(RowKinds::ANY, raises),
+        PairRule::Open { raises: false } | PairRule::Bpchar => {
+            Comparison::new(RowKinds::ANY, raises)
+        }
+        PairRule::CrossType { raises: converted } => {
+            Comparison::new(RowKinds::ANY, raises | converted)
+        }
         PairRule::Ordered => {
             let rows = ordered_values(left.values(), right.values(), ValueOrder::Values, op);
             Comparison::new(rows, raises)
@@ -240,6 +244,34 @@ fn lists_float(values: &Values) -> bool {
 /// Whether `side` is a `json`, which PostgreSQL compares with no value.
 fn json<C: Context>(side: &Evaluation<C::Type>, context: &C) -> bool {
     side.ty().is_some_and(|ty| matches!(ty.base(context).builtin(), Some(BuiltinType::Json)))
+}
+
+/// What PostgreSQL raises comparing a value of `left` with one of `right`
+/// through a cross-type operator or an implicit cast, `None` for another
+/// pair of types. A `date` or a `timestamp` meets a `timestamptz` through an
+/// operator that never raises, and only a `bigint` past the `oid` range
+/// raises as it converts.
+fn cross_type_raises<H: Clone + Ord + core::fmt::Debug>(
+    left: Option<&Type<H>>,
+    right: Option<&Type<H>>,
+) -> Option<Raises> {
+    use BuiltinType as B;
+    let (Some(left), Some(right)) = (left.and_then(Type::builtin), right.and_then(Type::builtin))
+    else {
+        return None;
+    };
+    let one_way = |left: B, right: B| {
+        Some(match (left, right) {
+            (B::Date | B::Timestamp(_), B::TimestampTz(_))
+            | (B::Time(_), B::TimeTz(_) | B::Interval(_))
+            | (B::Inet, B::Cidr)
+            | (B::Smallint | B::Integer, B::Oid)
+            | (B::Bpchar(_), B::Text | B::Varchar(_) | B::Name) => Raises::Never,
+            (B::Bigint, B::Oid) => Raises::Only(pg::NUMERIC_VALUE_OUT_OF_RANGE),
+            _ => return None,
+        })
+    };
+    one_way(left, right).or_else(|| one_way(right, left))
 }
 
 /// Whether both operands use the same ordered built-in type.
