@@ -1,0 +1,250 @@
+//! A prepared comparison of two values answers what `evaluate` answers for
+//! the same operator between the two values written as literals.
+
+use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser_expr_eval::{
+    Collation, ComparisonOperator, Evaluation, Guarantees, PostgreSqlOptions, PreparedComparison,
+    PreparedMembership, Quantifier, TextRules, Truth, Type, evaluate,
+    sql_values::postgres::{BuiltinType, PgValue},
+};
+
+#[expect(dead_code, reason = "the comparisons read no callee and no unlisted column")]
+mod common;
+
+use common::{Ctx, parse};
+
+const OPERATORS: [(&str, ComparisonOperator); 8] = [
+    ("=", ComparisonOperator::Eq),
+    ("<>", ComparisonOperator::NotEq),
+    ("<", ComparisonOperator::Lt),
+    ("<=", ComparisonOperator::LtEq),
+    (">", ComparisonOperator::Gt),
+    (">=", ComparisonOperator::GtEq),
+    ("IS DISTINCT FROM", ComparisonOperator::IsDistinctFrom),
+    ("IS NOT DISTINCT FROM", ComparisonOperator::IsNotDistinctFrom),
+];
+
+/// The implicit collation of the columns `x` and `y`, which conflict.
+fn named(identity: u32) -> TextRules {
+    TextRules { collation: Collation::Named(identity), ..TextRules::DEFAULT }
+}
+
+/// The enum `resource_kind`, the collations `"C"` and the non-deterministic
+/// `ci`, and the text columns `x` holding `'a'` and `y` holding `'b'`
+/// under two different implicit collations.
+fn context() -> Ctx {
+    let text = |value: &str, identity| {
+        Evaluation::known(PgValue::Text(value.into()), Type::Builtin(BuiltinType::Text))
+            .with_collation(named(identity))
+    };
+    let mut context = Ctx::with_columns(vec![
+        ("x".into(), text("a", 1)),
+        ("y".into(), text("b", 2)),
+        ("z".into(), Evaluation::null(Type::Builtin(BuiltinType::Text)).with_collation(named(2))),
+    ]);
+    let kind = Type::Catalog("resource_kind".into());
+    context.types = vec![("resource_kind".into(), kind)];
+    context.enums =
+        vec![("resource_kind".into(), ["project", "note", "folder"].map(String::from).to_vec())];
+    let case_insensitive = TextRules { identity_equality: false, ..named(7) };
+    context.collations = vec![("C".into(), TextRules::C), ("ci".into(), case_insensitive)];
+    context
+}
+
+fn read(sql: &str) -> Evaluation<String> {
+    let mut context = context();
+    evaluate(
+        &parse(sql),
+        &PostgreSqlDialect {},
+        &PostgreSqlOptions::default(),
+        &mut context,
+        &Guarantees::new(),
+    )
+    .expect("the context resolves")
+}
+
+/// The type, collation and value `sql` reads as, `None` for `NULL`.
+fn operand(sql: &str) -> (Type<String>, TextRules, Option<PgValue>) {
+    let evaluation = read(sql);
+    let ty = evaluation.ty().cloned().unwrap_or_else(|| panic!("{sql} is typed"));
+    let value = if evaluation.is_always_null() {
+        None
+    } else {
+        Some(evaluation.constant().unwrap_or_else(|| panic!("{sql} folds")).clone())
+    };
+    (ty, evaluation.collation(), value)
+}
+
+/// What `evaluate` settles `sql` to, `Truth::Undecided` when it leaves
+/// several answers open. Any error reads as the one `truth` names, as
+/// `evaluate` does not name errors.
+fn evaluated(sql: &str, truth: Truth) -> Truth {
+    let evaluation = read(sql);
+    if evaluation.always_raises() {
+        return match truth {
+            Truth::Raises(error) => Truth::Raises(error),
+            _ => Truth::Raises(sqlparser_expr_eval::ComparisonError::IndeterminateCollation),
+        };
+    }
+    let outcomes = evaluation.outcomes();
+    if evaluation.may_raise() {
+        return Truth::Undecided;
+    }
+    match (outcomes.truth, outcomes.falsity, outcomes.null) {
+        (true, false, false) => Truth::True,
+        (false, true, false) => Truth::False,
+        (false, false, true) => Truth::Null,
+        _ => Truth::Undecided,
+    }
+}
+
+fn prepared(
+    (left_type, left_collation): (&Type<String>, TextRules),
+    operator: ComparisonOperator,
+    (right_type, right_collation): (&Type<String>, TextRules),
+) -> PreparedComparison {
+    PreparedComparison::new(
+        left_type,
+        left_collation,
+        operator,
+        right_type,
+        right_collation,
+        &context(),
+    )
+    .unwrap_or_else(|| panic!("{left_type:?} {operator:?} {right_type:?} is a comparison"))
+}
+
+#[test]
+fn a_prepared_comparison_answers_as_the_literals_evaluate() {
+    for (left, right) in [
+        // Numbers of mixed scale and width, and double precision.
+        ("1", "1.00"),
+        ("1.5", "CAST(2 AS bigint)"),
+        ("CAST('NaN' AS numeric)", "CAST('NaN' AS numeric)"),
+        ("CAST('NaN' AS double precision)", "1"),
+        ("0.1", "CAST(0.1 AS double precision)"),
+        ("CAST(9007199254740993 AS bigint)", "CAST(9007199254740992 AS double precision)"),
+        ("1e400", "CAST(1 AS double precision)"),
+        // Booleans.
+        ("true", "false"),
+        ("false", "false"),
+        // Text under the default, `"C"` and a non-deterministic collation,
+        // and under two conflicting implicit collations.
+        ("CAST('alice' AS text)", "CAST('alice' AS text)"),
+        ("CAST('a' AS text)", "CAST('b' AS text)"),
+        (r#"CAST('a' AS text) COLLATE "C""#, "CAST('B' AS text)"),
+        ("CAST('a' AS text) COLLATE ci", "CAST('A' AS text)"),
+        ("CAST('a' AS text) COLLATE ci", "CAST('a' AS text)"),
+        ("x", "y"),
+        ("x", "z"),
+        // Dates and timestamps without and with a zone.
+        ("DATE '2024-01-01'", "TIMESTAMP '2024-01-01 00:00:00'"),
+        ("TIMESTAMP '2024-01-01 10:00:00'", "TIMESTAMP '2024-01-01 09:00:00'"),
+        ("TIMESTAMPTZ '2024-01-01 10:00:00+00'", "TIMESTAMPTZ '2024-01-01 11:00:00+01'"),
+        // Enums by declaration order.
+        ("CAST('project' AS resource_kind)", "CAST('folder' AS resource_kind)"),
+        // Arrays.
+        ("ARRAY[1, 2]", "ARRAY[1, 3]"),
+        ("ARRAY[CAST(NULL AS integer)]", "ARRAY[1]"),
+        ("ARRAY[CAST('a' AS text)]", "ARRAY[CAST('b' AS text)]"),
+        ("ARRAY[CAST('project' AS resource_kind)]", "ARRAY[CAST('folder' AS resource_kind)]"),
+        // `jsonb` equality.
+        (r#"CAST('{"a": 1.0}' AS jsonb)"#, r#"CAST('{"a": 1}' AS jsonb)"#),
+        // `NULL` on either side.
+        ("CAST(NULL AS integer)", "1"),
+        ("1", "CAST(NULL AS integer)"),
+        ("CAST(NULL AS text)", "CAST(NULL AS text)"),
+    ] {
+        let (left_type, left_collation, left_value) = operand(left);
+        let (right_type, right_collation, right_value) = operand(right);
+        for (spelling, operator) in OPERATORS {
+            let sql = format!("{left} {spelling} {right}");
+            let comparison =
+                prepared((&left_type, left_collation), operator, (&right_type, right_collation));
+            let truth = comparison.apply(left_value.as_ref(), right_value.as_ref());
+            assert_eq!(truth, evaluated(&sql, truth), "{sql}");
+        }
+    }
+}
+
+#[test]
+fn a_prepared_membership_answers_as_the_literals_evaluate() {
+    for (value, elements) in [
+        ("1", &["2", "1"][..]),
+        ("1", &["2", "CAST(NULL AS integer)"]),
+        ("1", &["CAST(NULL AS integer)", "1"]),
+        ("CAST(NULL AS integer)", &["1", "2"]),
+        ("1.0", &["CAST(1 AS bigint)", "2.50"]),
+        ("CAST('a' AS text)", &["CAST('b' AS text)", "CAST('a' AS text)"]),
+        ("CAST('a' AS text) COLLATE ci", &["CAST('A' AS text)", "CAST('b' AS text)"]),
+        ("CAST('note' AS resource_kind)", &["CAST('folder' AS resource_kind)"]),
+    ] {
+        let (value_type, value_collation, value_value) = operand(value);
+        let elements: Vec<_> = elements.iter().map(|element| (element, operand(element))).collect();
+        let (element_type, element_collation, _) = &elements[0].1;
+        let list = elements.iter().map(|(sql, _)| **sql).collect::<Vec<_>>().join(", ");
+        for (sql, operator, quantifier) in [
+            (format!("{value} IN ({list})"), ComparisonOperator::Eq, Quantifier::Any),
+            (format!("{value} NOT IN ({list})"), ComparisonOperator::NotEq, Quantifier::All),
+            (format!("{value} = ANY(ARRAY[{list}])"), ComparisonOperator::Eq, Quantifier::Any),
+            (format!("{value} <> ALL(ARRAY[{list}])"), ComparisonOperator::NotEq, Quantifier::All),
+            (format!("{value} < ANY(ARRAY[{list}])"), ComparisonOperator::Lt, Quantifier::Any),
+            (format!("{value} >= ALL(ARRAY[{list}])"), ComparisonOperator::GtEq, Quantifier::All),
+        ] {
+            let membership = PreparedMembership::new(
+                prepared(
+                    (&value_type, value_collation),
+                    operator,
+                    (element_type, *element_collation),
+                ),
+                quantifier,
+                elements.iter().map(|(_, (_, _, element))| element.clone()),
+            );
+            let truth = membership.apply(value_value.as_ref());
+            assert_eq!(truth, evaluated(&sql, truth), "{sql}");
+        }
+    }
+}
+
+#[test]
+fn a_type_pair_postgresql_cannot_compare_is_refused() {
+    let context = context();
+    let integer = Type::Builtin(BuiltinType::Integer);
+    let text = Type::Builtin(BuiltinType::Text);
+    let refused = PreparedComparison::new(
+        &integer,
+        TextRules::DEFAULT,
+        ComparisonOperator::Eq,
+        &text,
+        TextRules::DEFAULT,
+        &context,
+    );
+    assert_eq!(refused, None);
+}
+
+#[test]
+fn char_values_compare_without_trailing_spaces() {
+    let bpchar = Type::Builtin(BuiltinType::Bpchar(None));
+    let padded = |text: &str| {
+        PgValue::Bpchar(sqlparser_expr_eval::sql_values::postgres::PgBpchar::new(text.to_owned()))
+    };
+    for (left, rules, operator, right, expected) in [
+        ("ab  ", TextRules::DEFAULT, ComparisonOperator::Eq, "ab", Truth::True),
+        ("ab  ", TextRules::DEFAULT, ComparisonOperator::Lt, "ab", Truth::False),
+        ("ab ", TextRules::DEFAULT, ComparisonOperator::Lt, "b", Truth::Undecided),
+        ("ab ", TextRules::C, ComparisonOperator::Lt, "b", Truth::True),
+        ("B", TextRules::C, ComparisonOperator::Lt, "a ", Truth::True),
+    ] {
+        let comparison = prepared((&bpchar, rules), operator, (&bpchar, rules));
+        assert_eq!(
+            comparison.apply(Some(&padded(left)), Some(&padded(right))),
+            expected,
+            "{left:?} {operator:?} {right:?} under {rules:?}"
+        );
+    }
+    let conflicting = prepared((&bpchar, named(1)), ComparisonOperator::Eq, (&bpchar, named(2)));
+    let truth = conflicting.apply(Some(&padded("a")), Some(&padded("a")));
+    assert_eq!(truth, Truth::Raises(sqlparser_expr_eval::ComparisonError::IndeterminateCollation));
+    assert!(matches!(truth, Truth::Raises(error) if error.sqlstate() == "42P22"));
+    assert_eq!(conflicting.apply(None, Some(&padded("a"))), Truth::Null);
+}

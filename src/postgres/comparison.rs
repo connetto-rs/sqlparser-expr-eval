@@ -9,11 +9,94 @@ use crate::{
     Context, Type,
     domain::{Evaluation, Values},
     forward::fold::{
-        Category, Comparison, RowKinds, comparison_category, ordered_values, pair_analysis,
-        reinterpret_unknown,
+        Category, Comparison, RowKinds, comparison_category, ordered_truth, ordered_values,
+        pair_analysis, reinterpret_unknown,
     },
     scalar::{self, ScalarType, TextRules, ValueOrder},
 };
+
+/// How PostgreSQL compares a value of one operand type with a value of the
+/// other under a comparison operator, read from the operand types and
+/// collations alone.
+pub(crate) enum PairRule<'catalog> {
+    /// PostgreSQL has no such comparison, so it rejects the operator.
+    Refused,
+    /// The two text collations conflict, so comparing two values raises.
+    ConflictingCollations,
+    /// Values the evaluator does not model. `raises` when the types may
+    /// have no such operator.
+    Open { raises: bool },
+    /// Values of one built-in type compared by value, as `uuid`, the zoned
+    /// and zoneless times, `interval` and the equality of `jsonb` are.
+    Ordered,
+    /// Two `char(n)` values, compared as text without trailing spaces under
+    /// the collation the two sides resolve to.
+    Bpchar,
+    /// Numbers compared as `double precision`.
+    Float8,
+    /// Numbers with a `real` side, whose values the evaluator never holds.
+    Real,
+    /// A category the evaluator compares values in.
+    Category(Category<'catalog>),
+}
+
+impl<'catalog> PairRule<'catalog> {
+    /// The rule for `left` and `right`, read from their types and
+    /// collations.
+    pub(crate) fn of<C: Context>(
+        left: &Evaluation<C::Type>,
+        op: &BinaryOperator,
+        right: &Evaluation<C::Type>,
+        context: &'catalog C,
+    ) -> Self {
+        let modelled =
+            !left.scalar(context).is_unmodelled() && !right.scalar(context).is_unmodelled();
+        let valid_op = ordered_truth(op, core::cmp::Ordering::Equal).is_some();
+        if !modelled {
+            let bpchar = |side: &Evaluation<C::Type>| {
+                matches!(side.ty().and_then(Type::builtin), Some(BuiltinType::Bpchar(_)))
+            };
+            if valid_op && bpchar(left) && bpchar(right) {
+                return Self::Bpchar;
+            }
+            if !valid_op || !ordered_builtin(left.ty(), right.ty()) {
+                return Self::Open { raises: true };
+            }
+            return match left.ty().and_then(Type::builtin).map(BuiltinType::catalog_name) {
+                Some("uuid" | "timestamptz" | "time" | "timetz" | "interval") => Self::Ordered,
+                // `jsonb` orders its strings under the database collation, so
+                // only its equality compares by value.
+                Some("jsonb") if matches!(op, BinaryOperator::Eq | BinaryOperator::NotEq) => {
+                    Self::Ordered
+                }
+                _ => Self::Open { raises: false },
+            };
+        }
+        let Some(category) = comparison_category(left, right, context) else {
+            return Self::Refused;
+        };
+        if !valid_op {
+            return Self::Refused;
+        }
+        if let Category::Text(rules_left, rules_right) = category
+            && TextRules::conflicting(rules_left, rules_right)
+        {
+            return Self::ConflictingCollations;
+        }
+        let float = |side: &Evaluation<C::Type>| side.scalar(context) == ScalarType::Float;
+        if matches!(category, Category::Number) && (float(left) || float(right)) {
+            let double_precision = |side: &Evaluation<C::Type>| {
+                !float(side) || scalar::is_double_precision(side.ty(), context)
+            };
+            return if double_precision(left) && double_precision(right) {
+                Self::Float8
+            } else {
+                Self::Real
+            };
+        }
+        Self::Category(category)
+    }
+}
 
 /// The comparison of two already-evaluated operands under PostgreSQL's
 /// literal typing and value comparison.
@@ -41,74 +124,48 @@ pub(super) fn comparison<C: Context>(
         let refused = modelled && comparison_category(&left, &right, context).is_none();
         return Comparison::new(RowKinds::NONE, error || refused);
     }
-    let valid_op = matches!(
-        op,
-        BinaryOperator::Eq
-            | BinaryOperator::NotEq
-            | BinaryOperator::Lt
-            | BinaryOperator::LtEq
-            | BinaryOperator::Gt
-            | BinaryOperator::GtEq
-    );
-    if !modelled {
-        if valid_op && ordered_builtin(left.ty(), right.ty()) {
-            let rows = match left.ty().and_then(Type::builtin) {
-                Some(kind)
-                    if matches!(
-                        kind.catalog_name(),
-                        "uuid" | "timestamptz" | "time" | "timetz" | "interval"
-                    ) =>
-                {
-                    ordered_values(left.values(), right.values(), ValueOrder::Values, op)
-                }
-                _ => RowKinds::ANY,
-            };
-            return Comparison::new(rows, error);
+    match PairRule::of(&left, op, &right, context) {
+        // Two different implicit collations leave the comparison without a
+        // collation, so PostgreSQL raises on every pair of values it
+        // compares.
+        PairRule::Refused | PairRule::ConflictingCollations => {
+            Comparison::new(RowKinds::NONE, true)
         }
-        // An unmodelled type may have the operator, with any outcome.
-        return crate::forward::fold::standard_comparison(&left, op, &right, true, context);
+        // An unmodelled type may have the operator, with any outcome, and a
+        // `char(n)` value set may carry a collation that conflicts.
+        PairRule::Open { raises: true } | PairRule::Bpchar => {
+            crate::forward::fold::standard_comparison(&left, op, &right, true, context)
+        }
+        PairRule::Open { raises: false } => Comparison::new(RowKinds::ANY, error),
+        PairRule::Ordered => {
+            let rows = ordered_values(left.values(), right.values(), ValueOrder::Values, op);
+            Comparison::new(rows, error)
+        }
+        PairRule::Float8 => float8_comparison(&left, op, &right, error, context),
+        PairRule::Real => {
+            // `real` holds no listed value, and a `numeric` side may pass its
+            // range.
+            let numeric = |side: &Evaluation<C::Type>| side.scalar(context) == ScalarType::Numeric;
+            let error = error || numeric(&left) || numeric(&right);
+            Comparison::new(pair_analysis(&left, &right, &Category::Number, op), error)
+        }
+        PairRule::Category(category) => {
+            Comparison::new(pair_analysis(&left, &right, &category, op), error)
+        }
     }
-    let Some(category) = comparison_category(&left, &right, context) else {
-        return Comparison::new(RowKinds::NONE, true);
-    };
-    if !valid_op {
-        return Comparison::new(RowKinds::NONE, true);
-    }
-    // Two different implicit collations leave the comparison without a
-    // collation, so PostgreSQL raises on every pair of values it compares.
-    if let Category::Text(rules_left, rules_right) = category
-        && TextRules::conflicting(rules_left, rules_right)
-    {
-        return Comparison::new(RowKinds::NONE, true);
-    }
-    if matches!(category, Category::Number)
-        && (left.scalar(context) == ScalarType::Float || right.scalar(context) == ScalarType::Float)
-    {
-        return float_comparison(&left, op, &right, error, context);
-    }
-    Comparison::new(pair_analysis(&left, &right, &category, op), error)
 }
 
-/// The comparison of two numbers at least one of which is a float, as
-/// PostgreSQL's float operators compare them once the other side is read as
-/// the float type, a `numeric` side raising past the float range.
-fn float_comparison<C: Context>(
+/// The comparison of two numbers at least one of which is a `double
+/// precision`, as PostgreSQL's float operators compare them once the other
+/// side is read as the float type, a `numeric` side raising past the float
+/// range.
+fn float8_comparison<C: Context>(
     left: &Evaluation<C::Type>,
     op: &BinaryOperator,
     right: &Evaluation<C::Type>,
     error: bool,
     context: &C,
 ) -> Comparison {
-    let double_precision = |side: &Evaluation<C::Type>| {
-        side.scalar(context) != ScalarType::Float || scalar::is_double_precision(side.ty(), context)
-    };
-    if !double_precision(left) || !double_precision(right) {
-        // `real` holds no listed value, and a `numeric` side may pass its
-        // range.
-        let numeric = |side: &Evaluation<C::Type>| side.scalar(context) == ScalarType::Numeric;
-        let error = error || numeric(left) || numeric(right);
-        return Comparison::new(pair_analysis(left, right, &Category::Number, op), error);
-    }
     let (left_values, left_raises) = float8_values(left, context);
     let (right_values, right_raises) = float8_values(right, context);
     let error = error || left_raises || right_raises;
@@ -682,8 +739,16 @@ mod tests {
             "flag > true",
         );
         assert!(!result.may_raise());
-        assert!(result.may_be_true());
+        assert!(!result.may_be_true());
         assert!(result.may_be_false());
+        assert!(result.may_be_null());
+    }
+
+    #[test]
+    fn a_non_comparison_operator_between_comparable_values_is_refused() {
+        let result = comparison(int(IntegerType::Integer), &BinaryOperator::Plus, numeric());
+        assert_eq!(result.rows, crate::RowKinds::NONE);
+        assert!(result.error);
     }
 
     #[test]

@@ -238,13 +238,7 @@ pub(crate) fn pair_analysis<Handle: Clone + Ord + Debug>(
     }
     match category {
         Category::Number => number_pairs(left.values(), right.values(), op),
-        Category::Boolean => {
-            match op {
-                BinaryOperator::Eq => boolean_pairs(left, right, true),
-                BinaryOperator::NotEq => boolean_pairs(left, right, false),
-                _ => RowKinds::ANY,
-            }
-        }
+        Category::Boolean => boolean_pairs(left, right, op),
         Category::Text(rules_left, rules_right) => {
             text_pairs(left.values(), right.values(), *rules_left, *rules_right, op)
         }
@@ -541,17 +535,15 @@ fn number_eq_absent(left: &Values, right: &Values) -> bool {
 }
 
 /// The kinds of answer a left boolean may give against the right booleans
-/// under the equality or the inequality. A boolean evaluation lists its
+/// under `op`, `false` ordering before `true`. A boolean evaluation lists its
 /// values, both when it holds them.
 fn boolean_pairs<Handle: Clone + Ord + Debug>(
     left: &Evaluation<Handle>,
     right: &Evaluation<Handle>,
-    equality: bool,
+    op: &BinaryOperator,
 ) -> RowKinds {
-    let holds = |a: &bool, b: &bool| if equality { a == b } else { a != b };
     pair_certainties(booleans_held(left), &booleans_held(right), |a, b| {
-        let satisfies = holds(a, b);
-        (satisfies, !satisfies)
+        certainties(ordered_truth(op, a.cmp(b)))
     })
 }
 
@@ -601,7 +593,7 @@ fn text_pairs(
     op: &BinaryOperator,
 ) -> RowKinds {
     let rules = TextRules::resolved(rules_left, rules_right).unwrap_or(TextRules::UNKNOWN);
-    let (identity, byte_order) = (rules.identity_equality, rules.byte_order);
+    let identity = rules.identity_equality;
     let (Values::Listed(l), Values::Listed(r)) = (left, right) else {
         // An unlisted left side admits values the listed right side cannot
         // exclude, so its rows take the kinds the listed values alone
@@ -622,24 +614,50 @@ fn text_pairs(
         }
         return RowKinds::ANY;
     };
-    // A byte-identical pair is certain under any collation; a differing one
-    // only under an identity collation, and an ordering only under a byte
-    // collation.
     let rights = r.iter().filter_map(PgValue::as_text);
     pair_certainties(l.iter().filter_map(PgValue::as_text), &rights, |a, b| {
-        let ordered = |satisfies: bool| (satisfies, !satisfies);
-        match op {
-            BinaryOperator::Eq if a == b => (true, false),
-            BinaryOperator::Eq => (false, identity),
-            BinaryOperator::NotEq if a == b => (false, true),
-            BinaryOperator::NotEq => (identity, false),
-            BinaryOperator::Lt if byte_order => ordered(a.as_bytes() < b.as_bytes()),
-            BinaryOperator::LtEq if byte_order => ordered(a.as_bytes() <= b.as_bytes()),
-            BinaryOperator::Gt if byte_order => ordered(a.as_bytes() > b.as_bytes()),
-            BinaryOperator::GtEq if byte_order => ordered(a.as_bytes() >= b.as_bytes()),
-            _ => (false, false),
-        }
+        certainties(text_truth(rules, op, a, b))
     })
+}
+
+/// Whether two texts under the resolved `rules` satisfy `op`, `None` when
+/// the rules leave it open. A byte-identical pair is equal under any
+/// collation, a differing one unequal only under an identity collation, and
+/// ordered only under a byte collation.
+pub(crate) fn text_truth(rules: TextRules, op: &BinaryOperator, a: &str, b: &str) -> Option<bool> {
+    if a == b {
+        return ordered_truth(op, Ordering::Equal);
+    }
+    match op {
+        BinaryOperator::Eq | BinaryOperator::NotEq => {
+            rules.identity_equality.then_some(matches!(op, BinaryOperator::NotEq))
+        }
+        _ if rules.byte_order => ordered_truth(op, a.as_bytes().cmp(b.as_bytes())),
+        _ => None,
+    }
+}
+
+/// Whether a pair in `ordering` satisfies the comparison `op`, `None` for an
+/// operator that is not a comparison.
+pub(crate) fn ordered_truth(op: &BinaryOperator, ordering: Ordering) -> Option<bool> {
+    Some(match op {
+        BinaryOperator::Eq => ordering.is_eq(),
+        BinaryOperator::NotEq => ordering.is_ne(),
+        BinaryOperator::Lt => ordering.is_lt(),
+        BinaryOperator::LtEq => ordering.is_le(),
+        BinaryOperator::Gt => ordering.is_gt(),
+        BinaryOperator::GtEq => ordering.is_ge(),
+        _ => return None,
+    })
+}
+
+/// A pair's truth as whether it certainly satisfies and whether it certainly
+/// fails, an open truth giving neither.
+fn certainties(truth: Option<bool>) -> (bool, bool) {
+    match truth {
+        Some(satisfies) => (satisfies, !satisfies),
+        None => (false, false),
+    }
 }
 
 /// The kinds of answer a left value may give against the right ones under
@@ -666,19 +684,10 @@ fn ordered_pairs<T: Ord>(
     rights: &(impl Iterator<Item = T> + Clone),
     op: &BinaryOperator,
 ) -> RowKinds {
-    let satisfies: fn(&T, &T) -> bool = match op {
-        BinaryOperator::Eq => |a, b| a == b,
-        BinaryOperator::NotEq => |a, b| a != b,
-        BinaryOperator::Lt => |a, b| a < b,
-        BinaryOperator::LtEq => |a, b| a <= b,
-        BinaryOperator::Gt => |a, b| a > b,
-        BinaryOperator::GtEq => |a, b| a >= b,
-        _ => return RowKinds::ANY,
-    };
-    pair_certainties(lefts, rights, |a, b| {
-        let satisfies = satisfies(a, b);
-        (satisfies, !satisfies)
-    })
+    if ordered_truth(op, Ordering::Equal).is_none() {
+        return RowKinds::ANY;
+    }
+    pair_certainties(lefts, rights, |a, b| certainties(ordered_truth(op, a.cmp(b))))
 }
 
 /// The comparison of two expressions, forward.
@@ -2308,7 +2317,7 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_value_set_meets_nothing_and_a_boolean_ordering_stays_open() {
+    fn an_empty_value_set_meets_nothing_and_booleans_order_by_value() {
         // an empty value set meets no value
         let empty = Evaluation::<core::convert::Infallible>::new(
             Type::Builtin(BuiltinType::Integer),
@@ -2320,7 +2329,7 @@ mod tests {
             pair_analysis(&empty, &point(1), &Category::Number, &BinaryOperator::Eq),
             RowKinds::NONE,
         );
-        // a boolean pair under an ordering leaves every row open
+        // `true < true` fails for every row
         let flag = Evaluation::<core::convert::Infallible>::new(
             Type::Builtin(BuiltinType::Boolean),
             false,
@@ -2329,7 +2338,7 @@ mod tests {
         );
         assert_eq!(
             pair_analysis(&flag, &flag, &Category::Boolean, &BinaryOperator::Lt),
-            RowKinds::ANY,
+            RowKinds { all_true: false, all_false: true, mixed: false },
         );
         // an empty boolean side meets no value either
         let none = Evaluation::<core::convert::Infallible>::impossible(Type::Builtin(
