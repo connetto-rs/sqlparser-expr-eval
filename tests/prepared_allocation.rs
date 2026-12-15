@@ -2,31 +2,40 @@
 
 use core::{
     alloc::{GlobalAlloc, Layout},
+    cell::Cell,
     hint::black_box,
-    sync::atomic::{AtomicUsize, Ordering},
 };
 use std::alloc::System;
 
 use sqlparser_expr_eval::{
     ComparisonOperator, PreparedComparison, PreparedMembership, Quantifier, TextRules, Truth, Type,
     sql_values::postgres::{
-        BuiltinType, PgArray, PgBpchar, PgJsonb, PgNumeric, PgValue, PgValueRef,
+        BuiltinType, PgArray, PgBpchar, PgColumnRef, PgJsonb, PgNumeric, PgTextColumn, PgValue,
+        PgValueRef,
     },
 };
 
 #[expect(dead_code, reason = "the comparisons read no expression")]
 mod common;
 
-static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The allocations the calling thread made, so tests running beside it
+/// count none of theirs.
+fn allocations() -> usize {
+    ALLOCATIONS.with(Cell::get)
+}
 
 struct Counting;
 
 // SAFETY: every allocation and deallocation goes to `System` unchanged, so
-// `System`'s guarantees hold, and the counter is an atomic that never
-// allocates.
+// `System`'s guarantees hold, and the counter is a const-initialised
+// thread-local that never allocates and is skipped once destroyed.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
         // SAFETY: forwarding the unchanged layout to the system allocator.
         unsafe { System.alloc(layout) }
     }
@@ -98,12 +107,50 @@ fn applying_to_borrowed_values_allocates_nothing() {
         (PgValueRef::Array(&pair), PgValueRef::Array(&same_pair)),
     ];
     let mut truths = Vec::with_capacity(pairs.len() + 1);
-    let before = ALLOCATIONS.load(Ordering::Relaxed);
+    let before = allocations();
     for (comparison, (left, right)) in comparisons.iter().zip(pairs) {
         truths.push(comparison.apply(black_box(Some(&left)), black_box(Some(&right))));
     }
     truths.push(membership.apply(black_box(Some(&PgValueRef::Text(&row[..5])))));
-    let allocated = ALLOCATIONS.load(Ordering::Relaxed) - before;
+    let allocated = allocations() - before;
     assert_eq!(allocated, 0, "{truths:?}");
     assert!(truths.iter().all(|truth| *truth == Truth::True), "{truths:?}");
+}
+
+#[test]
+fn applying_to_columns_allocates_nothing() {
+    let integer = prepared(
+        BuiltinType::Integer,
+        TextRules::DEFAULT,
+        ComparisonOperator::Lt,
+        BuiltinType::Integer,
+    );
+    let text = prepared(BuiltinType::Text, TextRules::C, ComparisonOperator::Eq, BuiltinType::Text);
+    let membership = PreparedMembership::new(
+        text.clone(),
+        Quantifier::Any,
+        ["carol", "alice"].map(|name| Some(PgValue::Text(name.into()))),
+    );
+    let integers = [1, 5, 9];
+    let mut names = PgTextColumn::new();
+    for name in ["alice", "bob", "alice"] {
+        names.push(name).expect("a small column");
+    }
+    let (integers, names) = (PgColumnRef::Integer(&integers), PgColumnRef::Text(names.as_texts()));
+    let nulls = [false, true, false];
+    let mut truths = [[Truth::Undecided; 3]; 4];
+    let before = allocations();
+    integer.apply_column(
+        black_box(&integers),
+        Some(&nulls),
+        Some(&PgValueRef::Integer(6)),
+        &mut truths[0],
+    );
+    integer.apply_columns(black_box(&integers), None, &integers, Some(&nulls), &mut truths[1]);
+    text.apply_column(black_box(&names), None, Some(&PgValueRef::Text("alice")), &mut truths[2]);
+    membership.apply_column(black_box(&names), Some(&nulls), &mut truths[3]);
+    let allocated = allocations() - before;
+    assert_eq!(allocated, 0, "{truths:?}");
+    let (yes, no, null) = (Truth::True, Truth::False, Truth::Null);
+    assert_eq!(truths, [[yes, null, no], [no, null, no], [yes, no, yes], [yes, null, yes]]);
 }

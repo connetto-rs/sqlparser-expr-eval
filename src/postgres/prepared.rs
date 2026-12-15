@@ -1,6 +1,8 @@
 //! PostgreSQL's comparison of concrete values under operand types resolved
 //! once, for a consumer that applies one comparison to many value pairs.
 
+mod column;
+
 use alloc::{string::String, vec::Vec};
 use core::cmp::Ordering;
 
@@ -50,6 +52,19 @@ impl ComparisonOperator {
             BinaryOperator::GtEq => Self::GtEq,
             _ => return None,
         })
+    }
+
+    /// The operator that answers the same with its operands swapped, `<`
+    /// for `>` and `<=` for `>=`, the rest unchanged.
+    #[must_use]
+    pub const fn commuted(self) -> Self {
+        match self {
+            Self::Lt => Self::Gt,
+            Self::LtEq => Self::GtEq,
+            Self::Gt => Self::Lt,
+            Self::GtEq => Self::LtEq,
+            other => other,
+        }
     }
 
     /// The operator PostgreSQL calls on two non-`NULL` values.
@@ -285,12 +300,23 @@ impl PreparedComparison {
     pub fn apply(&self, left: Option<&PgValueRef<'_>>, right: Option<&PgValueRef<'_>>) -> Truth {
         match (left, right) {
             (Some(left), Some(right)) => self.pair(left, right),
-            _ if self.operator.strict() => Truth::Null,
-            // `IS [NOT] DISTINCT FROM` reads two `NULL`s as equal and a
-            // `NULL` as unequal to any value.
-            (None, None) => self.holds.truth(Ordering::Equal),
-            _ => self.holds.truth(Ordering::Less),
+            (None, None) => self.both_null(),
+            _ => self.one_null(),
         }
+    }
+
+    /// The answer for a `NULL` against a value. `IS [NOT] DISTINCT FROM`
+    /// reads a `NULL` as unequal to any value.
+    #[inline]
+    fn one_null(&self) -> Truth {
+        if self.operator.strict() { Truth::Null } else { self.holds.truth(Ordering::Less) }
+    }
+
+    /// The answer for two `NULL`s, which `IS [NOT] DISTINCT FROM` reads as
+    /// equal.
+    #[inline]
+    fn both_null(&self) -> Truth {
+        if self.operator.strict() { Truth::Null } else { self.holds.truth(Ordering::Equal) }
     }
 
     /// Whether [`apply`](Self::apply) answers every pair of non-`NULL` values
@@ -510,6 +536,37 @@ mod tests {
             assert_eq!(ComparisonOperator::from_binary(&operator.binary()), Some(operator));
         }
         assert_eq!(ComparisonOperator::from_binary(&BinaryOperator::Plus), None);
+    }
+
+    #[test]
+    fn a_commuted_operator_answers_the_swapped_pair_alike() {
+        let values = [None, Some(1), Some(2)];
+        for operator in [
+            ComparisonOperator::Eq,
+            ComparisonOperator::NotEq,
+            ComparisonOperator::Lt,
+            ComparisonOperator::LtEq,
+            ComparisonOperator::Gt,
+            ComparisonOperator::GtEq,
+            ComparisonOperator::IsDistinctFrom,
+            ComparisonOperator::IsNotDistinctFrom,
+        ] {
+            let (forward, swapped) = (
+                prepared(BuiltinType::Integer, operator),
+                prepared(BuiltinType::Integer, operator.commuted()),
+            );
+            for left in values {
+                for right in values {
+                    let (left, right) =
+                        (left.map(PgValueRef::Integer), right.map(PgValueRef::Integer));
+                    assert_eq!(
+                        forward.apply(left.as_ref(), right.as_ref()),
+                        swapped.apply(right.as_ref(), left.as_ref()),
+                        "{left:?} {operator:?} {right:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
