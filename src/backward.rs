@@ -12,7 +12,7 @@ use core::{cell::Cell, fmt::Debug, ops::Bound};
 use sql_values::postgres::{BuiltinType, IntervalTypmod, PgNumeric, PgValue};
 use sqlparser::ast::{
     Array, BinaryOperator, CaseWhen, CastKind, CharacterLength, DataType, Expr, Function,
-    FunctionArguments, InTarget, Query, UnaryOperator,
+    FunctionArguments, InTarget, LikeKind, Query, UnaryOperator,
 };
 
 use super::{
@@ -580,7 +580,14 @@ fn shape<D: EvalDialect, C: Context>(
         Expr::In { expr: value, target, negated, .. } => {
             in_target(state, value, target, *negated, outcomes)
         }
-        Expr::Like { negated, any: false, expr: subject, pattern, escape_char } => {
+        Expr::Like {
+            negated,
+            any: false,
+            kind: LikeKind::Like,
+            expr: subject,
+            pattern,
+            escape_char,
+        } => {
             pattern_input(
                 state,
                 subject,

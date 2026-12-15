@@ -3007,6 +3007,42 @@ fn special_syntax_stays_unknown_under_the_generic_dialect() {
 }
 
 #[test]
+fn an_oracle_character_counting_like_is_read_as_a_form_the_reading_does_not_model() {
+    let parse_generic = |sql: &str| {
+        Parser::new(&GenericDialect {})
+            .try_with_sql(sql)
+            .expect("parses")
+            .parse_expr()
+            .expect("parses")
+    };
+    let dialect = PostgreSqlDialect {};
+    let options = PostgreSqlOptions::default();
+    let reading = |sql: &str| {
+        evaluate(&parse_generic(sql), &dialect, &options, &mut context(), &Guarantees::new())
+            .expect("the context resolves")
+    };
+    let guarantee = |sql: &str| {
+        implied(
+            &parse_generic(sql),
+            Outcomes::TRUE,
+            &dialect,
+            &options,
+            &mut context(),
+            &Guarantees::new(),
+        )
+        .expect("the context resolves")
+        .reference(&"x".to_string())
+        .cloned()
+    };
+    assert!(!reading("'abc' LIKE 'a%'").may_be_null());
+    assert!(guarantee("x LIKE 'a'").is_some_and(|x| !x.may_be_null()));
+    for kind in ["LIKEC", "LIKE2", "LIKE4"] {
+        assert!(reading(&format!("'abc' {kind} 'a%'")).may_be_null(), "{kind}");
+        assert_eq!(guarantee(&format!("x {kind} 'a'")), None, "{kind}");
+    }
+}
+
+#[test]
 fn extract_of_a_non_constant_source_may_raise() {
     let mut context = extracting();
     context.columns.push(("d".into(), column(Type::Builtin(BuiltinType::Date), true)));

@@ -298,7 +298,7 @@ pub(crate) fn narrowing<D: crate::EvalDialect, C: crate::Context>(
     context: &mut C,
     expression: &sqlparser::ast::Expr,
 ) -> Result<Narrowing, C::Error> {
-    use sqlparser::ast::Expr;
+    use sqlparser::ast::{Expr, LikeKind};
     if !context.has_catalog() {
         return Ok(Narrowing::Structural);
     }
@@ -324,7 +324,7 @@ pub(crate) fn narrowing<D: crate::EvalDialect, C: crate::Context>(
         Expr::AnyOp { right, .. } | Expr::AllOp { right, .. } => {
             quantified_operator(context, expression, right)?
         }
-        Expr::Like { any: false, negated, .. } => {
+        Expr::Like { any: false, kind: LikeKind::Like, negated, .. } => {
             let Some(resolution) = context.pattern_coercions(expression)? else {
                 return Ok(Narrowing::Unsupported);
             };
