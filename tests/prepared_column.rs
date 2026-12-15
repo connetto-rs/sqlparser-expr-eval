@@ -220,6 +220,7 @@ fn check(name: &str, left: &Side, right: &Side, context: &common::Ctx) {
                 }
             }
             for (left_column, left_marks, right_column, right_marks) in [
+                (left_owned.view(), None, right_owned.view(), None),
                 (
                     left_owned.view(),
                     Some(&left_nulls[..]),
@@ -295,6 +296,42 @@ fn check_membership(name: &str, left: &Side, right: &Side, context: &common::Ctx
                 }
             }
         }
+    }
+}
+
+/// A constant of another type than its side's settles nothing, as `apply`
+/// answers it.
+#[test]
+fn a_constant_of_another_type_answers_as_apply() {
+    let context = context();
+    let mut names = PgTextColumn::new();
+    for name in ["alice", "bob  "] {
+        names.push(name).expect("a small column");
+    }
+    let floats = [PgFloat8::from(1.5), PgFloat8::from(2.0)];
+    let reals = [PgFloat4::from(1.5), PgFloat4::from(2.0)];
+    for (ty, column, constant) in [
+        (BuiltinType::Text, PgColumnRef::Text(names.as_texts()), PgValueRef::Integer(1)),
+        (BuiltinType::Bpchar(None), PgColumnRef::Bpchar(names.as_texts()), PgValueRef::Integer(1)),
+        (BuiltinType::DoublePrecision, PgColumnRef::Float8(&floats), PgValueRef::Text("1.5")),
+        (BuiltinType::Real, PgColumnRef::Float4(&reals), PgValueRef::Text("1.5")),
+    ] {
+        let ty = Type::Builtin(ty);
+        let comparison = PreparedComparison::new(
+            &ty,
+            TextRules::DEFAULT,
+            ComparisonOperator::Eq,
+            &ty,
+            TextRules::DEFAULT,
+            &context,
+        )
+        .expect("the type compares with itself");
+        let mut out = [Truth::True; 2];
+        comparison.apply_column(&column, None, Some(&constant), &mut out);
+        let expected: Vec<_> =
+            column.iter().map(|value| comparison.apply(Some(&value), Some(&constant))).collect();
+        assert_eq!(out.to_vec(), expected, "{ty:?} against {constant:?}");
+        assert_eq!(expected, [Truth::Undecided; 2], "{ty:?} against {constant:?}");
     }
 }
 
