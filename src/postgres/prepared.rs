@@ -1,0 +1,412 @@
+//! PostgreSQL's comparison of concrete values under operand types resolved
+//! once, for a consumer that applies one comparison to many value pairs.
+
+use alloc::{string::String, vec::Vec};
+
+use sql_values::postgres::{PgFloat8, PgValue};
+use sqlparser::ast::BinaryOperator;
+
+use super::comparison::PairRule;
+use crate::{
+    Context, Type,
+    domain::{Evaluation, Values},
+    forward::fold::{Category, ordered_truth, text_truth},
+    scalar::{ScalarType, TextRules, ValueOrder},
+};
+
+/// A comparison operator PostgreSQL applies to two values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ComparisonOperator {
+    /// `=`.
+    Eq,
+    /// `<>`.
+    NotEq,
+    /// `<`.
+    Lt,
+    /// `<=`.
+    LtEq,
+    /// `>`.
+    Gt,
+    /// `>=`.
+    GtEq,
+    /// `IS DISTINCT FROM`, under the operand types' `=`.
+    IsDistinctFrom,
+    /// `IS NOT DISTINCT FROM`, under the operand types' `=`.
+    IsNotDistinctFrom,
+}
+
+impl ComparisonOperator {
+    /// The strict operator `op` names, `None` for any other binary operator.
+    #[must_use]
+    pub fn from_binary(op: &BinaryOperator) -> Option<Self> {
+        Some(match op {
+            BinaryOperator::Eq => Self::Eq,
+            BinaryOperator::NotEq => Self::NotEq,
+            BinaryOperator::Lt => Self::Lt,
+            BinaryOperator::LtEq => Self::LtEq,
+            BinaryOperator::Gt => Self::Gt,
+            BinaryOperator::GtEq => Self::GtEq,
+            _ => return None,
+        })
+    }
+
+    /// The operator PostgreSQL calls on two non-`NULL` values.
+    fn binary(self) -> BinaryOperator {
+        match self {
+            Self::Eq | Self::IsDistinctFrom | Self::IsNotDistinctFrom => BinaryOperator::Eq,
+            Self::NotEq => BinaryOperator::NotEq,
+            Self::Lt => BinaryOperator::Lt,
+            Self::LtEq => BinaryOperator::LtEq,
+            Self::Gt => BinaryOperator::Gt,
+            Self::GtEq => BinaryOperator::GtEq,
+        }
+    }
+
+    /// Whether a `NULL` operand makes the answer `NULL`.
+    fn strict(self) -> bool {
+        !matches!(self, Self::IsDistinctFrom | Self::IsNotDistinctFrom)
+    }
+}
+
+/// What PostgreSQL answers for a comparison of concrete values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Truth {
+    /// `true`.
+    True,
+    /// `false`.
+    False,
+    /// `NULL`.
+    Null,
+    /// The evaluator cannot tell which answer PostgreSQL gives, whether
+    /// `true`, `false`, `NULL` or an error.
+    Undecided,
+    /// PostgreSQL raises the error.
+    Raises(ComparisonError),
+}
+
+impl Truth {
+    fn of(truth: Option<bool>) -> Self {
+        match truth {
+            Some(true) => Self::True,
+            Some(false) => Self::False,
+            None => Self::Undecided,
+        }
+    }
+
+    fn negated(self) -> Self {
+        match self {
+            Self::True => Self::False,
+            Self::False => Self::True,
+            other => other,
+        }
+    }
+}
+
+/// An error PostgreSQL raises comparing two values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ComparisonError {
+    /// Two texts under conflicting implicit collations, which leave the
+    /// comparison without a collation.
+    IndeterminateCollation,
+    /// A `numeric` past the range of `double precision`, read as one to
+    /// compare with a `double precision`.
+    NumericValueOutOfRange,
+}
+
+impl ComparisonError {
+    /// The SQLSTATE PostgreSQL reports the error with.
+    #[must_use]
+    pub const fn sqlstate(self) -> &'static str {
+        match self {
+            Self::IndeterminateCollation => "42P22",
+            Self::NumericValueOutOfRange => "22003",
+        }
+    }
+}
+
+/// How a prepared comparison decides a pair of non-`NULL` values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Rule {
+    /// The values compare in their own order.
+    Values,
+    /// Enum labels, and arrays of them, compare in declaration order.
+    Labels(Vec<String>),
+    /// Texts compare under the resolved collation, a `char(n)` without its
+    /// trailing spaces.
+    Text { rules: TextRules, padded: bool },
+    /// Numbers compare as `double precision`.
+    Float8,
+    /// The collations conflict, so every pair raises.
+    Raises(ComparisonError),
+    /// The evaluator does not model the values.
+    Undecided,
+}
+
+/// A comparison operator resolved against two operand types, applied to
+/// value pairs without a [`Context`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedComparison {
+    operator: ComparisonOperator,
+    rule: Rule,
+}
+
+impl PreparedComparison {
+    /// `operator` between a value of `left_type` under `left_collation` and a
+    /// value of `right_type` under `right_collation`, the types the resolved
+    /// operator takes once its coercions apply. `None` when PostgreSQL has
+    /// no such comparison or a side is an untyped literal.
+    #[must_use]
+    pub fn new<C: Context>(
+        left_type: &Type<C::Type>,
+        left_collation: TextRules,
+        operator: ComparisonOperator,
+        right_type: &Type<C::Type>,
+        right_collation: TextRules,
+        context: &C,
+    ) -> Option<Self> {
+        let side = |ty: &Type<C::Type>, collation| {
+            Evaluation::new(ty.clone(), false, false, Values::none()).with_collation(collation)
+        };
+        let (left, right) = (side(left_type, left_collation), side(right_type, right_collation));
+        if left.is_untyped() || right.is_untyped() {
+            return None;
+        }
+        let rules = || TextRules::resolved(left_collation, right_collation);
+        let rule = match PairRule::of(&left, &operator.binary(), &right, context) {
+            PairRule::Refused => return None,
+            PairRule::ConflictingCollations => {
+                Rule::Raises(ComparisonError::IndeterminateCollation)
+            }
+            PairRule::Open { .. } | PairRule::Real => Rule::Undecided,
+            PairRule::Ordered
+            | PairRule::Category(Category::Number | Category::Boolean | Category::Timestamp) => {
+                Rule::Values
+            }
+            PairRule::Bpchar => {
+                if TextRules::conflicting(left_collation, right_collation) {
+                    Rule::Raises(ComparisonError::IndeterminateCollation)
+                } else {
+                    Rule::Text { rules: rules().unwrap_or(TextRules::UNKNOWN), padded: true }
+                }
+            }
+            PairRule::Float8 => Rule::Float8,
+            PairRule::Category(Category::Text(..)) => {
+                Rule::Text { rules: rules().unwrap_or(TextRules::UNKNOWN), padded: false }
+            }
+            PairRule::Category(Category::Enum(labels)) => Rule::Labels(labels.to_vec()),
+            // Text elements order under their collation, which decides only
+            // what its rules allow.
+            PairRule::Category(Category::Array(ScalarType::Text(rules), _)) => {
+                let equality =
+                    matches!(operator.binary(), BinaryOperator::Eq | BinaryOperator::NotEq);
+                if rules.identity_equality && (rules.byte_order || equality) {
+                    Rule::Values
+                } else {
+                    Rule::Undecided
+                }
+            }
+            PairRule::Category(Category::Array(_, order)) => {
+                match order {
+                    Some(ValueOrder::Values) => Rule::Values,
+                    Some(ValueOrder::Labels(labels)) => Rule::Labels(labels.to_vec()),
+                    None => Rule::Undecided,
+                }
+            }
+        };
+        Some(Self { operator, rule })
+    }
+
+    /// What PostgreSQL answers for `left` against `right`, `None` standing
+    /// for `NULL`. Each value is one of its prepared type.
+    #[must_use]
+    pub fn apply(&self, left: Option<&PgValue>, right: Option<&PgValue>) -> Truth {
+        let (left, right) = match (left, right) {
+            (Some(left), Some(right)) => (left, right),
+            _ if self.operator.strict() => return Truth::Null,
+            (None, None) => {
+                return self.distinctness(Truth::True);
+            }
+            _ => return self.distinctness(Truth::False),
+        };
+        let equal = self.pair(left, right);
+        if self.operator.strict() { equal } else { self.distinctness(equal) }
+    }
+
+    /// The answer of `IS [NOT] DISTINCT FROM` once its operands are `equal`.
+    fn distinctness(&self, equal: Truth) -> Truth {
+        if self.operator == ComparisonOperator::IsDistinctFrom { equal.negated() } else { equal }
+    }
+
+    /// The operator applied to two non-`NULL` values.
+    fn pair(&self, left: &PgValue, right: &PgValue) -> Truth {
+        let op = self.operator.binary();
+        match &self.rule {
+            Rule::Values => Truth::of(ordered_truth(&op, ValueOrder::Values.compare(left, right))),
+            Rule::Labels(labels) => {
+                Truth::of(ordered_truth(&op, ValueOrder::Labels(labels).compare(left, right)))
+            }
+            Rule::Text { rules, padded } => {
+                match (text(left, *padded), text(right, *padded)) {
+                    (Some(left), Some(right)) => Truth::of(text_truth(*rules, &op, left, right)),
+                    _ => Truth::Undecided,
+                }
+            }
+            Rule::Float8 => {
+                match (float8(left), float8(right)) {
+                    (Err(error), _) | (_, Err(error)) => Truth::Raises(error),
+                    (Ok(Some(left)), Ok(Some(right))) => {
+                        Truth::of(ordered_truth(&op, left.cmp(&right)))
+                    }
+                    _ => Truth::Undecided,
+                }
+            }
+            Rule::Raises(error) => Truth::Raises(*error),
+            Rule::Undecided => Truth::Undecided,
+        }
+    }
+}
+
+/// The text a value compares by, a `char(n)` without its trailing spaces.
+fn text(value: &PgValue, padded: bool) -> Option<&str> {
+    match value {
+        PgValue::Bpchar(bpchar) if padded => Some(bpchar.as_text()),
+        PgValue::Text(text) if !padded => Some(text),
+        _ => None,
+    }
+}
+
+/// A number read as `double precision`, as PostgreSQL's implicit cast reads
+/// it, `None` for a value that is not a number.
+fn float8(value: &PgValue) -> Result<Option<PgFloat8>, ComparisonError> {
+    match value {
+        PgValue::Integer(integer) => Ok(Some(PgFloat8::from_integer(*integer))),
+        PgValue::Numeric(numeric) => {
+            PgFloat8::from_numeric(numeric)
+                .map(Some)
+                .map_err(|_| ComparisonError::NumericValueOutOfRange)
+        }
+        PgValue::Float8(float) => Ok(Some(*float)),
+        _ => Ok(None),
+    }
+}
+
+/// Which of the elements a value must satisfy the comparison against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Quantifier {
+    /// `ANY`, which `IN` reads as with `=`.
+    Any,
+    /// `ALL`, which `NOT IN` reads as with `<>`.
+    All,
+}
+
+/// A prepared comparison of one value against the elements of a constant
+/// list or array, as `IN`, `NOT IN`, `op ANY` and `op ALL` apply it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedMembership {
+    comparison: PreparedComparison,
+    quantifier: Quantifier,
+    elements: Vec<Option<PgValue>>,
+}
+
+impl PreparedMembership {
+    /// `comparison` under `quantifier` against `elements`, each `None` for a
+    /// `NULL` element, in the order PostgreSQL compares them.
+    #[must_use]
+    pub fn new(
+        comparison: PreparedComparison,
+        quantifier: Quantifier,
+        elements: impl IntoIterator<Item = Option<PgValue>>,
+    ) -> Self {
+        Self { comparison, quantifier, elements: elements.into_iter().collect() }
+    }
+
+    /// What PostgreSQL answers for `value`, `None` standing for `NULL`. The
+    /// first element that settles the quantifier stops the comparison, so an
+    /// error a later element would raise is never reached.
+    #[must_use]
+    pub fn apply(&self, value: Option<&PgValue>) -> Truth {
+        let settles = match self.quantifier {
+            Quantifier::Any => Truth::True,
+            Quantifier::All => Truth::False,
+        };
+        // No element leaves the quantifier unsettled, even for a `NULL`
+        // value.
+        if self.elements.is_empty() {
+            return settles.negated();
+        }
+        if value.is_none() && self.comparison.operator.strict() {
+            return Truth::Null;
+        }
+        let mut null = false;
+        for element in &self.elements {
+            match self.comparison.apply(value, element.as_ref()) {
+                Truth::Null => null = true,
+                // An undecided element may settle the quantifier or raise
+                // before the ones after it.
+                answer @ (Truth::Undecided | Truth::Raises(_)) => return answer,
+                answer if answer == settles => return settles,
+                Truth::True | Truth::False => {}
+            }
+        }
+        if null { Truth::Null } else { settles.negated() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sql_values::postgres::{BuiltinType, PgNumeric};
+
+    use super::*;
+    use crate::test_context::ColumnContext;
+
+    fn prepared(ty: BuiltinType, operator: ComparisonOperator) -> PreparedComparison {
+        let ty = Type::Builtin(ty);
+        PreparedComparison::new(
+            &ty,
+            TextRules::DEFAULT,
+            operator,
+            &ty,
+            TextRules::DEFAULT,
+            &ColumnContext::new(),
+        )
+        .expect("the type compares with itself")
+    }
+
+    #[test]
+    fn a_numeric_past_double_precision_raises_against_a_float() {
+        let comparison = PreparedComparison::new(
+            &Type::Builtin(BuiltinType::Numeric(None)),
+            TextRules::DEFAULT,
+            ComparisonOperator::Lt,
+            &Type::Builtin(BuiltinType::DoublePrecision),
+            TextRules::DEFAULT,
+            &ColumnContext::new(),
+        )
+        .expect("numeric compares with double precision");
+        let huge = PgValue::Numeric(PgNumeric::parse("1e400").expect("a numeric"));
+        let one = PgValue::Float8(PgFloat8::from_integer(1));
+        assert_eq!(
+            comparison.apply(Some(&huge), Some(&one)),
+            Truth::Raises(ComparisonError::NumericValueOutOfRange)
+        );
+        assert_eq!(comparison.apply(None, Some(&one)), Truth::Null);
+    }
+
+    #[test]
+    fn a_membership_stops_at_the_first_settling_element() {
+        let comparison = prepared(BuiltinType::Integer, ComparisonOperator::Eq);
+        let one = PgValue::Integer(1);
+        let list = |elements: &[Option<i64>], quantifier| {
+            PreparedMembership::new(
+                comparison.clone(),
+                quantifier,
+                elements.iter().map(|element| element.map(PgValue::Integer)),
+            )
+        };
+        assert_eq!(list(&[Some(2), None, Some(1)], Quantifier::Any).apply(Some(&one)), Truth::True);
+        assert_eq!(list(&[Some(2), None], Quantifier::Any).apply(Some(&one)), Truth::Null);
+        assert_eq!(list(&[], Quantifier::Any).apply(None), Truth::False);
+        assert_eq!(list(&[], Quantifier::All).apply(None), Truth::True);
+        assert_eq!(list(&[Some(1)], Quantifier::Any).apply(None), Truth::Null);
+    }
+}

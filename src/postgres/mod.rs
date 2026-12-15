@@ -5,6 +5,7 @@ mod calls;
 mod cast;
 mod comparison;
 mod pattern;
+mod prepared;
 mod regex;
 mod syntax;
 
@@ -14,6 +15,9 @@ pub(crate) use arithmetic::{arithmetic, literal_numeric_scale};
 pub(crate) use calls::{extremum, numeric_call_scale};
 pub(crate) use cast::{cast_raises, numeric_typmod_raises};
 pub use pattern::{regex_longest_match, regex_matches_empty};
+pub use prepared::{
+    ComparisonError, ComparisonOperator, PreparedComparison, PreparedMembership, Quantifier, Truth,
+};
 use sql_values::postgres::{BuiltinType, PgValue};
 use sqlparser::{
     ast::{BinaryOperator, CastKind, DataType, Expr, Function, Value},
