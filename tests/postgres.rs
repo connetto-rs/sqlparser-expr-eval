@@ -549,6 +549,35 @@ fn a_possible_raise_of_one_sqlstate_names_it() {
 }
 
 #[test]
+fn numeric_arithmetic_raises_where_its_result_may_overflow_numeric() {
+    let context = || {
+        Ctx::with_columns(vec![
+            ("i".into(), column(Type::Builtin(BuiltinType::Integer), false)),
+            ("n".into(), column(Type::Builtin(BuiltinType::Numeric(None)), false)),
+        ])
+    };
+    // PostgreSQL 18 raises 22003 for each of these over the largest numeric.
+    for sql in ["n + n", "n - i", "i * n", "n * n"] {
+        assert_eq!(
+            read(context(), sql).raises(),
+            Raises::Only(pg::NUMERIC_VALUE_OUT_OF_RANGE),
+            "{sql}"
+        );
+    }
+    // Bounded operands keep within the numeric range.
+    assert_eq!(read(context(), "1.5 * i").raises(), Raises::Never);
+    // A quotient may also overflow when the divisor may be below one.
+    for sql in ["n / n", "1e114689 / n"] {
+        assert_eq!(read(context(), sql).raises(), Raises::Any, "{sql}");
+    }
+    // A remainder, a quotient of an integer or over a nonzero integer, and a
+    // dividend small enough over the smallest numeric never overflow.
+    for sql in ["n % n", "i / n", "n / i", "1e114688 / n"] {
+        assert_eq!(read(context(), sql).raises(), Raises::Only(pg::DIVISION_BY_ZERO), "{sql}");
+    }
+}
+
+#[test]
 fn a_comparison_across_datetime_types_never_raises() {
     let context = || {
         Ctx::with_columns(vec![

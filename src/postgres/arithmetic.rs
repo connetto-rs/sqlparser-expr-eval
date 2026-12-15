@@ -113,8 +113,39 @@ pub(crate) fn arithmetic<C: Context>(
     }
     let left_interval = number_bounds(left.values());
     let right_interval = number_bounds(right.values());
+    let quotient_overflows = category == ScalarType::Numeric
+        && *op == BinaryOperator::Divide
+        && quotient_may_overflow(&left.scalar(context), &left_interval, &right.scalar(context));
+    let raises = raises | Raises::Only(pg::NUMERIC_VALUE_OUT_OF_RANGE).when(quotient_overflows);
     let (values, raises) = interval_values(op, &category, &left_interval, &right_interval, raises);
     Evaluation::new(ty, null, raises, values).with_numeric_scale(scale)
+}
+
+/// Whether a `numeric` quotient may pass the largest `numeric`, as a dividend
+/// over the smallest nonzero `numeric` divisor does. A nonzero integer
+/// divisor shrinks the dividend, and an integer dividend is too small to
+/// overflow over any divisor.
+fn quotient_may_overflow(
+    dividend_type: &ScalarType,
+    dividend: &Interval<PgNumeric>,
+    divisor_type: &ScalarType,
+) -> bool {
+    if matches!(dividend_type, ScalarType::Integer(_))
+        || matches!(divisor_type, ScalarType::Integer(_))
+    {
+        return false;
+    }
+    let dividend = finite_bounds(dividend);
+    [dividend.low, dividend.high].iter().any(|bound| {
+        match bound {
+            Bound::Included(value) | Bound::Excluded(value) => {
+                PgNumeric::parse("1e-16383")
+                    .and_then(|smallest| value.checked_div(&smallest))
+                    .is_err()
+            }
+            Bound::Unbounded => true,
+        }
+    })
 }
 
 /// The display scales of finite numeric arithmetic results.
@@ -655,6 +686,14 @@ fn interval_values(
         }
         _ => None,
     };
+    // A `numeric` sum, difference or product whose interval is unbounded,
+    // past an operand's or where a bound overflowed, may overflow.
+    if *ty == ScalarType::Numeric
+        && matches!(op, BinaryOperator::Plus | BinaryOperator::Minus | BinaryOperator::Multiply)
+        && interval.as_ref().is_none_or(reaches_unbounded)
+    {
+        raises |= Raises::Only(pg::NUMERIC_VALUE_OUT_OF_RANGE);
+    }
     if let Some(mut interval) = interval {
         if matches!(ty, ScalarType::Integer(_)) {
             interval = integer_result_interval(&interval);
