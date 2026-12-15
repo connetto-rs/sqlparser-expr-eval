@@ -497,6 +497,11 @@ fn a_constant_that_always_raises_answers_the_sqlstate_postgresql_raises() {
         ("id / 0 = 1", pg::DIVISION_BY_ZERO),
         ("ARRAY['{{{{{{1}}}}}}'::int[], '{1}'::int[]]", pg::PROGRAM_LIMIT_EXCEEDED),
         ("ARRAY['{{1}}'::int[], '{1}'::int[]]", pg::ARRAY_SUBSCRIPT_ERROR),
+        ("9e131071 * 10", pg::NUMERIC_VALUE_OUT_OF_RANGE),
+        ("DATE '5874897-12-31' + 1", pg::DATETIME_FIELD_OVERFLOW),
+        ("DATE 'infinity' - DATE '2024-01-01'", pg::DATETIME_FIELD_OVERFLOW),
+        ("CAST(DATE '5874897-12-31' AS timestamp)", pg::DATETIME_FIELD_OVERFLOW),
+        ("INTERVAL 'abc'", pg::INVALID_DATETIME_FORMAT),
     ] {
         let evaluation = read(context(), sql);
         assert!(evaluation.always_raises(), "{sql}");
@@ -1810,6 +1815,12 @@ fn a_refused_double_precision_operation_always_raises() {
         assert_eq!(evaluation.constant(), None, "{sql}");
         assert!(evaluation.always_raises(), "{sql}");
     }
+    for (sql, sqlstate) in [
+        ("CAST(1e308 AS FLOAT8) * 10", pg::NUMERIC_VALUE_OUT_OF_RANGE),
+        ("sqrt(CAST(-1 AS FLOAT8))", pg::INVALID_ARGUMENT_FOR_POWER_FUNCTION),
+    ] {
+        assert_eq!(read(floats(), sql).raises(), Raises::Only(sqlstate), "{sql}");
+    }
     // PostgreSQL 18.7 refuses the member as it builds the list, which the
     // reading keeps as a possible raise.
     assert!(read(floats(), "CAST(1.5 AS FLOAT8) IN (1, CAST(1e400 AS NUMERIC))").may_raise());
@@ -2996,6 +3007,17 @@ fn folded_extract(sql: &str) -> Option<String> {
         return Some("ERROR".into());
     }
     evaluation.constant().map(ToString::to_string)
+}
+
+#[test]
+fn an_unsupported_extract_unit_raises_the_sqlstate_postgresql_raises() {
+    for (sql, sqlstate) in [
+        ("pg_catalog.extract('hour', DATE '2026-12-06')", pg::FEATURE_NOT_SUPPORTED),
+        ("pg_catalog.extract('dow', INTERVAL '1 day')", pg::FEATURE_NOT_SUPPORTED),
+        ("pg_catalog.extract('foo', DATE '2026-12-06')", pg::INVALID_PARAMETER_VALUE),
+    ] {
+        assert_eq!(read(extracting(), sql).raises(), Raises::Only(sqlstate), "{sql}");
+    }
 }
 
 #[test]

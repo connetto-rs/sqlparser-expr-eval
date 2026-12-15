@@ -67,7 +67,7 @@ pub(super) fn interval<H: Clone + Ord + core::fmt::Debug>(
     };
     match sql_values::postgres::parse_interval_typmod(text, modifier) {
         Ok(value) => Evaluation::known(PgValue::Interval(value), ty),
-        Err(_) => Evaluation::raising(ty, None),
+        Err(error) => Evaluation::raising(ty, Some(error.sqlstate())),
     }
 }
 

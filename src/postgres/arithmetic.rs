@@ -199,7 +199,7 @@ fn fold_float8<C: Context>(
     match operands {
         Ok((left, right)) => {
             Some(operation(left, right).map_or_else(
-                |_| Evaluation::raising(ty.cloned(), None),
+                |error| Evaluation::raising(ty.cloned(), Some(error.sqlstate())),
                 |value| Evaluation::known(PgValue::Float8(value), ty.cloned()),
             ))
         }
@@ -280,7 +280,7 @@ fn date_day_differences(
                 Ok(days) => {
                     differences.insert(PgValue::Integer(i64::from(days)));
                 }
-                Err(_) => raises |= Raises::Any,
+                Err(error) => raises |= Raises::Only(error.sqlstate()),
             }
         }
     }
@@ -377,7 +377,7 @@ fn date_days<C: Context>(
                 Ok(shifted) => {
                     values.insert(PgValue::Date(shifted));
                 }
-                Err(_) => raises |= Raises::Any,
+                Err(error) => raises |= Raises::Only(error.sqlstate()),
             }
         }
     }
@@ -600,7 +600,7 @@ fn fold_arithmetic(
             BinaryOperator::Modulo => left.checked_rem(&right),
             _ => return Err(Raises::Never),
         }
-        .map_err(|_| Raises::Any)?;
+        .map_err(|error| Raises::Only(error.sqlstate()))?;
         Ok(PgValue::Numeric(result))
     }
 }

@@ -1740,7 +1740,7 @@ pub(crate) fn datetime_widened<Handle: Clone + Ord + Debug>(
             Ok(timestamp) => {
                 values.insert(PgValue::Timestamp(timestamp));
             }
-            Err(_) => raises |= Raises::Any,
+            Err(error) => raises |= Raises::Only(error.sqlstate()),
         }
     }
     Some(Evaluation::new(target.clone(), null, raises, Values::Listed(values)))
