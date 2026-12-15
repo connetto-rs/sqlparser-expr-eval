@@ -336,3 +336,9 @@ fn a_form_the_reading_models_no_further_still_types_as_boolean() {
     }
     assert_eq!(read(context(), "x # 1").ty(), None);
 }
+
+#[test]
+fn a_bitwise_not_stays_open_under_the_conservative_dialect() {
+    let evaluation = read(context(), "~x");
+    assert_eq!((evaluation.ty(), evaluation.raises()), (None, Raises::Any));
+}

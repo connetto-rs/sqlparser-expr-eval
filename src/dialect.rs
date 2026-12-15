@@ -6,7 +6,7 @@ use core::{fmt::Debug, ops::Bound};
 use sql_values::postgres::BuiltinType;
 use sqlparser::ast::{
     BinaryOperator, CastKind, CharacterLength, DataType, ExactNumberInfo, Expr, Function,
-    FunctionArg, FunctionArgExpr, FunctionArguments,
+    FunctionArg, FunctionArgExpr, FunctionArguments, UnaryOperator,
 };
 
 use crate::{
@@ -148,6 +148,19 @@ pub trait EvalDialect {
             Raises::Any,
             Values::Unlisted(Unlisted::any()),
         )
+    }
+
+    /// The result of the prefix operator `op` other than `NOT`, `-` and `+`
+    /// over `inner`, `None` where the dialect does not model it.
+    fn prefix_operator<C: Context>(
+        &self,
+        op: UnaryOperator,
+        inner: &Evaluation<C::Type>,
+        options: &Self::Options,
+        context: &C,
+    ) -> Option<Evaluation<C::Type>> {
+        let _ = (op, inner, options, context);
+        None
     }
 
     /// Whether `+inner` keeps `inner`'s values, as a sign over a number does.
