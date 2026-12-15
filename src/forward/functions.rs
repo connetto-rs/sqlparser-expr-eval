@@ -311,7 +311,7 @@ pub(super) fn fold_builtin<C: Context>(
         }
         Builtin::Btrim => fold_btrim(arguments).map(|folded| folded.with_type(returns)),
         Builtin::Abs if scalar::is_double_precision(returns.as_ref(), context) => {
-            fold_float8(arguments, returns, |value| Ok(value.abs()), false, context)
+            fold_float8(arguments, returns, |value| Ok(value.abs()), Raises::Never, context)
         }
         Builtin::Abs => fold_abs(arguments, returns, context),
         Builtin::Concat => fold_concat(arguments).map(|folded| folded.with_type(returns)),
@@ -319,7 +319,7 @@ pub(super) fn fold_builtin<C: Context>(
         Builtin::StringToArray => fold_string_to_array(arguments, returns),
         Builtin::Mod => fold_mod(arguments, returns, context),
         Builtin::Sign if scalar::is_double_precision(returns.as_ref(), context) => {
-            fold_float8(arguments, returns, |value| Ok(value.sign()), false, context)
+            fold_float8(arguments, returns, |value| Ok(value.sign()), Raises::Never, context)
         }
         Builtin::Sign => fold_sign(arguments, returns, context),
         Builtin::Extract => fold_extract(arguments, returns, context),
@@ -339,7 +339,7 @@ pub(super) fn fold_builtin<C: Context>(
         {
             let operation =
                 if builtin == Builtin::Round { PgFloat8::round } else { PgFloat8::trunc };
-            fold_float8(arguments, returns, |value| Ok(operation(value)), false, context)
+            fold_float8(arguments, returns, |value| Ok(operation(value)), Raises::Never, context)
         }
         Builtin::Round => fold_round(arguments, returns, false, context),
         Builtin::Trunc => fold_round(arguments, returns, true, context),
@@ -347,12 +347,14 @@ pub(super) fn fold_builtin<C: Context>(
             if scalar::is_double_precision(returns.as_ref(), context) =>
         {
             let operation = if builtin == Builtin::Ceil { PgFloat8::ceil } else { PgFloat8::floor };
-            fold_float8(arguments, returns, |value| Ok(operation(value)), false, context)
+            fold_float8(arguments, returns, |value| Ok(operation(value)), Raises::Never, context)
         }
         Builtin::Ceil | Builtin::Floor => fold_whole(builtin, arguments, returns, context),
         Builtin::Sqrt if scalar::is_double_precision(returns.as_ref(), context) => {
-            fold_float8(arguments, returns, PgFloat8::checked_sqrt, true, context)
+            let negative = Raises::Only(pg::INVALID_ARGUMENT_FOR_POWER_FUNCTION);
+            fold_float8(arguments, returns, PgFloat8::checked_sqrt, negative, context)
         }
+        Builtin::Sqrt => fold_numeric_sqrt(arguments, returns, context),
         // A constructor answers a finite value or raises, and `to_timestamp`
         // of an epoch keeps its infinity.
         Builtin::MakeDate | Builtin::MakeTimestamp => {
@@ -365,12 +367,7 @@ pub(super) fn fold_builtin<C: Context>(
             let values = Values::Unlisted(Unlisted::over(returns.as_ref(), &operands));
             Some(unsettled_call(returns, arguments, values))
         }
-        Builtin::Sqrt
-        | Builtin::Min
-        | Builtin::Max
-        | Builtin::Avg
-        | Builtin::Sum
-        | Builtin::Power => None,
+        Builtin::Min | Builtin::Max | Builtin::Avg | Builtin::Sum | Builtin::Power => None,
     }
 }
 
@@ -467,32 +464,30 @@ pub(crate) fn builtin_settles<C: Context>(
 
 /// The fold of a `double precision` function of one argument, read as
 /// `double precision` first. A non-constant argument may raise where it is
-/// `numeric` or untyped, whose read may be refused, or where the function
-/// `refuses` some value of its own, as `sqrt` refuses a negative one.
+/// `numeric`, past the `double precision` range, or untyped, whose read may be
+/// refused, and with what the function `refuses` of a value of its own, as
+/// `sqrt` refuses a negative one.
 fn fold_float8<C: Context>(
     arguments: &[Evaluation<C::Type>],
     returns: Option<Type<C::Type>>,
     operation: impl Fn(PgFloat8) -> Result<PgFloat8, Float8Error>,
-    refuses: bool,
+    refuses: Raises,
     context: &C,
 ) -> Option<Evaluation<C::Type>> {
     let [argument] = arguments else {
         return None;
     };
-    let unknown = |returns| {
-        Evaluation::new(
-            returns,
-            argument.may_be_null(),
-            Raises::Any,
-            Values::Unlisted(Unlisted::any()),
-        )
+    let unknown = |returns, raises| {
+        Evaluation::new(returns, argument.may_be_null(), raises, Values::Unlisted(Unlisted::any()))
     };
     let Some(datum) = argument.constant() else {
-        let read_raises = matches!(
-            argument.scalar(context),
-            ScalarType::Numeric | ScalarType::UnknownLiteral | ScalarType::Unknown
-        );
-        return (refuses || read_raises).then(|| unknown(returns));
+        let read_raises = match argument.scalar(context) {
+            ScalarType::Numeric => Raises::Only(pg::NUMERIC_VALUE_OUT_OF_RANGE),
+            ScalarType::UnknownLiteral | ScalarType::Unknown => Raises::Any,
+            _ => Raises::Never,
+        };
+        let raises = refuses | read_raises;
+        return raises.may_raise().then(|| unknown(returns, raises));
     };
     match scalar::float8(datum, argument.ty(), context) {
         Ok(value) => {
@@ -502,8 +497,42 @@ fn fold_float8<C: Context>(
             })
         }
         Err(Some(sqlstate)) => Some(Evaluation::raising(returns, Some(sqlstate))),
-        Err(None) => Some(unknown(returns)),
+        Err(None) => Some(unknown(returns, Raises::Any)),
     }
+}
+
+/// The `numeric` `sqrt`, whose values stay unknown. It refuses a negative
+/// argument, `-Infinity` included, and the read of another type's argument
+/// may be refused.
+fn fold_numeric_sqrt<C: Context>(
+    arguments: &[Evaluation<C::Type>],
+    returns: Option<Type<C::Type>>,
+    context: &C,
+) -> Option<Evaluation<C::Type>> {
+    let argument = arguments.first()?;
+    let negative = pg::INVALID_ARGUMENT_FOR_POWER_FUNCTION;
+    if let Some(number) = argument.constant().and_then(PgValue::as_numeric) {
+        return Some(if number.is_negative() {
+            Evaluation::raising(returns, Some(negative))
+        } else {
+            Evaluation::new(returns, false, Raises::Never, Values::Unlisted(Unlisted::any()))
+        });
+    }
+    let read = match argument.scalar(context) {
+        ScalarType::Numeric | ScalarType::Integer(_) => Raises::Never,
+        _ => Raises::Any,
+    };
+    let may_be_negative = match support::number_bounds(argument.values()).low {
+        Bound::Included(low) | Bound::Excluded(low) => low.is_negative(),
+        Bound::Unbounded => true,
+    };
+    let raises = read | Raises::Only(negative).when(may_be_negative);
+    Some(Evaluation::new(
+        returns,
+        argument.may_be_null(),
+        raises,
+        Values::Unlisted(Unlisted::any()),
+    ))
 }
 
 /// Whether a `length` argument holds text or a not-yet-typed literal.
