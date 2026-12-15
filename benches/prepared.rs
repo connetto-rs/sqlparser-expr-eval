@@ -1,4 +1,5 @@
-//! A prepared comparison applied to a column of values against a constant.
+//! A prepared comparison applied to a column of values against a constant,
+//! and a prepared membership against a constant list.
 #![expect(
     clippy::expect_used,
     clippy::panic,
@@ -9,8 +10,8 @@ use core::hint::black_box;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use sqlparser_expr_eval::{
-    ComparisonOperator, PreparedComparison, TextRules, Truth, Type,
-    sql_values::postgres::{BuiltinType, PgNumeric, PgTimestampTz, PgUuid, PgValueRef},
+    ComparisonOperator, PreparedComparison, PreparedMembership, Quantifier, TextRules, Truth, Type,
+    sql_values::postgres::{BuiltinType, PgNumeric, PgTimestampTz, PgUuid, PgValue, PgValueRef},
 };
 
 #[path = "../tests/common/mod.rs"]
@@ -118,5 +119,44 @@ fn apply(criterion: &mut Criterion) {
     );
 }
 
-criterion_group!(benches, apply);
+/// Measures `integer IN (...)` and `integer NOT IN (...)` over four
+/// elements, each cell of a column against the list.
+fn membership(criterion: &mut Criterion) {
+    let mut group = criterion.benchmark_group("prepared/membership");
+    group.throughput(Throughput::Elements(
+        u64::try_from(CELLS).expect("a column length fits in u64"),
+    ));
+    let cells: Vec<_> = (0..CELLS)
+        .map(|index| PgValueRef::Integer(i64::try_from(index % 97).expect("a small key")))
+        .collect();
+    let integer = Type::Builtin(BuiltinType::Integer);
+    let context = common::Ctx::with_columns(Vec::new());
+    for (name, operator, quantifier) in [
+        ("integer/IN", ComparisonOperator::Eq, Quantifier::Any),
+        ("integer/NOT IN", ComparisonOperator::NotEq, Quantifier::All),
+    ] {
+        let comparison = PreparedComparison::new(
+            &integer,
+            TextRules::DEFAULT,
+            operator,
+            &integer,
+            TextRules::DEFAULT,
+            &context,
+        )
+        .expect("integer compares with itself");
+        let membership = PreparedMembership::new(
+            comparison,
+            quantifier,
+            [3, 17, 48, 90].map(|element| Some(PgValue::Integer(element))),
+        );
+        group.bench_with_input(BenchmarkId::from_parameter(name), &membership, |bencher, list| {
+            bencher.iter(|| {
+                cells.iter().filter(|cell| list.apply(Some(black_box(cell))) == Truth::True).count()
+            });
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, apply, membership);
 criterion_main!(benches);
