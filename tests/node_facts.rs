@@ -3,7 +3,7 @@
 
 use sqlparser::{ast::Expr, dialect::PostgreSqlDialect};
 use sqlparser_expr_eval::{
-    EvaluationSettings, Guarantees, Outcomes, PostgreSqlOptions, Type, evaluate,
+    EvaluationSettings, Guarantees, Outcomes, PostgreSqlOptions, Raises, Type, evaluate,
     evaluate_with_facts,
     sql_values::postgres::{BuiltinType, CharLength},
 };
@@ -374,7 +374,7 @@ impl sqlparser_expr_eval::Context for Answered {
         &mut self,
         _: &Expr,
     ) -> Result<Option<sqlparser_expr_eval::Evaluation<String>>, Self::Error> {
-        Ok(Some(sqlparser_expr_eval::Evaluation::condition(Outcomes::TRUE, false)))
+        Ok(Some(sqlparser_expr_eval::Evaluation::condition(Outcomes::TRUE, Raises::Never)))
     }
 }
 

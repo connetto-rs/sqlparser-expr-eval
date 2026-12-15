@@ -7,7 +7,7 @@ use sql_values::postgres::{
     BuiltinType, PgDate, PgInterval, PgNumeric, PgTimestamp, PgTimestampTz, PgValue,
 };
 
-use super::{Context, ScalarType, TextRules, Type};
+use super::{Context, Raises, ScalarType, TextRules, Type};
 
 /// The most values a [`Values::Listed`] set holds before it widens into the
 /// [`Unlisted`] hull of its members.
@@ -485,14 +485,14 @@ impl Outcomes {
 
 /// What an expression can evaluate to over every row it may see.
 ///
-/// Every field over-approximates: `null` and `error` say what may happen,
+/// Every field over-approximates: `null` and `raises` say what may happen,
 /// and `values` holds every non-`NULL` value that may occur.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Evaluation<Handle = Infallible> {
     ty: Option<Type<Handle>>,
     collation: TextRules,
     null: bool,
-    error: bool,
+    raises: Raises,
     values: Values,
     numeric_scale: Interval<u32>,
 }
@@ -503,7 +503,7 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
     pub fn new(
         ty: impl Into<Option<Type<Handle>>>,
         null: bool,
-        error: bool,
+        raises: Raises,
         values: Values,
     ) -> Self {
         let ty = ty.into();
@@ -513,7 +513,7 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
             TextRules::DEFAULT
         };
         let mut evaluation =
-            Self { ty, collation, null, error, values, numeric_scale: Interval::unbounded() };
+            Self { ty, collation, null, raises, values, numeric_scale: Interval::unbounded() };
         evaluation.normalise_builtin();
         evaluation
     }
@@ -521,36 +521,40 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
     /// Nothing known: any value of `ty`, `NULL`, or an error.
     #[must_use]
     pub fn unknown(ty: impl Into<Option<Type<Handle>>>) -> Self {
-        Self::new(ty, true, true, Values::Unlisted(Unlisted::any()))
+        Self::new(ty, true, Raises::Any, Values::Unlisted(Unlisted::any()))
     }
 
     /// Always `NULL`.
     #[must_use]
     pub fn null(ty: impl Into<Option<Type<Handle>>>) -> Self {
-        Self::new(ty, true, false, Values::none())
+        Self::new(ty, true, Raises::Never, Values::none())
     }
 
     /// Always `value`.
     #[must_use]
     pub fn known(value: PgValue, ty: impl Into<Option<Type<Handle>>>) -> Self {
-        Self::new(ty, false, false, Values::Listed(BTreeSet::from([value])))
+        Self::new(ty, false, Raises::Never, Values::Listed(BTreeSet::from([value])))
     }
 
-    /// Always raises an error.
+    /// Always raises an error, reported with `sqlstate` or with an unknown
+    /// SQLSTATE for `None`.
     #[must_use]
-    pub fn raising(ty: impl Into<Option<Type<Handle>>>) -> Self {
-        Self::new(ty, false, true, Values::none())
+    pub fn raising(
+        ty: impl Into<Option<Type<Handle>>>,
+        sqlstate: Option<sqlstate::SqlState>,
+    ) -> Self {
+        Self::new(ty, false, Raises::of(sqlstate), Values::none())
     }
 
     /// No outcome at all, what an expression evaluates to over no row.
     #[must_use]
     pub fn impossible(ty: impl Into<Option<Type<Handle>>>) -> Self {
-        Self::new(ty, false, false, Values::none())
+        Self::new(ty, false, Raises::Never, Values::none())
     }
 
-    /// A condition taking `outcomes`, raising when `error` is set.
+    /// A condition taking `outcomes`, raising what `raises` names.
     #[must_use]
-    pub fn condition(outcomes: Outcomes, error: bool) -> Self {
+    pub fn condition(outcomes: Outcomes, raises: Raises) -> Self {
         let mut values = BTreeSet::new();
         if outcomes.truth {
             values.insert(PgValue::Boolean(true));
@@ -558,7 +562,12 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
         if outcomes.falsity {
             values.insert(PgValue::Boolean(false));
         }
-        Self::new(Type::Builtin(BuiltinType::Boolean), outcomes.null, error, Values::Listed(values))
+        Self::new(
+            Type::Builtin(BuiltinType::Boolean),
+            outcomes.null,
+            raises,
+            Values::Listed(values),
+        )
     }
 
     /// The type of the values.
@@ -678,13 +687,20 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
     /// Whether it may raise an error.
     #[must_use]
     pub fn may_raise(&self) -> bool {
-        self.error
+        self.raises.may_raise()
+    }
+
+    /// The errors it may raise. Where it always raises, a single SQLSTATE
+    /// is the one PostgreSQL reports on every row.
+    #[must_use]
+    pub fn raises(&self) -> Raises {
+        self.raises
     }
 
     /// Whether every evaluation that does not raise is `NULL`.
     #[must_use]
     pub fn is_always_null(&self) -> bool {
-        self.values.is_empty() && !self.error && self.null
+        self.values.is_empty() && !self.may_raise() && self.null
     }
 
     /// Whether it is the untyped `NULL`, an `Unknown` with no value that
@@ -703,7 +719,7 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
     /// Whether every evaluation raises an error.
     #[must_use]
     pub fn always_raises(&self) -> bool {
-        self.values.is_empty() && !self.null && self.error
+        self.values.is_empty() && !self.null && self.may_raise()
     }
 
     /// Whether this is the nothing-known reading over the untyped
@@ -716,13 +732,16 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
     /// genuine raising value is value-less, which keeps it apart.
     #[must_use]
     pub fn is_uninformative(&self) -> bool {
-        self.ty.is_none() && self.null && self.error && matches!(self.values, Values::Unlisted(_))
+        self.ty.is_none()
+            && self.null
+            && self.raises == Raises::Any
+            && matches!(self.values, Values::Unlisted(_))
     }
 
     /// Whether it has no outcome at all, not even an error.
     #[must_use]
     pub fn is_impossible(&self) -> bool {
-        self.values.is_empty() && !self.null && !self.error
+        self.values.is_empty() && !self.null && !self.may_raise()
     }
 
     /// Whether it may be the value `value`.
@@ -761,7 +780,7 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
     /// The one value it always takes: never `NULL`, never an error.
     #[must_use]
     pub fn constant(&self) -> Option<&PgValue> {
-        self.constant_value().filter(|_| !self.null && !self.error)
+        self.constant_value().filter(|_| !self.null && !self.may_raise())
     }
 
     /// The interval the numbers it may take lie in.
@@ -831,10 +850,10 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
         self
     }
 
-    /// The same values with the error possibility set to `error`.
+    /// The same values raising what `raises` names.
     #[must_use]
-    pub fn with_error(mut self, error: bool) -> Self {
-        self.error = error;
+    pub fn with_raises(mut self, raises: Raises) -> Self {
+        self.raises = raises;
         self
     }
 
@@ -864,7 +883,7 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
         Self::new(
             ty.clone(),
             self.null && other.null,
-            self.error && other.error,
+            self.raises.meet(other.raises),
             self.values.meet(&other.values),
         )
         .with_numeric_scale(self.numeric_scale.meet(&other.numeric_scale))
@@ -884,7 +903,7 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
         Self::new(
             ty,
             self.null || other.null,
-            self.error || other.error,
+            self.raises | other.raises,
             self.values.join(&other.values),
         )
         .with_numeric_scale(if !self.has_finite_numbers() {
@@ -1098,6 +1117,25 @@ mod tests {
     }
 
     #[test]
+    fn evaluations_raising_different_sqlstates_still_always_raise() {
+        let ty = Type::Builtin(BuiltinType::Integer);
+        let syntax = Evaluation::<Infallible>::raising(
+            ty.clone(),
+            Some(sqlstate::pg::INVALID_TEXT_REPRESENTATION),
+        );
+        let range =
+            Evaluation::<Infallible>::raising(ty, Some(sqlstate::pg::NUMERIC_VALUE_OUT_OF_RANGE));
+        for evaluation in [syntax.join(&range), syntax.meet(&range)] {
+            assert!(evaluation.always_raises());
+            assert_eq!(evaluation.raises(), Raises::Any);
+        }
+        assert_eq!(
+            syntax.join(&syntax).raises(),
+            Raises::Only(sqlstate::pg::INVALID_TEXT_REPRESENTATION)
+        );
+    }
+
+    #[test]
     fn tighter_orders_bounds() {
         // An excluded side admits fewer values than an included one
         assert_eq!(
@@ -1170,7 +1208,7 @@ mod tests {
         let listed = Evaluation::<Infallible>::new(
             None,
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([
                 PgValue::Integer(1),
                 PgValue::Text(alloc::string::String::from("ab")),
@@ -1181,7 +1219,7 @@ mod tests {
         let narrow = Evaluation::<Infallible>::new(
             Type::Builtin(BuiltinType::Numeric(None)),
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted {
                 excluded: BTreeSet::new(),
                 numbers: Interval::point(num("2")),
@@ -1307,7 +1345,8 @@ mod tests {
         );
         assert!(!Evaluation::<Infallible>::null(Type::Builtin(BuiltinType::Text)).is_impossible());
         assert!(
-            !Evaluation::<Infallible>::raising(Type::Builtin(BuiltinType::Text)).is_impossible()
+            !Evaluation::<Infallible>::raising(Type::Builtin(BuiltinType::Text), None)
+                .is_impossible()
         );
     }
 
@@ -1318,7 +1357,7 @@ mod tests {
         let evaluation = Evaluation::<Infallible>::new(
             int4.clone(),
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted {
                 excluded: BTreeSet::from([PgValue::Integer(4)]),
                 numbers: Interval {
@@ -1341,7 +1380,7 @@ mod tests {
         let evaluation = Evaluation::<Infallible>::new(
             Type::Builtin(BuiltinType::Bigint),
             false,
-            false,
+            Raises::Never,
             Values::Listed((1..=65).map(PgValue::Integer).collect()),
         );
         assert_eq!(
@@ -1360,7 +1399,7 @@ mod tests {
         let evaluation = Evaluation::<Infallible>::new(
             int4,
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted {
                 excluded: BTreeSet::new(),
                 numbers: Interval {
@@ -1375,7 +1414,7 @@ mod tests {
         let evaluation = Evaluation::<Infallible>::new(
             Type::Builtin(BuiltinType::Bigint),
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted {
                 excluded: BTreeSet::new(),
                 numbers: Interval {
@@ -1402,7 +1441,7 @@ mod tests {
         let evaluation = Evaluation::<Infallible>::new(
             text.clone(),
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(length(Bound::Included(0), Bound::Included(0))),
         );
         assert_eq!(
@@ -1412,14 +1451,18 @@ mod tests {
         // An excluded empty string leaves no value
         let mut excluded = length(Bound::Included(0), Bound::Included(0));
         excluded.excluded.insert(PgValue::Text(alloc::string::String::new()));
-        let evaluation =
-            Evaluation::<Infallible>::new(text.clone(), false, false, Values::Unlisted(excluded));
+        let evaluation = Evaluation::<Infallible>::new(
+            text.clone(),
+            false,
+            Raises::Never,
+            Values::Unlisted(excluded),
+        );
         assert!(evaluation.values().is_empty());
         // An interval still admitting one character stays unlisted
         let evaluation = Evaluation::<Infallible>::new(
             text,
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(length(Bound::Included(0), Bound::Included(1))),
         );
         assert!(matches!(evaluation.values(), Values::Unlisted(_)));
@@ -1432,7 +1475,7 @@ mod tests {
         let evaluation = Evaluation::<Infallible>::new(
             Type::Builtin(BuiltinType::Integer),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([
                 PgValue::Integer(1),
                 PgValue::Numeric(num("2")),
@@ -1449,7 +1492,7 @@ mod tests {
         let evaluation = Evaluation::<Infallible>::new(
             Type::Builtin(BuiltinType::Smallint),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([
                 PgValue::Numeric(num("32767")),
                 PgValue::Numeric(num("32768")),
@@ -1465,7 +1508,7 @@ mod tests {
         let evaluation = Evaluation::<Infallible>::new(
             Type::Builtin(BuiltinType::Timestamp(None)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([
                 PgValue::Date(date),
                 PgValue::Timestamp(timestamp),
@@ -1480,7 +1523,7 @@ mod tests {
         let evaluation = Evaluation::<Infallible>::new(
             Type::Builtin(BuiltinType::Date),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([PgValue::Date(date), PgValue::Timestamp(timestamp)])),
         );
         assert_eq!(evaluation.values(), &Values::Listed(BTreeSet::from([PgValue::Date(date)])));
@@ -1488,7 +1531,7 @@ mod tests {
         let evaluation = Evaluation::<Infallible>::new(
             Type::Builtin(BuiltinType::Boolean),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([PgValue::Boolean(true), PgValue::Integer(1)])),
         );
         assert_eq!(evaluation.values(), &Values::Listed(BTreeSet::from([PgValue::Boolean(true)])));
@@ -1496,7 +1539,7 @@ mod tests {
         let evaluation = Evaluation::<Infallible>::new(
             Type::Builtin(BuiltinType::Numeric(None)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([
                 PgValue::Numeric(num("1.5")),
                 PgValue::Text(alloc::string::String::from("1")),
@@ -1562,7 +1605,7 @@ mod tests {
         let mixed = Evaluation::<Infallible>::new(
             None,
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([PgValue::Integer(1), PgValue::Text("ab".to_string())])),
         );
         assert_eq!(mixed.number_range(), Interval::point(PgNumeric::from(1)));
@@ -1578,7 +1621,7 @@ mod tests {
             Evaluation::<Infallible>::new(
                 Type::Builtin(BuiltinType::Numeric(None)),
                 false,
-                false,
+                Raises::Never,
                 Values::Unlisted(Unlisted {
                     excluded: BTreeSet::from([PgValue::Numeric(five())]),
                     numbers: point(),

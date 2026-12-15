@@ -145,7 +145,7 @@ pub(super) fn comparison_reading<D: EvalDialect, C: Context>(
         Some(plan) => resolved::operator(state, plan, left.1, right.1, Some((left.0, right.0))),
         None if state.context.has_catalog() => {
             Ok(if left.1.always_raises() || right.1.always_raises() {
-                Evaluation::raising(None)
+                Evaluation::raising(None, None)
             } else {
                 Evaluation::unknown(None)
             })
@@ -537,9 +537,9 @@ fn field_access<D: EvalDialect, C: Context>(
         evaluation = if evaluation.values().is_empty() {
             Evaluation::null(identity)
                 .with_null(evaluation.may_be_null())
-                .with_error(evaluation.may_raise())
+                .with_raises(evaluation.raises())
         } else {
-            Evaluation::unknown(identity).with_error(evaluation.may_raise())
+            Evaluation::unknown(identity).with_raises(evaluation.raises())
         };
         evaluation.normalise(state.context);
     }
@@ -552,6 +552,7 @@ mod tests {
 
     use sql_values::postgres::{BuiltinType, PgValue};
     use sqlparser::dialect::PostgreSqlDialect;
+    use sqlstate::pg;
 
     use super::{
         super::{
@@ -565,6 +566,7 @@ mod tests {
         },
         evaluate,
     };
+    use crate::Raises;
 
     #[test]
     fn ordinary_chains_leave_lazy_reading_cache_disabled() {
@@ -607,7 +609,7 @@ mod tests {
             Evaluation::new(
                 Type::Builtin(BuiltinType::Text),
                 true,
-                false,
+                Raises::Never,
                 Values::Unlisted(Unlisted::any()),
             ),
         );
@@ -649,7 +651,7 @@ mod tests {
             Evaluation::new(
                 Type::Builtin(BuiltinType::Integer),
                 true,
-                false,
+                Raises::Never,
                 Values::Unlisted(Unlisted::any()),
             ),
         );
@@ -677,7 +679,7 @@ mod tests {
         let date = Evaluation::new(
             Type::Builtin(BuiltinType::Date),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([PgValue::Date(
                 sql_values::postgres::parse_date("2000-01-01").unwrap(),
             )])),
@@ -685,7 +687,7 @@ mod tests {
         let days = Evaluation::new(
             Type::Builtin(BuiltinType::Integer),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([PgValue::Numeric(
                 sql_values::postgres::PgNumeric::from(3),
             )])),
@@ -762,7 +764,7 @@ mod tests {
     fn id_column(null: bool) -> ColumnContext {
         let id = Type::Builtin(BuiltinType::Integer);
         let values = Values::Unlisted(super::super::domain::Unlisted::any());
-        ColumnContext::new().with_column("id", Evaluation::new(id, null, false, values))
+        ColumnContext::new().with_column("id", Evaluation::new(id, null, Raises::Never, values))
     }
 
     #[test]
@@ -921,7 +923,7 @@ mod tests {
             Evaluation::new(
                 Type::Builtin(BuiltinType::Integer),
                 false,
-                false,
+                Raises::Never,
                 Values::Listed(alloc::collections::BTreeSet::from([PgValue::Integer(1)])),
             ),
         );
@@ -936,7 +938,7 @@ mod tests {
             Evaluation::new(
                 Type::Builtin(BuiltinType::Integer),
                 false,
-                false,
+                Raises::Never,
                 Values::Listed(alloc::collections::BTreeSet::from([
                     PgValue::Integer(1),
                     PgValue::Integer(2),
@@ -957,7 +959,7 @@ mod tests {
             Evaluation::new(
                 Type::Builtin(BuiltinType::Integer),
                 false,
-                false,
+                Raises::Never,
                 Values::Listed(BTreeSet::from([PgValue::Integer(value)])),
             )
         };
@@ -981,7 +983,7 @@ mod tests {
             Evaluation::new(
                 Type::Builtin(BuiltinType::Integer),
                 false,
-                false,
+                Raises::Never,
                 Values::Listed(alloc::collections::BTreeSet::from([PgValue::Integer(2)])),
             ),
         );
@@ -1118,7 +1120,7 @@ mod tests {
         Evaluation::new(
             Type::Builtin(BuiltinType::Boolean),
             true,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         )
     }
@@ -1127,7 +1129,7 @@ mod tests {
         Evaluation::new(
             Type::Builtin(BuiltinType::Integer),
             true,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         )
     }
@@ -1256,7 +1258,7 @@ mod tests {
                 cast,
                 Evaluation::unknown(Type::Builtin(BuiltinType::Uuid))
                     .with_null(false)
-                    .with_error(false),
+                    .with_raises(Raises::Never),
             )
         };
         assert!(!read(answered(), cast).may_raise());
@@ -1273,7 +1275,8 @@ mod tests {
                 .with_callee("f", test_context::strict_callee(Type::Builtin(BuiltinType::Text)))
                 .with_expression(
                     "f()",
-                    Evaluation::unknown(Type::Builtin(BuiltinType::Text)).with_error(false),
+                    Evaluation::unknown(Type::Builtin(BuiltinType::Text))
+                        .with_raises(Raises::Never),
                 )
         };
         let options = PostgreSqlOptions::default();
@@ -1328,7 +1331,7 @@ mod tests {
                     evaluation: if identifier.value == "null_record" {
                         Evaluation::null(Type::Catalog(4))
                     } else {
-                        Evaluation::raising(Type::Catalog(4))
+                        Evaluation::raising(Type::Catalog(4), None)
                     },
                 }));
             }
@@ -1343,7 +1346,7 @@ mod tests {
                 evaluation: Evaluation::new(
                     identity,
                     false,
-                    false,
+                    Raises::Never,
                     Values::Unlisted(Unlisted::any()),
                 ),
             }))
@@ -1400,7 +1403,7 @@ mod tests {
             self.checks += 1;
             Ok(match converted.constant() {
                 Some(PgValue::Integer(value)) if *value > 0 => converted,
-                _ => Evaluation::raising(Type::Catalog(*handle)),
+                _ => Evaluation::raising(Type::Catalog(*handle), Some(pg::CHECK_VIOLATION)),
             })
         }
     }
@@ -1611,7 +1614,7 @@ mod tests {
         for name in ["flag", "other", "fallback"] {
             context = context.with_column(
                 name,
-                Evaluation::unknown(Type::Builtin(BuiltinType::Boolean)).with_error(false),
+                Evaluation::unknown(Type::Builtin(BuiltinType::Boolean)).with_raises(Raises::Never),
             );
         }
         let facts = super::evaluate_with_facts(
@@ -1694,7 +1697,7 @@ mod tests {
         for name in ["flag", "other"] {
             context = context.with_column(
                 name,
-                Evaluation::unknown(Type::Builtin(BuiltinType::Boolean)).with_error(false),
+                Evaluation::unknown(Type::Builtin(BuiltinType::Boolean)).with_raises(Raises::Never),
             );
         }
         let facts = super::evaluate_with_facts(

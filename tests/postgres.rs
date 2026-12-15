@@ -9,11 +9,12 @@ use sqlparser::{
 };
 use sqlparser_expr_eval::{
     Builtin, Callee, CalleeKind, Collation, Evaluation, Guarantees, Interval, NullInput,
-    NullResult, Order, Outcomes, PostgreSqlOptions, QueryEvaluation, Relation, Rows, Subject,
-    TextRules, Type, Values, Volatility, evaluate, implied,
+    NullResult, Order, Outcomes, PostgreSqlOptions, QueryEvaluation, Raises, Relation, Rows,
+    Subject, TextRules, Type, Values, Volatility, evaluate, implied,
     sql_values::postgres::{
         BuiltinType, IntervalTypmod, PgArray, PgFloat4, PgFloat8, PgNumeric, PgValue, TimePrecision,
     },
+    sqlstate::pg,
 };
 
 mod common;
@@ -483,6 +484,40 @@ fn an_int4_overflow_always_raises() {
 fn a_constant_division_by_zero_always_raises() {
     let evaluation = read(context(), "1 / 0");
     assert!(evaluation.always_raises());
+}
+
+#[test]
+fn a_constant_that_always_raises_answers_the_sqlstate_postgresql_raises() {
+    for (sql, sqlstate) in [
+        ("CAST('abc' AS integer)", pg::INVALID_TEXT_REPRESENTATION),
+        ("CAST('99999999999' AS integer)", pg::NUMERIC_VALUE_OUT_OF_RANGE),
+        ("2147483647 + 1", pg::NUMERIC_VALUE_OUT_OF_RANGE),
+        ("1 / 0", pg::DIVISION_BY_ZERO),
+        ("1 / 0 + 1", pg::DIVISION_BY_ZERO),
+        ("id / 0 = 1", pg::DIVISION_BY_ZERO),
+        ("ARRAY['{{{{{{1}}}}}}'::int[], '{1}'::int[]]", pg::PROGRAM_LIMIT_EXCEEDED),
+        ("ARRAY['{{1}}'::int[], '{1}'::int[]]", pg::ARRAY_SUBSCRIPT_ERROR),
+    ] {
+        let evaluation = read(context(), sql);
+        assert!(evaluation.always_raises(), "{sql}");
+        assert_eq!(evaluation.raises(), Raises::Only(sqlstate), "{sql}");
+    }
+}
+
+#[test]
+fn a_refused_operator_or_cast_over_a_raising_operand_names_no_sqlstate() {
+    for sql in ["CAST(1 / 0 AS date)", "1 / 0 = true", "1 / 0 + true"] {
+        let evaluation = read(context(), sql);
+        assert!(evaluation.always_raises(), "{sql}");
+        assert_eq!(evaluation.raises().sqlstate(), None, "{sql}");
+    }
+}
+
+#[test]
+fn operands_raising_different_sqlstates_leave_none_known() {
+    let evaluation = read(context(), "1 / 0 + CAST('abc' AS integer)");
+    assert!(evaluation.always_raises());
+    assert_eq!(evaluation.raises().sqlstate(), None);
 }
 
 #[test]
@@ -2417,7 +2452,12 @@ fn kinds(labels: Option<&[&str]>) -> Ctx {
     let kind = match labels {
         Some(labels) => {
             let labels = labels.iter().map(|label| PgValue::Text((*label).into())).collect();
-            Evaluation::new(kind_type("resource_kind"), false, false, Values::Listed(labels))
+            Evaluation::new(
+                kind_type("resource_kind"),
+                false,
+                Raises::Never,
+                Values::Listed(labels),
+            )
         }
         None => column(kind_type("resource_kind"), false),
     };
@@ -2740,14 +2780,19 @@ fn an_operator_beside_a_parameter_planned_as_a_constant_folds_to_null() {
 
 /// `VALUE IS NOT NULL`, which refuses `NULL`.
 fn refuse_null(converted: Evaluation<String>) -> Evaluation<String> {
-    let error = converted.may_raise() || converted.may_be_null();
-    converted.with_null(false).with_error(error)
+    let raises =
+        converted.raises() | Raises::Only(pg::CHECK_VIOLATION).when(converted.may_be_null());
+    converted.with_null(false).with_raises(raises)
 }
 
 /// `VALUE > 0`, which refuses any value but `NULL` or a known positive one.
 fn refuse_non_positive(converted: Evaluation<String>) -> Evaluation<String> {
     let positive = matches!(converted.constant(), Some(PgValue::Integer(value)) if *value > 0);
-    if positive || converted.is_always_null() { converted } else { converted.with_error(true) }
+    if positive || converted.is_always_null() {
+        converted
+    } else {
+        converted.with_raises(Raises::Any)
+    }
 }
 
 /// [`integers`] with the integer domains `present` checking

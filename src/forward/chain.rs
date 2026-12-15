@@ -11,7 +11,7 @@ use super::{
     EvaluationSettings, NodeFacts, OccurrenceFacts, ReadCache, State, cache, evaluate_within,
     facts, fold,
 };
-use crate::{Context, EvalDialect, Evaluation, Guarantees, Outcomes, Type, Volatility};
+use crate::{Context, EvalDialect, Evaluation, Guarantees, Outcomes, Raises, Type, Volatility};
 
 struct Term<'expression, Reference, Handle> {
     expression: &'expression Expr,
@@ -241,7 +241,7 @@ impl<'expression, Reference: Clone + Ord, Handle: Clone + Ord + Debug>
             [] => {
                 Ok(Evaluation::condition(
                     if self.and { Outcomes::TRUE } else { Outcomes::FALSE },
-                    false,
+                    Raises::Never,
                 ))
             }
             [term] => {

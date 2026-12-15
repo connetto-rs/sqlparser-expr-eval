@@ -21,7 +21,7 @@ use sqlparser::{
     parser::Parser,
 };
 use sqlparser_expr_eval::{
-    Callee, Context, Evaluation, Guarantees, Outcomes, PostgreSqlOptions, Resolved,
+    Callee, Context, Evaluation, Guarantees, Outcomes, PostgreSqlOptions, Raises, Resolved,
     Type, Unlisted, Values, evaluate, implied,
     sql_values::postgres::BuiltinType,
 };
@@ -45,7 +45,7 @@ impl Context for Teams {
             "note" => ("note", Type::Builtin(BuiltinType::Text), true),
             _ => return Ok(None),
         };
-        let evaluation = Evaluation::new(ty, null, false, Values::Unlisted(Unlisted::any()));
+        let evaluation = Evaluation::new(ty, null, Raises::Never, Values::Unlisted(Unlisted::any()));
         Ok(Some(Resolved { reference, evaluation }))
     }
 

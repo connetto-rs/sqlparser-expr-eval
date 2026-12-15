@@ -9,7 +9,7 @@ use sqlparser::{
     dialect::PostgreSqlDialect,
     parser::Parser,
 };
-use sqlparser_expr_eval::builtin_type;
+use sqlparser_expr_eval::{Raises, builtin_type};
 
 /// Builds a catalog type with numeric modifiers.
 fn catalog(name: &str, modifiers: &[i64]) -> DataType {
@@ -197,7 +197,7 @@ fn common_types_respect_domains_real_and_unresolved_arguments() {
     ] {
         let arguments = arguments
             .into_iter()
-            .map(|identity| Evaluation::unknown(identity).with_error(false))
+            .map(|identity| Evaluation::unknown(identity).with_raises(Raises::Never))
             .collect::<Vec<_>>();
         let evaluation = dialect
             .named_call("coalesce", &arguments, &PostgreSqlOptions::default(), &context)
@@ -226,7 +226,7 @@ fn casts_between_domains_and_their_unmodelled_base_keep_values() {
     let base = Type::Builtin(BuiltinType::Uuid);
     for (source, target) in [(domain.clone(), base.clone()), (base, domain)] {
         let evaluation = PostgreSqlDialect {}.cast(
-            Evaluation::unknown(source).with_error(false),
+            Evaluation::unknown(source).with_raises(Raises::Never),
             &sqlparser::ast::CastKind::Cast,
             &DataType::Uuid,
             Some(target.clone()),

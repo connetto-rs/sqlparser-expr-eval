@@ -29,6 +29,7 @@ use super::{
     scalar::{ScalarType, Type},
     support, syntax,
 };
+use crate::Raises;
 
 /// The dialect and its settings, the context, the guarantees narrowed so
 /// far and the path budget shared with the forward pass.
@@ -76,7 +77,7 @@ pub fn implied<D: EvalDialect, C: Context>(
         let (expression, negated) = unwrapped(expression);
         let (evaluation, outcomes) = if negated {
             (
-                Evaluation::condition(evaluation.outcomes().negated(), evaluation.may_raise()),
+                Evaluation::condition(evaluation.outcomes().negated(), evaluation.raises()),
                 outcomes.negated(),
             )
         } else {
@@ -1305,7 +1306,9 @@ fn subquery_columns<D: EvalDialect, C: Context>(
     if !(qe.rows.one || qe.rows.many) || qe.rows.none && empty_reading {
         return Ok(None);
     }
-    Ok(Some(columns.into_iter().map(|column| column.with_error(qe.error)).collect()))
+    Ok(Some(
+        columns.into_iter().map(|column| column.with_raises(Raises::Any.when(qe.error))).collect(),
+    ))
 }
 
 /// The inputs of `left op ANY/ALL (right)` taking one outcome.
@@ -1401,7 +1404,7 @@ fn listed_union<D: EvalDialect, C: Context>(
 /// text untyped, as the literal a column reads under its own type.
 fn typed_members<H: Clone + Ord + Debug>(values: Values, null: bool) -> Evaluation<H> {
     let Values::Listed(listed) = values else {
-        return Evaluation::new(None, null, false, values);
+        return Evaluation::new(None, null, Raises::Never, values);
     };
     let kind = |value: &PgValue| {
         match value {
@@ -1452,7 +1455,7 @@ fn typed_members<H: Clone + Ord + Debug>(values: Values, null: bool) -> Evaluati
     } else {
         listed
     };
-    Evaluation::new(ty, null, false, Values::Listed(listed))
+    Evaluation::new(ty, null, Raises::Never, Values::Listed(listed))
 }
 
 /// A branch in which `value` is non-`NULL` and restricted by `restrict` to
@@ -2099,7 +2102,7 @@ fn reinterpreted_as<C: Context>(
         return None;
     }
     let null = source.may_be_null() || fold.null;
-    Some(Evaluation::new(target.cloned(), null, source.may_raise(), Values::Listed(fold.values)))
+    Some(Evaluation::new(target.cloned(), null, source.raises(), Values::Listed(fold.values)))
 }
 
 /// Whether the categories can compare as values.
@@ -2725,7 +2728,7 @@ mod tests {
         Evaluation::<core::convert::Infallible>::new(
             ty,
             true,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         )
     }
@@ -2735,7 +2738,7 @@ mod tests {
         Evaluation::<core::convert::Infallible>::new(
             ty,
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         )
     }
@@ -2987,7 +2990,7 @@ mod tests {
         let x = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Text)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([
                 PgValue::Text("read".into()),
                 PgValue::Text("write".into()),
@@ -3412,7 +3415,7 @@ mod tests {
         let v = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Integer)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([PgValue::Integer(3), PgValue::Integer(5)])),
         );
         let open = || Bound::Unbounded;
@@ -3461,7 +3464,7 @@ mod tests {
         Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Integer)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(values.iter().copied().map(PgValue::Integer).collect()),
         )
     }
@@ -3605,7 +3608,7 @@ mod tests {
         let v = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Integer)),
             true,
-            false,
+            Raises::Never,
             Values::none(),
         );
         let guarantees = quantified_over(
@@ -3625,7 +3628,7 @@ mod tests {
         let v = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Integer)),
             true,
-            false,
+            Raises::Never,
             Values::none(),
         );
         let guarantees = quantified_over(
@@ -3652,7 +3655,7 @@ mod tests {
         let listed = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Integer)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([PgValue::Integer(1), PgValue::Integer(2)])),
         );
         let context = || {
@@ -3700,7 +3703,7 @@ mod tests {
         let v = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Text)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([byte("a"), byte("e")])),
         )
         .with_collation(TextRules::C);
@@ -3720,7 +3723,7 @@ mod tests {
         let v = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Integer)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([PgValue::Integer(1), PgValue::Integer(2)])),
         );
         let guarantees = quantified_over(
@@ -3739,7 +3742,7 @@ mod tests {
         let v = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Numeric(None))),
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted {
                 excluded: BTreeSet::new(),
                 numbers: Interval {
@@ -3768,13 +3771,13 @@ mod tests {
         let v = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Date)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([day("2024-01-01"), day("2024-06-01")])),
         );
         let x = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Date)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([day("2024-03-01"), day("2025-01-01")])),
         );
         let guarantees = quantified_over(
@@ -3919,7 +3922,7 @@ mod tests {
         let any = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Unknown)),
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         );
         assert!(
@@ -3934,7 +3937,7 @@ mod tests {
         let literals = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Unknown)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([
                 PgValue::Text("1".to_string()),
                 PgValue::Text("abc".to_string()),
@@ -3953,7 +3956,7 @@ mod tests {
         let mixed = Evaluation::<core::convert::Infallible>::new(
             None,
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([
                 PgValue::Text("1".to_string()),
                 PgValue::Jsonb(sql_values::postgres::PgJsonb::parse("null").unwrap()),
@@ -4041,14 +4044,14 @@ mod tests {
         let x = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Text)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([byte("`"), byte("b")])),
         )
         .with_collation(TextRules::C);
         let v = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Text)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([byte("a"), byte("e")])),
         )
         .with_collation(TextRules::C);
@@ -4168,7 +4171,7 @@ mod tests {
         let listed = Evaluation::<core::convert::Infallible>::new(
             int4.clone(),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([PgValue::Integer(1), PgValue::Integer(2)])),
         );
         let rows = Rows { none: false, one: true, many: true };
@@ -4214,7 +4217,7 @@ mod tests {
         let x = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Boolean)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([PgValue::Boolean(true)])),
         );
         let guarantees =
@@ -4246,7 +4249,7 @@ mod tests {
         let x = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Numeric(None))),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([
                 PgValue::Numeric(PgNumeric::from(1)),
                 PgValue::Numeric(PgNumeric::from(2)),
@@ -4525,7 +4528,7 @@ mod tests {
         let b = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Boolean)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([PgValue::Boolean(false)])),
         );
         let guarantees = implied_with(
@@ -4547,7 +4550,7 @@ mod tests {
             Evaluation::<core::convert::Infallible>::new(
                 Some(Type::Builtin(BuiltinType::Boolean)),
                 false,
-                false,
+                Raises::Never,
                 Values::Listed(BTreeSet::from([PgValue::Boolean(false)])),
             )
         };
@@ -4619,7 +4622,7 @@ mod tests {
         let s = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Integer)),
             true,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         );
         let context = ColumnContext::new()
@@ -4640,7 +4643,7 @@ mod tests {
         let s = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Integer)),
             true,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         );
         let context = ColumnContext::new()
@@ -4661,7 +4664,7 @@ mod tests {
         let s = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Integer)),
             true,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         );
         let context = ColumnContext::new()
@@ -4763,13 +4766,13 @@ mod tests {
         let x = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Text)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([value("a")])),
         );
         let y = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Text)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([value("a"), value("b")])),
         );
         let guarantees = implied_with(
@@ -4796,13 +4799,13 @@ mod tests {
         let x = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Text)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([value("a")])),
         );
         let y = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Text)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([value("a"), value("b")])),
         );
         let guarantees = implied_with(
@@ -4845,7 +4848,7 @@ mod tests {
         let k = Evaluation::<core::convert::Infallible>::new(
             integer.clone(),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([PgValue::Integer(value)])),
         );
         ColumnContext::new().with_column("k", k).with_column("a", unknown_column(integer))
@@ -4894,7 +4897,7 @@ mod tests {
         let kind = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Text)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([value("folder"), value("project")])),
         );
         let guarantees = implied_with(
@@ -4966,13 +4969,13 @@ mod tests {
         let x = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Text)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([value("a")])),
         );
         let y = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Text)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([value("a"), value("b")])),
         );
         let guarantees = implied_with(
@@ -5123,7 +5126,7 @@ mod tests {
         let y = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Numeric(None))),
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted {
                 excluded: BTreeSet::new(),
                 numbers: Interval::point(PgNumeric::from(7)),
@@ -5152,13 +5155,13 @@ mod tests {
         let x = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Date)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([day("2026-01-01"), day("2026-01-15")])),
         );
         let y = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Date)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([day("2026-01-10")])),
         );
         let guarantees = implied_with(
@@ -5181,7 +5184,7 @@ mod tests {
         let y = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Text)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([value("a"), value("b")])),
         );
         let guarantees = implied_with(
@@ -5286,7 +5289,7 @@ mod tests {
         let x = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Numeric(None))),
             true,
-            false,
+            Raises::Never,
             Values::none(),
         );
         let guarantees = implied_generic(
@@ -5336,7 +5339,7 @@ mod tests {
         let v = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Text)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([value("a"), value("b")])),
         );
         let guarantees = quantified_over(
@@ -5359,7 +5362,7 @@ mod tests {
         let v = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Text)),
             true,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([value("a")])),
         );
         let guarantees = quantified_over(
@@ -5383,13 +5386,13 @@ mod tests {
         let x = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Text)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([value("a")])),
         );
         let v = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Text)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([value("a")])),
         );
         let guarantees = quantified_over(many, x, v, "x IN (SELECT v FROM q)", Outcomes::NULL);
@@ -5405,13 +5408,13 @@ mod tests {
         let x = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Text)),
             true,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([value("a")])),
         );
         let v = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Text)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([value("a")])),
         );
         let guarantees = quantified_over(many, x, v, "x IN (SELECT v FROM q)", Outcomes::NULL);
@@ -5427,13 +5430,13 @@ mod tests {
         let x = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Numeric(None))),
             true,
-            false,
+            Raises::Never,
             Values::none(),
         );
         let v = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Integer)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([PgValue::Integer(3)])),
         );
         let guarantees = quantified(x, v, "x < ANY (SELECT v FROM q)", Outcomes::NULL);
@@ -5671,7 +5674,7 @@ mod tests {
         let v = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Numeric(None))),
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         );
         // A row set may hold one value of an unbounded `v`, and every `x`
@@ -5717,7 +5720,7 @@ mod tests {
         let v = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Text)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([value("a"), value("b")])),
         );
         let guarantees = quantified_over(
@@ -5764,7 +5767,7 @@ mod tests {
             Evaluation::<core::convert::Infallible>::new(
                 Some(Type::Builtin(BuiltinType::Numeric(None))),
                 true,
-                false,
+                Raises::Never,
                 Values::Listed(BTreeSet::from([PgValue::Numeric(PgNumeric::from(1))])),
             ),
             "x = ANY (SELECT v FROM q)",
@@ -5785,7 +5788,7 @@ mod tests {
         let x = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Numeric(None))),
             true,
-            false,
+            Raises::Never,
             Values::none(),
         );
         let context = ColumnContext::new().with_column("x", x).with_query(
@@ -5793,7 +5796,7 @@ mod tests {
             Evaluation::<core::convert::Infallible>::new(
                 Some(Type::Builtin(BuiltinType::Numeric(None))),
                 false,
-                false,
+                Raises::Never,
                 Values::Unlisted(Unlisted::any()),
             ),
         );
@@ -5813,7 +5816,7 @@ mod tests {
         let x = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Numeric(None))),
             false,
-            false,
+            Raises::Never,
             Values::Listed(values),
         );
         let guarantees = implied_with(
@@ -6234,7 +6237,7 @@ mod tests {
                     Evaluation::<core::convert::Infallible>::new(
                         Some(Type::Builtin(BuiltinType::Text)),
                         false,
-                        false,
+                        Raises::Never,
                         Values::Unlisted(Unlisted::any()),
                     ),
                 ),
@@ -6250,7 +6253,7 @@ mod tests {
         let x = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Text)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([value("a"), value("bb")])),
         );
         let guarantees = implied_with(
@@ -6291,7 +6294,7 @@ mod tests {
         let x = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Text)),
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(long),
         );
         let guarantees = implied_with(
@@ -6317,7 +6320,7 @@ mod tests {
         let x = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Text)),
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(huge),
         );
         let guarantees = implied_with(
@@ -6389,7 +6392,7 @@ mod tests {
         let x = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Text)),
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted {
                 excluded: BTreeSet::new(),
                 numbers: Interval::unbounded(),
@@ -6747,7 +6750,7 @@ mod tests {
         let v = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Date)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([
                 PgValue::Date(sql_values::postgres::parse_date("2020-01-01").expect("a date")),
                 PgValue::Date(sql_values::postgres::parse_date("2020-01-03").expect("a date")),
@@ -6769,7 +6772,7 @@ mod tests {
         let v = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Date)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([
                 PgValue::Date(sql_values::postgres::parse_date("2020-01-01").expect("a date")),
                 PgValue::Date(sql_values::postgres::parse_date("2020-01-03").expect("a date")),
@@ -6792,7 +6795,7 @@ mod tests {
         let x = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Numeric(None))),
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted {
                 excluded: BTreeSet::new(),
                 numbers: Interval {
@@ -7159,7 +7162,7 @@ mod tests {
                         evaluation: Evaluation::new(
                             Type::Catalog(41),
                             true,
-                            false,
+                            Raises::Never,
                             Values::Unlisted(Unlisted::any()),
                         )
                         .with_collation(TextRules::C),
@@ -7837,7 +7840,7 @@ mod tests {
         let one = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Integer)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([PgValue::Integer(1)])),
         );
         for (column, values, raises, reached) in [

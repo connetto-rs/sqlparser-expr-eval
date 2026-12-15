@@ -8,9 +8,10 @@ use sql_values::postgres::{
     TimePrecision, cast_value,
 };
 use sqlparser::ast::{CastKind, CharacterLength, DataType, ExactNumberInfo};
+use sqlstate::pg;
 
 use crate::{
-    Context,
+    Context, Raises,
     domain::{Evaluation, Unlisted, Values},
     scalar::{self, ScalarType, Type},
 };
@@ -25,32 +26,33 @@ pub(super) fn cast<C: Context>(
     context: &C,
 ) -> Evaluation<C::Type> {
     if source.is_impossible() {
-        return Evaluation::impossible(to).with_error(source.may_raise());
+        return Evaluation::impossible(to).with_raises(source.raises());
     }
     if !matches!(kind, CastKind::Cast | CastKind::DoubleColon) {
-        return Evaluation::unknown(to).with_error(source.may_raise());
+        return Evaluation::unknown(to).with_raises(source.raises());
     }
     if let DataType::Array(definition) = data_type {
         // An array without a stated element type casts nothing we can fold.
         let Some(element) = scalar::array_element(definition) else {
-            return Evaluation::unknown(to).with_error(source.may_raise());
+            return Evaluation::unknown(to).with_raises(source.raises());
         };
         let element_type = to.as_ref().and_then(|ty| ty.element(context));
         return cast_array(element, element_type.as_ref(), to, source, context);
     }
-    // A typed `NULL` still needs a cast between the two types.
-    let mut fold_error = source.may_raise()
-        || (source.is_always_null()
-            && !cast_exists(source.scalar(context), to.as_ref(), context)
-            && cast_raises(source, to.as_ref(), context));
+    // A typed `NULL` or a raising source still needs a cast between the two
+    // types.
+    let uncastable = (source.is_always_null() || source.always_raises())
+        && !cast_exists(source.scalar(context), to.as_ref(), context)
+        && cast_raises(source, to.as_ref(), context);
+    let mut raises = source.raises() | Raises::Only(pg::CANNOT_COERCE).when(uncastable);
     let mut null = source.may_be_null();
     let values = match source.values() {
         Values::Listed(listed) => {
             let fold = scalar::cast_datums(listed, |datum| {
                 scalar::cast(datum, source.ty(), to.as_ref(), context)
             });
-            fold_error |=
-                fold.raises || (fold.undecided && cast_raises(source, to.as_ref(), context));
+            raises |= fold.raises
+                | Raises::Any.when(fold.undecided && cast_raises(source, to.as_ref(), context));
             null |= fold.null;
             if fold.undecided {
                 unlisted_cast(source, to.as_ref(), context)
@@ -59,11 +61,11 @@ pub(super) fn cast<C: Context>(
             }
         }
         Values::Unlisted(_) => {
-            fold_error |= cast_raises(source, to.as_ref(), context);
+            raises |= Raises::Any.when(cast_raises(source, to.as_ref(), context));
             unlisted_cast(source, to.as_ref(), context)
         }
     };
-    let mut evaluation = Evaluation::new(to, null, fold_error, values);
+    let mut evaluation = Evaluation::new(to, null, raises, values);
     if evaluation.scalar(context) == ScalarType::Numeric
         && evaluation.ty().and_then(Type::builtin) == Some(BuiltinType::Numeric(None))
         && !evaluation.values().is_empty()
@@ -88,12 +90,14 @@ pub(super) fn cast<C: Context>(
         }
         Modifier::Refused => {
             // PostgreSQL refuses the type itself.
-            evaluation = Evaluation::raising(evaluation.ty().cloned());
+            evaluation =
+                Evaluation::raising(evaluation.ty().cloned(), Some(pg::INVALID_PARAMETER_VALUE));
         }
         Modifier::Numeric(typmod) => {
-            let raise = (!source.is_always_null() && numeric_typmod_raises(source, typmod))
-                || evaluation.may_raise();
-            evaluation = round_numeric(evaluation, typmod).with_error(raise);
+            let overflows = !source.is_always_null() && numeric_typmod_raises(source, typmod);
+            let raises =
+                evaluation.raises() | Raises::Only(pg::NUMERIC_VALUE_OUT_OF_RANGE).when(overflows);
+            evaluation = round_numeric(evaluation, typmod).with_raises(raises);
         }
         Modifier::None => {
             // A modifier on an unmodelled type may refuse a value of the type
@@ -102,7 +106,7 @@ pub(super) fn cast<C: Context>(
                 && states_modifier(data_type)
                 && !source.is_always_null()
             {
-                evaluation = evaluation.with_error(true);
+                evaluation = evaluation.with_raises(Raises::Any);
             }
         }
     }
@@ -142,15 +146,17 @@ fn cast_array<C: Context>(
             | ScalarType::Other
     );
     if !readable {
-        return Evaluation::raising(array);
+        return Evaluation::raising(array, Some(pg::CANNOT_COERCE));
     }
     let target = match element_target(element, ty, context) {
-        ElementTarget::Refused => return Evaluation::raising(array),
+        ElementTarget::Refused => {
+            return Evaluation::raising(array, Some(pg::INVALID_PARAMETER_VALUE));
+        }
         ElementTarget::Unmodelled => None,
         ElementTarget::Cast(target) => Some(target),
     };
     if source.is_always_null() {
-        return Evaluation::null(array).with_error(source.may_raise());
+        return Evaluation::null(array).with_raises(source.raises());
     }
     // A type the evaluator does not model may have no cast to the array.
     let unmodelled = source.scalar(context).is_unmodelled();
@@ -158,18 +164,18 @@ fn cast_array<C: Context>(
         return Evaluation::new(
             array,
             source.may_be_null(),
-            true,
+            Raises::Any,
             Values::Unlisted(Unlisted::any()),
         );
     };
     let fold = scalar::cast_datums(listed, |datum| scalar::array_cast(datum, target));
-    let error = source.may_raise() || unmodelled || fold.raises || fold.undecided;
+    let raises = source.raises() | fold.raises | Raises::Any.when(unmodelled || fold.undecided);
     let values = if fold.undecided {
         Values::Unlisted(Unlisted::any())
     } else {
         Values::Listed(fold.values)
     };
-    Evaluation::new(array, source.may_be_null() || fold.null, error, values)
+    Evaluation::new(array, source.may_be_null() || fold.null, raises, values)
 }
 
 /// How an array's element type reads as a cast target.
@@ -290,11 +296,12 @@ fn states_modifier(data_type: &DataType) -> bool {
     }
 }
 
-/// The value cast to `numeric` under `typmod`, `None` when the cast raises.
-fn apply_typmod(value: &PgNumeric, typmod: NumericTypmod) -> Option<PgNumeric> {
+/// The value cast to `numeric` under `typmod`, `Err` with what the cast
+/// raises.
+fn apply_typmod(value: &PgNumeric, typmod: NumericTypmod) -> Result<PgNumeric, Raises> {
     match cast_value(CastValue::Numeric(value.clone()), BuiltinType::Numeric(Some(typmod))) {
-        Ok(Some(CastValue::Numeric(rounded))) => Some(rounded),
-        _ => None,
+        Ok(Some(CastValue::Numeric(rounded))) => Ok(rounded),
+        result => Err(Raises::of(result.err().and_then(|error| error.sqlstate()))),
     }
 }
 
@@ -310,7 +317,7 @@ pub(crate) fn numeric_typmod_raises<Handle: Clone + Ord + Debug>(
     let fits = |bound: &Bound<PgNumeric>| {
         match bound {
             Bound::Included(value) | Bound::Excluded(value) => {
-                !value.is_nan() && !value.is_infinite() && apply_typmod(value, typmod).is_some()
+                !value.is_nan() && !value.is_infinite() && apply_typmod(value, typmod).is_ok()
             }
             Bound::Unbounded => false,
         }
@@ -431,11 +438,11 @@ fn truncate_text<Handle: Clone + Ord + Debug>(
     evaluation: &Evaluation<Handle>,
     limit: usize,
 ) -> Evaluation<Handle> {
-    let (null, error, ty) = (evaluation.may_be_null(), evaluation.may_raise(), evaluation.ty());
+    let (null, raises, ty) = (evaluation.may_be_null(), evaluation.raises(), evaluation.ty());
     match evaluation.values() {
         Values::Listed(listed) => {
             let kept: BTreeSet<PgValue> = listed.iter().map(|value| clip(value, limit)).collect();
-            Evaluation::new(ty.cloned(), null, error, Values::Listed(kept))
+            Evaluation::new(ty.cloned(), null, raises, Values::Listed(kept))
         }
         Values::Unlisted(unlisted) => {
             let cap = u64::try_from(limit).unwrap_or(u64::MAX);
@@ -450,7 +457,7 @@ fn truncate_text<Handle: Clone + Ord + Debug>(
             };
             let mut narrowed = unlisted.clone();
             narrowed.length.high = high;
-            Evaluation::new(ty.cloned(), null, error, Values::Unlisted(narrowed))
+            Evaluation::new(ty.cloned(), null, raises, Values::Unlisted(narrowed))
         }
     }
 }
@@ -483,20 +490,20 @@ fn round_numeric<Handle: Clone + Ord + Debug>(
         return evaluation;
     };
     let mut kept = BTreeSet::new();
-    let mut error = evaluation.may_raise();
+    let mut raises = evaluation.raises();
     for value in values {
         let rounded = match value {
             PgValue::Numeric(numeric) => apply_typmod(numeric, typmod),
-            _ => None,
+            _ => Err(Raises::Any),
         };
         match rounded {
-            Some(rounded) => {
+            Ok(rounded) => {
                 kept.insert(PgValue::Numeric(rounded));
             }
-            None => error = true,
+            Err(refused) => raises |= refused,
         }
     }
-    evaluation.with_values(Values::Listed(kept)).with_error(error)
+    evaluation.with_values(Values::Listed(kept)).with_raises(raises)
 }
 
 #[cfg(test)]
@@ -508,7 +515,7 @@ mod tests {
     use sqlparser::ast::{ArrayElemTypeDef, CastKind, CharacterLength, DataType, ExactNumberInfo};
 
     use crate::{
-        builtin_type,
+        Raises, builtin_type,
         domain::{Evaluation, Interval, Unlisted, Values},
         scalar::Type,
         test_context::ColumnContext,
@@ -530,7 +537,7 @@ mod tests {
 
     /// A nullable, non-raising column of `ty` with unlisted values.
     fn column(ty: impl Into<Option<Type>>) -> Evaluation {
-        Evaluation::<Infallible>::new(ty, true, false, Values::Unlisted(Unlisted::any()))
+        Evaluation::<Infallible>::new(ty, true, Raises::Never, Values::Unlisted(Unlisted::any()))
     }
 
     /// A `varchar(n)` data type.
@@ -548,7 +555,7 @@ mod tests {
         Evaluation::<Infallible>::new(
             Type::Builtin(BuiltinType::Numeric(None)),
             true,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted {
                 excluded: BTreeSet::new(),
                 numbers: Interval { low, high },
@@ -648,7 +655,7 @@ mod tests {
             Evaluation::<Infallible>::new(
                 Type::Builtin(BuiltinType::Jsonb),
                 false,
-                false,
+                Raises::Never,
                 Values::Listed(listed.collect()),
             )
         };
@@ -699,7 +706,7 @@ mod tests {
         let source = Evaluation::<Infallible>::new(
             Type::Builtin(BuiltinType::Text),
             true,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted {
                 excluded: BTreeSet::new(),
                 numbers: Interval::unbounded(),
@@ -716,7 +723,7 @@ mod tests {
         let source = Evaluation::<Infallible>::new(
             Type::Builtin(BuiltinType::Text),
             true,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted {
                 excluded: BTreeSet::new(),
                 numbers: Interval::unbounded(),

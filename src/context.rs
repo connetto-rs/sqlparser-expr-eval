@@ -6,6 +6,7 @@ use core::fmt::Debug;
 use sqlparser::ast::{DataType, Expr, Function, ObjectName, Query};
 
 use super::{Evaluation, Guarantees, TextRules, Type, builtin_type};
+use crate::Raises;
 
 /// A reference the context resolved, with what it can hold.
 #[derive(Debug, Clone)]
@@ -771,7 +772,7 @@ pub trait Context {
         converted: Evaluation<Self::Type>,
     ) -> Result<Evaluation<Self::Type>, Self::Error> {
         let _ = handle;
-        Ok(converted.with_error(true))
+        Ok(converted.with_raises(Raises::Any))
     }
 
     /// The rules of the collation `name` names, under the identity a column

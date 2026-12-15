@@ -11,7 +11,7 @@ use sqlparser::{
 };
 use sqlparser_expr_eval::{
     Callee, CastDescription, Coercion, CoercionStep, Context, Guarantees, OperatorCoercions,
-    OperatorDescription, Resolved, Type, evaluate,
+    OperatorDescription, Raises, Resolved, Type, evaluate,
 };
 
 struct Catalog;
@@ -35,7 +35,7 @@ impl Context for Catalog {
                 evaluation: sqlparser_expr_eval::Evaluation::unknown(
                     Type::Builtin(BuiltinType::Integer).array(self),
                 )
-                .with_error(false),
+                .with_raises(Raises::Never),
             }));
         }
         Ok(matches!(expression, Expr::Identifier(identifier) if identifier.value == "x").then(
@@ -45,7 +45,7 @@ impl Context for Catalog {
                     evaluation: sqlparser_expr_eval::Evaluation::unknown(Type::Builtin(
                         BuiltinType::Integer,
                     ))
-                    .with_error(false),
+                    .with_raises(Raises::Never),
                 }
             },
         ))
@@ -249,7 +249,10 @@ impl Context for Catalog {
             .constant()
             .is_some_and(|value| matches!(value, PgValue::Integer(value) if *value <= 0))
         {
-            Ok(sqlparser_expr_eval::Evaluation::raising(Type::Catalog(1)))
+            Ok(sqlparser_expr_eval::Evaluation::raising(
+                Type::Catalog(1),
+                Some(sqlparser_expr_eval::sqlstate::pg::CHECK_VIOLATION),
+            ))
         } else {
             Ok(converted)
         }
@@ -623,7 +626,7 @@ impl Context for MissingPlans {
         Ok(matches!(expression, Expr::CompoundIdentifier(_)).then(|| {
             Resolved {
                 reference: "missing",
-                evaluation: sqlparser_expr_eval::Evaluation::raising(None),
+                evaluation: sqlparser_expr_eval::Evaluation::raising(None, None),
             }
         }))
     }

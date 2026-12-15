@@ -4,9 +4,11 @@ use alloc::collections::BTreeSet;
 
 use sql_values::postgres::{BuiltinType, PgValue};
 use sqlparser::ast::BinaryOperator;
+use sqlstate::pg;
 
+use super::ComparisonError;
 use crate::{
-    Context, Type,
+    Context, Raises, Type,
     domain::{Evaluation, Values},
     forward::fold::{
         Category, Comparison, RowKinds, comparison_category, ordered_truth, ordered_values,
@@ -105,10 +107,10 @@ pub(super) fn comparison<C: Context>(
     right: Evaluation<C::Type>,
     context: &C,
 ) -> Comparison {
-    let error = left.may_raise() || right.may_raise();
+    let raises = left.raises() | right.raises();
     let (left, right) = resolve_unknown_sides(left, right, context);
     // Resolving an untyped literal against the other side may raise.
-    let error = error || left.may_raise() || right.may_raise();
+    let raises = raises | left.raises() | right.raises();
     // A `date` compares with a `timestamp` through `date_cmp_timestamp`,
     // which never raises, so the date side only takes the timestamp type.
     let (mut left, mut right) = (left, right);
@@ -123,28 +125,37 @@ pub(super) fn comparison<C: Context>(
         let refused = (modelled && comparison_category(&left, &right, context).is_none())
             || json(&left, context)
             || json(&right, context);
-        return Comparison::new(RowKinds::NONE, error || refused);
+        return Comparison::new(
+            RowKinds::NONE,
+            raises | Raises::Only(pg::UNDEFINED_FUNCTION).when(refused),
+        );
     }
     match PairRule::of(&left, op, &right, context) {
+        PairRule::Refused => Comparison::new(RowKinds::NONE, Raises::Only(pg::UNDEFINED_FUNCTION)),
         // Two different implicit collations leave the comparison without a
         // collation, so PostgreSQL raises on every pair of values it
-        // compares.
-        PairRule::Refused | PairRule::ConflictingCollations => {
-            Comparison::new(RowKinds::NONE, true)
+        // compares, and it refuses two different explicit ones outright.
+        PairRule::ConflictingCollations => {
+            let conflict = if left.collation().explicit && right.collation().explicit {
+                pg::COLLATION_MISMATCH
+            } else {
+                ComparisonError::IndeterminateCollation.sqlstate()
+            };
+            Comparison::new(RowKinds::NONE, raises | Raises::Only(conflict))
         }
         // An unmodelled type may have the operator, with any outcome, and a
         // `char(n)` value set may carry a collation that conflicts.
         PairRule::Open { raises: true } | PairRule::Bpchar => {
-            crate::forward::fold::standard_comparison(&left, op, &right, true, context)
+            crate::forward::fold::standard_comparison(&left, op, &right, Raises::Any, context)
         }
-        PairRule::Open { raises: false } => Comparison::new(RowKinds::ANY, error),
+        PairRule::Open { raises: false } => Comparison::new(RowKinds::ANY, raises),
         PairRule::Ordered => {
             let rows = ordered_values(left.values(), right.values(), ValueOrder::Values, op);
-            Comparison::new(rows, error)
+            Comparison::new(rows, raises)
         }
-        PairRule::Float8 => float8_comparison(&left, op, &right, error, context),
+        PairRule::Float8 => float8_comparison(&left, op, &right, raises, context),
         PairRule::Category(category) => {
-            Comparison::new(pair_analysis(&left, &right, &category, op), error)
+            Comparison::new(pair_analysis(&left, &right, &category, op), raises)
         }
     }
 }
@@ -156,12 +167,12 @@ fn float8_comparison<C: Context>(
     left: &Evaluation<C::Type>,
     op: &BinaryOperator,
     right: &Evaluation<C::Type>,
-    error: bool,
+    raises: Raises,
     context: &C,
 ) -> Comparison {
     let (left_values, left_raises) = float8_values(left, context);
     let (right_values, right_raises) = float8_values(right, context);
-    let error = error || left_raises || right_raises;
+    let raises = raises | left_raises | right_raises;
     let rows = match (left_values, right_values) {
         (Some(left_values), Some(right_values)) => {
             ordered_values(
@@ -175,30 +186,34 @@ fn float8_comparison<C: Context>(
         _ if [left, right].iter().any(|side| lists_float(side.values())) => RowKinds::ANY,
         _ => pair_analysis(left, right, &Category::Number, op),
     };
-    Comparison::new(rows, error)
+    Comparison::new(rows, raises)
 }
 
 /// The listed values of `side` read as `double precision`, `None` when they
-/// are unlisted or a read is undecided, with whether a read may raise, as
-/// one of a `numeric` past the range does.
+/// are unlisted or a read is undecided, with what a read may raise, as one of
+/// a `numeric` past the range does.
 fn float8_values<C: Context>(
     side: &Evaluation<C::Type>,
     context: &C,
-) -> (Option<BTreeSet<PgValue>>, bool) {
+) -> (Option<BTreeSet<PgValue>>, Raises) {
     let Values::Listed(listed) = side.values() else {
-        return (None, side.scalar(context) == ScalarType::Numeric);
+        let numeric = side.scalar(context) == ScalarType::Numeric;
+        return (
+            None,
+            Raises::Only(ComparisonError::NumericValueOutOfRange.sqlstate()).when(numeric),
+        );
     };
     let mut values = BTreeSet::new();
     let mut decided = true;
-    let mut raises = false;
+    let mut raises = Raises::Never;
     for datum in listed {
         match scalar::float8(datum, side.ty(), context) {
             Ok(value) => {
                 values.insert(PgValue::Float8(value));
             }
-            Err(raising) => {
-                decided &= raising;
-                raises = true;
+            Err(sqlstate) => {
+                decided &= sqlstate.is_some();
+                raises |= Raises::of(sqlstate);
             }
         }
     }
@@ -282,8 +297,10 @@ mod tests {
 
     use sql_values::postgres::{BuiltinType, IntegerType, PgValue};
     use sqlparser::ast::BinaryOperator;
+    use sqlstate::pg;
 
     use crate::{
+        Raises,
         domain::{Evaluation, Unlisted, Values},
         scalar::{TextRules, Type},
         test_context::{ColumnContext, read},
@@ -303,14 +320,14 @@ mod tests {
             IntegerType::Integer => BuiltinType::Integer,
             IntegerType::Bigint => BuiltinType::Bigint,
         };
-        Evaluation::new(Type::Builtin(ty), true, false, Values::Unlisted(Unlisted::any()))
+        Evaluation::new(Type::Builtin(ty), true, Raises::Never, Values::Unlisted(Unlisted::any()))
     }
 
     fn numeric() -> Evaluation {
         Evaluation::new(
             Type::Builtin(BuiltinType::Numeric(None)),
             true,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         )
     }
@@ -319,7 +336,7 @@ mod tests {
         Evaluation::new(
             Type::Builtin(BuiltinType::Text),
             true,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         )
         .with_collation(rules)
@@ -399,7 +416,7 @@ mod tests {
             &BinaryOperator::Eq,
             Evaluation::known(PgValue::Integer(5), Type::Builtin(BuiltinType::Integer)),
         );
-        assert!(resolved.error);
+        assert!(resolved.raises.may_raise());
         assert!(!resolved.rows.may_be_true());
         assert!(!resolved.rows.may_be_false());
 
@@ -412,7 +429,7 @@ mod tests {
             &BinaryOperator::Eq,
             numeric(),
         );
-        assert!(!resolved.error);
+        assert!(!resolved.raises.may_raise());
         assert!(resolved.rows.may_be_true());
         assert!(resolved.rows.may_be_false());
 
@@ -429,7 +446,7 @@ mod tests {
             &BinaryOperator::Eq,
             Evaluation::known(PgValue::Boolean(true), Type::Builtin(BuiltinType::Boolean)),
         );
-        assert!(resolved.error);
+        assert!(resolved.raises.may_raise());
 
         // Date and timestamp literals resolve against their columns.
         let date = sql_values::postgres::parse_date("2026-01-01").expect("a valid date");
@@ -488,9 +505,9 @@ mod tests {
         let resolved = comparison(
             Evaluation::known(PgValue::Text("a".to_string()), Type::Builtin(BuiltinType::Unknown)),
             &BinaryOperator::Eq,
-            Evaluation::new(None, true, false, Values::Unlisted(Unlisted::any())),
+            Evaluation::new(None, true, Raises::Never, Values::Unlisted(Unlisted::any())),
         );
-        assert!(resolved.error);
+        assert!(resolved.raises.may_raise());
         assert!(resolved.rows.may_be_true());
         assert!(resolved.rows.may_be_false());
 
@@ -542,7 +559,7 @@ mod tests {
         let date_column = Evaluation::new(
             Type::Builtin(BuiltinType::Date),
             true,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         );
         let resolved = comparison(
@@ -553,7 +570,7 @@ mod tests {
                 Type::Builtin(BuiltinType::Timestamp(None)),
             ),
         );
-        assert!(!resolved.error);
+        assert!(!resolved.raises.may_raise());
         assert!(resolved.rows.may_be_true());
         assert!(resolved.rows.may_be_false());
 
@@ -599,7 +616,8 @@ mod tests {
     /// outcomes.
     #[test]
     fn an_undecided_quantified_comparison_stays_open() {
-        let column = |ty| Evaluation::new(ty, true, false, Values::Unlisted(Unlisted::any()));
+        let column =
+            |ty| Evaluation::new(ty, true, Raises::Never, Values::Unlisted(Unlisted::any()));
         let context = || {
             ColumnContext::new()
                 .with_column("b", column(Type::Builtin(BuiltinType::Boolean)))
@@ -614,6 +632,29 @@ mod tests {
         ] {
             let result = read(context(), sql);
             assert!(result.may_be_true() && result.may_be_false(), "{sql}");
+        }
+    }
+
+    /// Two different implicit collations leave none to compare under, and
+    /// PostgreSQL refuses two different explicit ones.
+    #[test]
+    fn conflicting_collations_raise_by_how_they_were_derived() {
+        let named = |id, explicit| {
+            TextRules {
+                collation: crate::scalar::Collation::Named(id),
+                explicit,
+                ..TextRules::DEFAULT
+            }
+        };
+        for (explicit, sqlstate) in
+            [(false, pg::INDETERMINATE_COLLATION), (true, pg::COLLATION_MISMATCH)]
+        {
+            let resolved = comparison(
+                text_of(named(0, explicit), "a"),
+                &BinaryOperator::Eq,
+                text_of(named(1, explicit), "b"),
+            );
+            assert_eq!(resolved.raises, Raises::Only(sqlstate), "{explicit}");
         }
     }
 
@@ -679,7 +720,7 @@ mod tests {
         let both = Evaluation::new(
             Type::Builtin(BuiltinType::Text),
             false,
-            false,
+            Raises::Never,
             Values::Listed(listed([
                 PgValue::Text("a".to_string()),
                 PgValue::Text("b".to_string()),
@@ -705,7 +746,7 @@ mod tests {
         let flag = Evaluation::new(
             Type::Builtin(BuiltinType::Boolean),
             true,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         );
         let result = read(ColumnContext::new().with_column("flag", flag), "flag = true");
@@ -730,7 +771,7 @@ mod tests {
                 Evaluation::new(
                     Type::Builtin(BuiltinType::Boolean),
                     true,
-                    false,
+                    Raises::Never,
                     Values::Unlisted(Unlisted::any()),
                 ),
             ),
@@ -746,7 +787,7 @@ mod tests {
     fn a_non_comparison_operator_between_comparable_values_is_refused() {
         let result = comparison(int(IntegerType::Integer), &BinaryOperator::Plus, numeric());
         assert_eq!(result.rows, crate::RowKinds::NONE);
-        assert!(result.error);
+        assert!(result.raises.may_raise());
     }
 
     #[test]
@@ -796,7 +837,7 @@ mod tests {
         let literal = Evaluation::new(
             Type::Builtin(BuiltinType::Unknown),
             false,
-            false,
+            Raises::Never,
             Values::Listed(values),
         );
         let resolved = crate::forward::fold::reinterpret_unknown(
@@ -809,7 +850,7 @@ mod tests {
         let literal = Evaluation::new(
             Type::Builtin(BuiltinType::Unknown),
             true,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         );
         let resolved = crate::forward::fold::reinterpret_unknown(
@@ -830,7 +871,7 @@ mod tests {
         Evaluation::new(
             crate::builtin_type(&data_type).map(Type::Builtin),
             true,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         )
     }
@@ -839,7 +880,7 @@ mod tests {
     /// `column`, never `NULL` and of unlisted values.
     fn query_array(column: &Evaluation) -> Evaluation {
         let ty = column.ty().and_then(|ty| ty.array(&ColumnContext::new()));
-        Evaluation::new(ty, false, false, Values::Unlisted(Unlisted::any()))
+        Evaluation::new(ty, false, Raises::Never, Values::Unlisted(Unlisted::any()))
     }
 
     /// The columns of `uuid`, `timestamptz`, `inet`, `json`, `point`,
@@ -916,7 +957,7 @@ mod tests {
             let result = comparison(operand(left), &operator, operand(right));
             assert!(result.rows.may_be_true(), "{target}");
             assert!(!result.rows.may_be_false(), "{target}");
-            assert!(!result.error, "{target}");
+            assert!(!result.raises.may_raise(), "{target}");
         }
     }
 
@@ -1121,7 +1162,7 @@ mod tests {
                 evaluation: Evaluation::new(
                     Type::Catalog(handle.to_string()),
                     true,
-                    false,
+                    Raises::Never,
                     Values::Unlisted(Unlisted::any()),
                 ),
             }))
@@ -1142,7 +1183,7 @@ mod tests {
                 Evaluation::new(
                     Type::Catalog(alloc::format!("_{}", self.query_element)),
                     false,
-                    false,
+                    Raises::Never,
                     Values::Unlisted(Unlisted::any()),
                 )
             }))
@@ -1181,12 +1222,12 @@ mod tests {
         };
         let same =
             super::comparison(operand("kinds"), &BinaryOperator::Eq, operand("kinds"), &context);
-        assert!(!same.error);
+        assert!(!same.raises.may_raise());
         assert!(same.rows.may_be_true());
         assert!(!same.rows.may_be_false());
         let distinct =
             super::comparison(operand("kinds"), &BinaryOperator::Eq, operand("states"), &context);
-        assert!(distinct.error);
+        assert!(distinct.raises.may_raise());
         assert!(!distinct.rows.may_be_true());
         assert!(!distinct.rows.may_be_false());
     }

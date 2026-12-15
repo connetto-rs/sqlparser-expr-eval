@@ -8,8 +8,10 @@ use sql_values::postgres::{
     PgTimeZone, PgTimestamp, PgValue,
 };
 use sqlparser::ast::BinaryOperator;
+use sqlstate::pg;
 
 use crate::{
+    Raises,
     context::Context,
     domain::{Evaluation, Interval, Unlisted, Values},
     forward::fold::{arithmetic_type, interval_contains_zero, neg_bound},
@@ -25,12 +27,12 @@ pub(crate) fn arithmetic<C: Context>(
     right: &Evaluation<C::Type>,
     context: &C,
 ) -> Evaluation<C::Type> {
-    let error = left.may_raise() || right.may_raise();
+    let raises = left.raises() | right.raises();
     let null = left.may_be_null() || right.may_be_null();
-    if let Some(result) = date_days(left, right, op, null, error, context) {
+    if let Some(result) = date_days(left, right, op, null, raises, context) {
         return result;
     }
-    if let Some(result) = datetime_arithmetic(left, op, right, null, error, context) {
+    if let Some(result) = datetime_arithmetic(left, op, right, null, raises, context) {
         return result;
     }
     // An untyped `NULL` reads as the type of a number on the other side.
@@ -38,11 +40,11 @@ pub(crate) fn arithmetic<C: Context>(
         side.scalar(context).is_number() || side.scalar(context) == ScalarType::Float
     };
     if left.is_untyped_null() && number(right) {
-        let typed = Evaluation::null(right.ty().cloned()).with_error(left.may_raise());
+        let typed = Evaluation::null(right.ty().cloned()).with_raises(left.raises());
         return arithmetic(&typed, op, right, context);
     }
     if right.is_untyped_null() && number(left) {
-        let typed = Evaluation::null(left.ty().cloned()).with_error(right.may_raise());
+        let typed = Evaluation::null(left.ty().cloned()).with_raises(right.raises());
         return arithmetic(left, op, &typed, context);
     }
     let ty = arithmetic_type(left.ty(), right.ty(), context);
@@ -52,10 +54,10 @@ pub(crate) fn arithmetic<C: Context>(
         // reads a value, so a pair of modelled types without one raises
         // whatever its values.
         if modelled(&left.scalar(context)) && modelled(&right.scalar(context)) {
-            return Evaluation::raising(None);
+            return Evaluation::raising(None, Some(pg::UNDEFINED_FUNCTION));
         }
         // For a type the reading does not model an operator may exist or not.
-        return Evaluation::new(None, null, true, Values::Unlisted(Unlisted::any()));
+        return Evaluation::new(None, null, Raises::Any, Values::Unlisted(Unlisted::any()));
     }
     // The operator is strict, so a `NULL` operand answers `NULL` without a
     // raise, save the widening of a `numeric` side to `double precision`
@@ -65,7 +67,8 @@ pub(crate) fn arithmetic<C: Context>(
             && [left, right]
                 .iter()
                 .any(|side| side.scalar(context) == ScalarType::Numeric && !side.is_always_null());
-        return Evaluation::null(ty).with_error(error || widened);
+        let overflow = Raises::Only(pg::NUMERIC_VALUE_OUT_OF_RANGE).when(widened);
+        return Evaluation::null(ty).with_raises(raises | overflow);
     }
     if let Some(folded) = fold_float8(left, op, right, ty.as_ref(), context) {
         return folded;
@@ -81,12 +84,12 @@ pub(crate) fn arithmetic<C: Context>(
         } else {
             PgValue::Numeric(PgNumeric::NAN)
         };
-        return zero_divisor(left, ty, nan, null, error);
+        return zero_divisor(left, ty, nan, null, raises);
     }
     // A float that is not a pair of constants may overflow or divide by zero.
     if matches!(category, ScalarType::Float | ScalarType::Unknown) {
-        let error = error || category == ScalarType::Float;
-        return Evaluation::new(ty, null, error, Values::Unlisted(Unlisted::any()));
+        let raises = raises | Raises::Any.when(category == ScalarType::Float);
+        return Evaluation::new(ty, null, raises, Values::Unlisted(Unlisted::any()));
     }
     let scale = if category == ScalarType::Numeric {
         numeric_scale(op, left.numeric_scale_range(), right.numeric_scale_range())
@@ -96,16 +99,17 @@ pub(crate) fn arithmetic<C: Context>(
     if let (Some(left), Some(right)) = (left.constant(), right.constant()) {
         return match fold_arithmetic(left, op, right, category.integer_bounds()) {
             Ok(datum) => Evaluation::known(datum, ty),
-            Err(true) => Evaluation::raising(ty),
-            Err(false) => Evaluation::new(ty, null, error, Values::Unlisted(Unlisted::any())),
+            Err(Raises::Never) => {
+                Evaluation::new(ty, null, raises, Values::Unlisted(Unlisted::any()))
+            }
+            Err(folded) => Evaluation::raising(ty, folded.sqlstate()),
         }
         .with_numeric_scale(scale);
     }
     let left_interval = number_bounds(left.values());
     let right_interval = number_bounds(right.values());
-    let (values, arith_error) =
-        interval_values(op, &category, &left_interval, &right_interval, error);
-    Evaluation::new(ty, null, arith_error, values).with_numeric_scale(scale)
+    let (values, raises) = interval_values(op, &category, &left_interval, &right_interval, raises);
+    Evaluation::new(ty, null, raises, values).with_numeric_scale(scale)
 }
 
 /// The display scales of finite numeric arithmetic results.
@@ -192,15 +196,14 @@ fn fold_float8<C: Context>(
     };
     let operands = scalar::float8(left_value, left.ty(), context)
         .and_then(|left| Ok((left, scalar::float8(right_value, right.ty(), context)?)));
-    let raising = || Evaluation::raising(ty.cloned());
     match operands {
         Ok((left, right)) => {
             Some(operation(left, right).map_or_else(
-                |_| raising(),
+                |_| Evaluation::raising(ty.cloned(), None),
                 |value| Evaluation::known(PgValue::Float8(value), ty.cloned()),
             ))
         }
-        Err(raises) => raises.then(raising),
+        Err(sqlstate) => sqlstate.map(|sqlstate| Evaluation::raising(ty.cloned(), Some(sqlstate))),
     }
 }
 
@@ -216,7 +219,7 @@ fn zero_divisor<Handle: Clone + Ord + core::fmt::Debug>(
     ty: Option<Type<Handle>>,
     nan: PgValue,
     null: bool,
-    error: bool,
+    raises: Raises,
 ) -> Evaluation<Handle> {
     let is_nan = |value: &PgValue| {
         match value {
@@ -231,7 +234,7 @@ fn zero_divisor<Handle: Clone + Ord + core::fmt::Debug>(
     };
     let values =
         if left.may_be(&nan) { Values::Listed(BTreeSet::from([nan])) } else { Values::none() };
-    Evaluation::new(ty, null, error || divides, values)
+    Evaluation::new(ty, null, raises | Raises::Only(pg::DIVISION_BY_ZERO).when(divides), values)
 }
 
 /// Whether the reading knows every arithmetic operator PostgreSQL has for
@@ -263,13 +266,13 @@ fn arithmetic_has_operator(left: &ScalarType, op: &BinaryOperator, right: &Scala
             || (*left != ScalarType::Float && *right != ScalarType::Float))
 }
 
-/// The day counts of every `left - right` pair of listed dates, with whether
-/// a pair raises, as one with an infinite date does.
+/// The day counts of every `left - right` pair of listed dates, with what a
+/// pair raises, as one with an infinite date does.
 fn date_day_differences(
     lefts: &BTreeSet<PgValue>,
     rights: &BTreeSet<PgValue>,
-) -> (BTreeSet<PgValue>, bool) {
-    let mut raises = false;
+) -> (BTreeSet<PgValue>, Raises) {
+    let mut raises = Raises::Never;
     let mut differences = BTreeSet::new();
     for left in lefts.iter().filter_map(PgValue::as_date) {
         for right in rights.iter().filter_map(PgValue::as_date) {
@@ -277,7 +280,7 @@ fn date_day_differences(
                 Ok(days) => {
                     differences.insert(PgValue::Integer(i64::from(days)));
                 }
-                Err(_) => raises = true,
+                Err(_) => raises |= Raises::Any,
             }
         }
     }
@@ -293,33 +296,42 @@ fn date_days<C: Context>(
     right: &Evaluation<C::Type>,
     op: &BinaryOperator,
     null: bool,
-    error: bool,
+    raises: Raises,
     context: &C,
 ) -> Option<Evaluation<C::Type>> {
     let integer_type = Type::Builtin(BuiltinType::Integer);
+    let no_operator =
+        |ty| Some(Evaluation::raising(Type::Builtin(ty), Some(pg::UNDEFINED_FUNCTION)));
     match (left.scalar(context), right.scalar(context)) {
         (ScalarType::Date, ScalarType::Date) if *op == BinaryOperator::Minus => {
             return Some(match (left.values(), right.values()) {
                 (Values::Listed(lefts), Values::Listed(rights)) => {
-                    let (differences, raises) = date_day_differences(lefts, rights);
+                    let (differences, differing) = date_day_differences(lefts, rights);
                     Evaluation::new(
                         integer_type,
                         null,
-                        error || raises,
+                        raises | differing,
                         Values::Listed(differences),
                     )
                 }
                 // Either date may be infinite, which raises.
-                _ => Evaluation::new(integer_type, null, true, Values::Unlisted(Unlisted::any())),
+                _ => {
+                    Evaluation::new(
+                        integer_type,
+                        null,
+                        Raises::Any,
+                        Values::Unlisted(Unlisted::any()),
+                    )
+                }
             });
         }
         (ScalarType::Timestamp, ScalarType::Integer(_))
         | (ScalarType::Integer(_), ScalarType::Timestamp) => {
-            return Some(Evaluation::raising(Type::Builtin(BuiltinType::Timestamp(None))));
+            return no_operator(BuiltinType::Timestamp(None));
         }
         (ScalarType::Date, ScalarType::Integer(IntegerType::Bigint))
         | (ScalarType::Integer(IntegerType::Bigint), ScalarType::Date) => {
-            return Some(Evaluation::raising(Type::Builtin(BuiltinType::Date)));
+            return no_operator(BuiltinType::Date);
         }
         _ => {}
     }
@@ -329,7 +341,7 @@ fn date_days<C: Context>(
         (ScalarType::Integer(_), ScalarType::Date, BinaryOperator::Plus) => (right, left, 1),
         (ScalarType::Date, ScalarType::Integer(_), _)
         | (ScalarType::Integer(_), ScalarType::Date, _) => {
-            return Some(Evaluation::raising(Type::Builtin(BuiltinType::Date)));
+            return no_operator(BuiltinType::Date);
         }
         _ => return None,
     };
@@ -339,10 +351,10 @@ fn date_days<C: Context>(
         // date stays finite.
         let date = Type::Builtin(BuiltinType::Date);
         let values = Values::Unlisted(Unlisted::over(Some(&date), &[temporal]));
-        return Some(Evaluation::new(date, null, true, values));
+        return Some(Evaluation::new(date, null, Raises::Any, values));
     };
     let mut values = BTreeSet::new();
-    let mut raises = error;
+    let mut raises = raises;
     // A listed integer may hold the same day count as a numeric value, which
     // still shifts the date but cannot be folded here. An `integer` or
     // `smallint` operand lists `int4` values.
@@ -365,7 +377,7 @@ fn date_days<C: Context>(
                 Ok(shifted) => {
                     values.insert(PgValue::Date(shifted));
                 }
-                Err(_) => raises = true,
+                Err(_) => raises |= Raises::Any,
             }
         }
     }
@@ -452,20 +464,20 @@ fn datetime_arithmetic<C: Context>(
     op: &BinaryOperator,
     right: &Evaluation<C::Type>,
     null: bool,
-    error: bool,
+    raises: Raises,
     context: &C,
 ) -> Option<Evaluation<C::Type>> {
     let result = Datetime::result(Datetime::of(left, context)?, op, Datetime::of(right, context)?)?;
     let ty = Type::Builtin(result);
     // The operators are strict.
     if left.is_always_null() || right.is_always_null() {
-        return Some(Evaluation::null(ty).with_error(error));
+        return Some(Evaluation::null(ty).with_raises(raises));
     }
     // An infinity, a value near the end of the range or a shift through the
     // session `TimeZone` may raise, and finite operands answer a finite value.
     let open = |ty: Type<C::Type>| {
         let values = Unlisted::over(Some(&ty), &[left, right]);
-        Some(Evaluation::new(ty, null, true, Values::Unlisted(values)))
+        Some(Evaluation::new(ty, null, Raises::Any, Values::Unlisted(values)))
     };
     let (Values::Listed(lefts), Values::Listed(rights)) = (left.values(), right.values()) else {
         return open(ty);
@@ -476,14 +488,14 @@ fn datetime_arithmetic<C: Context>(
         .then(|| PgTimeZone::parse("GMT").ok())
         .flatten();
     let mut values = BTreeSet::new();
-    let mut raises = error;
+    let mut raises = raises;
     for left in lefts {
         for right in rights {
             match fold_datetime(left, op, right, zone.as_ref()) {
                 Ok(value) => {
                     values.insert(value);
                 }
-                Err(true) => raises = true,
+                Err(true) => raises |= Raises::Any,
                 Err(false) => return open(ty),
             }
         }
@@ -549,77 +561,75 @@ fn fold_datetime(
     }
 }
 
-/// The fold of a constant arithmetic operation, `Err(true)` when it raises.
+/// The fold of a constant arithmetic operation, `Err` with what it raises,
+/// or `Err(Raises::Never)` when it is undecided.
 fn fold_arithmetic(
     left: &PgValue,
     op: &BinaryOperator,
     right: &PgValue,
     bounds: Option<(i64, i64)>,
-) -> Result<PgValue, bool> {
+) -> Result<PgValue, Raises> {
+    let out_of_range = Raises::Only(pg::NUMERIC_VALUE_OUT_OF_RANGE);
     if let (PgValue::Integer(a), PgValue::Integer(b)) = (left, right) {
         let (a, b) = (i128::from(*a), i128::from(*b));
+        if b == 0 && matches!(op, BinaryOperator::Divide | BinaryOperator::Modulo) {
+            return Err(Raises::Only(pg::DIVISION_BY_ZERO));
+        }
+        // Two `i64` operands never overflow `i128`.
         let result = match op {
-            BinaryOperator::Plus => a.checked_add(b),
-            BinaryOperator::Minus => a.checked_sub(b),
-            BinaryOperator::Multiply => a.checked_mul(b),
-            BinaryOperator::Divide => {
-                if b == 0 {
-                    return Err(true);
-                }
-                Some(a / b)
-            }
-            BinaryOperator::Modulo => {
-                if b == 0 {
-                    return Err(true);
-                }
-                Some(a % b)
-            }
-            _ => None,
-        };
-        let Some(result) = result else {
-            return Err(true);
+            BinaryOperator::Plus => a + b,
+            BinaryOperator::Minus => a - b,
+            BinaryOperator::Multiply => a * b,
+            BinaryOperator::Divide => a / b,
+            BinaryOperator::Modulo => a % b,
+            _ => return Err(Raises::Any),
         };
         let (lo, hi) = bounds.unwrap_or((i64::MIN, i64::MAX));
         if result < i128::from(lo) || result > i128::from(hi) {
-            return Err(true);
+            return Err(out_of_range);
         }
-        Ok(PgValue::Integer(i64::try_from(result).map_err(|_| true)?))
+        Ok(PgValue::Integer(i64::try_from(result).map_err(|_| out_of_range)?))
     } else {
-        let left = left.as_numeric().ok_or(true)?;
-        let right = right.as_numeric().ok_or(true)?;
+        let left = left.as_numeric().ok_or(Raises::Any)?;
+        let right = right.as_numeric().ok_or(Raises::Any)?;
         let result = match op {
             BinaryOperator::Plus => left.checked_add(&right),
             BinaryOperator::Minus => left.checked_sub(&right),
             BinaryOperator::Multiply => left.checked_mul(&right),
             BinaryOperator::Divide => left.checked_div(&right),
             BinaryOperator::Modulo => left.checked_rem(&right),
-            _ => return Err(false),
+            _ => return Err(Raises::Never),
         }
-        .map_err(|_| true)?;
+        .map_err(|_| Raises::Any)?;
         Ok(PgValue::Numeric(result))
     }
 }
 
-/// The values the interval arithmetic of `op` keeps, with the error flag
-/// it adds.
+/// The values the interval arithmetic of `op` keeps, with the errors `raises`
+/// it adds to.
 fn interval_values(
     op: &BinaryOperator,
     ty: &ScalarType,
     left: &Interval<PgNumeric>,
     right: &Interval<PgNumeric>,
-    error: bool,
-) -> (Values, bool) {
+    raises: Raises,
+) -> (Values, Raises) {
     let (left, right) = (&finite_bounds(left), &finite_bounds(right));
     let mut values = Values::Unlisted(Unlisted::any());
-    let mut error = error;
+    let mut raises = raises;
     let mut error0 = false;
+    let division_by_zero = Raises::Only(pg::DIVISION_BY_ZERO);
     let interval = match op {
         BinaryOperator::Plus => Some(interval_add(left, right, &mut error0)),
         BinaryOperator::Minus => Some(interval_sub(left, right, &mut error0)),
         BinaryOperator::Multiply => Some(interval_mul(left, right, &mut error0)),
         BinaryOperator::Divide => {
             if interval_contains_zero(right) {
-                error = true;
+                // The divisor's interval is not split at zero, so the integer
+                // type's minimum over -1 may overflow.
+                raises |= division_by_zero
+                    | Raises::Only(pg::NUMERIC_VALUE_OUT_OF_RANGE)
+                        .when(matches!(ty, ScalarType::Integer(_)));
                 None
             } else {
                 Some(interval_div(left, right, &mut error0))
@@ -627,7 +637,7 @@ fn interval_values(
         }
         BinaryOperator::Modulo => {
             if interval_contains_zero(right) {
-                error = true;
+                raises |= division_by_zero;
             }
             None
         }
@@ -649,7 +659,7 @@ fn interval_values(
             let below = Interval { low: Bound::Unbounded, high: Bound::Excluded(min) };
             let above = Interval { low: Bound::Excluded(max), high: Bound::Unbounded };
             if !intervals_disjoint(&interval, &below) || !intervals_disjoint(&interval, &above) {
-                error = true;
+                raises |= Raises::Only(pg::NUMERIC_VALUE_OUT_OF_RANGE);
             }
         }
         let (low, high) = (interval.low, interval.high);
@@ -661,9 +671,9 @@ fn interval_values(
     } else if matches!(op, BinaryOperator::Divide | BinaryOperator::Modulo) {
         // The divisor may be zero; the values are undecided.
     } else {
-        error = true;
+        raises = Raises::Any;
     }
-    (values, error)
+    (values, raises)
 }
 
 /// The interval with a `NaN` or infinite bound widened to unbounded, which
@@ -926,7 +936,7 @@ mod tests {
         Evaluation::new(
             ty,
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted {
                 excluded: BTreeSet::new(),
                 numbers: Interval {
@@ -978,7 +988,7 @@ mod tests {
         let float = Evaluation::new(
             Some(Type::Builtin(BuiltinType::DoublePrecision)),
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         );
         let result = arithmetic(&float, &BinaryOperator::Plus, &float, &ColumnContext::new());
@@ -997,7 +1007,7 @@ mod tests {
         let numeric = Evaluation::new(
             Some(Type::Builtin(BuiltinType::Numeric(None))),
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         );
         let null = Evaluation::null(Some(Type::Builtin(BuiltinType::DoublePrecision)));
@@ -1028,14 +1038,14 @@ mod tests {
         let float = Evaluation::new(
             Some(Type::Builtin(BuiltinType::DoublePrecision)),
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         );
         raised(&arithmetic(&date, &BinaryOperator::Plus, &float, &ColumnContext::new()), None);
         let text = Evaluation::new(
             Some(Type::Builtin(BuiltinType::Text)),
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         );
         // Neither `int4 + text` nor `text + text` has an operator
@@ -1053,7 +1063,7 @@ mod tests {
         let timestamp = Evaluation::new(
             Some(Type::Builtin(BuiltinType::Timestamp(None))),
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         );
         raised(
@@ -1063,7 +1073,7 @@ mod tests {
         let boolean = Evaluation::new(
             Some(Type::Builtin(BuiltinType::Boolean)),
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         );
         raised(
@@ -1122,7 +1132,7 @@ mod tests {
         let float = Evaluation::new(
             Some(Type::Builtin(BuiltinType::DoublePrecision)),
             true,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         );
         assert!(
@@ -1151,7 +1161,7 @@ mod tests {
         let timestamp = Evaluation::new(
             Some(Type::Builtin(BuiltinType::Timestamp(None))),
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         );
         for (left, right) in [
@@ -1190,7 +1200,7 @@ mod tests {
         let x = Evaluation::new(
             Some(Type::Builtin(BuiltinType::Integer)),
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         );
         let result = arithmetic(
@@ -1209,7 +1219,7 @@ mod tests {
         let x = Evaluation::new(
             Some(Type::Builtin(BuiltinType::Numeric(None))),
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted {
                 excluded: BTreeSet::new(),
                 numbers: Interval {
@@ -1460,7 +1470,7 @@ mod tests {
         let dates = Evaluation::new(
             Some(Type::Builtin(BuiltinType::Date)),
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         );
         let result = arithmetic(&dates, &BinaryOperator::Minus, &dates, &ColumnContext::new());
@@ -1486,7 +1496,7 @@ mod tests {
         let timestamp = Evaluation::new(
             Some(Type::Builtin(BuiltinType::Timestamp(None))),
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         );
         let result = arithmetic(
@@ -1549,7 +1559,7 @@ mod tests {
         let dates = Evaluation::new(
             Some(Type::Builtin(BuiltinType::Date)),
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         );
         let result = arithmetic(
@@ -1588,7 +1598,7 @@ mod tests {
         let days = Evaluation::new(
             Some(Type::Builtin(BuiltinType::Integer)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([PgValue::Integer(1), PgValue::Numeric(number("1.5"))])),
         );
         let result = arithmetic(
@@ -1802,10 +1812,10 @@ mod tests {
             &ScalarType::Numeric,
             &Interval { low: Bound::Included(number("1")), high: Bound::Included(number("2")) },
             &Interval { low: Bound::Included(number("-1")), high: Bound::Included(number("1")) },
-            false,
+            Raises::Never,
         );
         assert!(matches!(values, Values::Unlisted(_)));
-        assert!(error);
+        assert_eq!(error, Raises::Only(pg::DIVISION_BY_ZERO));
 
         let (values, error) = interval_values(
             &BinaryOperator::Modulo,
@@ -1815,20 +1825,41 @@ mod tests {
                 low: Bound::Included(number("-0.5")),
                 high: Bound::Included(number("0.5")),
             },
-            false,
+            Raises::Never,
         );
         assert!(matches!(values, Values::Unlisted(_)));
-        assert!(error);
+        assert_eq!(error, Raises::Only(pg::DIVISION_BY_ZERO));
 
         let (values, error) = interval_values(
             &BinaryOperator::Modulo,
             &ScalarType::Numeric,
             &Interval { low: Bound::Included(number("1")), high: Bound::Included(number("2")) },
             &Interval { low: Bound::Included(number("1")), high: Bound::Included(number("1")) },
-            false,
+            Raises::Never,
         );
         assert!(matches!(values, Values::Unlisted(_)));
-        assert!(!error);
+        assert_eq!(error, Raises::Never);
+
+        // a constant zero divisor raises division by zero
+        assert_eq!(
+            fold_arithmetic(
+                &PgValue::Integer(1),
+                &BinaryOperator::Modulo,
+                &PgValue::Integer(0),
+                None
+            ),
+            Err(Raises::Only(pg::DIVISION_BY_ZERO))
+        );
+
+        // an integer divisor that may be zero may also overflow the minimum
+        let (_, error) = interval_values(
+            &BinaryOperator::Divide,
+            &ScalarType::Integer(IntegerType::Integer),
+            &Interval { low: Bound::Unbounded, high: Bound::Unbounded },
+            &Interval { low: Bound::Included(number("-1")), high: Bound::Included(number("1")) },
+            Raises::Never,
+        );
+        assert_eq!(error, Raises::Any);
 
         // a non-arithmetic operator leaves the values undecided and adds an
         // error
@@ -1837,10 +1868,10 @@ mod tests {
             &ScalarType::Numeric,
             &Interval { low: Bound::Included(number("1")), high: Bound::Included(number("2")) },
             &Interval { low: Bound::Included(number("1")), high: Bound::Included(number("2")) },
-            false,
+            Raises::Never,
         );
         assert!(matches!(values, Values::Unlisted(_)));
-        assert!(error);
+        assert_eq!(error, Raises::Any);
     }
 
     /// A divisor that is zero on every row raises on a dividend that is
@@ -1856,7 +1887,7 @@ mod tests {
             Evaluation::new(
                 Some(Type::Builtin(BuiltinType::DoublePrecision)),
                 false,
-                false,
+                Raises::Never,
                 Values::Listed(values),
             )
         };
@@ -1884,7 +1915,7 @@ mod tests {
         let result = arithmetic(
             &float(&["NaN"]),
             &BinaryOperator::Divide,
-            &zero.with_error(true),
+            &zero.with_raises(Raises::Any),
             &ColumnContext::new(),
         );
         assert!(result.may_raise());
@@ -1931,9 +1962,9 @@ mod tests {
                 high: Bound::Included(number("0")),
             },
             &Interval { low: Bound::Included(number("0")), high: Bound::Included(number("0")) },
-            false,
+            Raises::Never,
         );
-        assert!(!error);
+        assert_eq!(error, Raises::Never);
         assert_eq!(
             values_numbers(&values),
             Interval {
@@ -1949,9 +1980,9 @@ mod tests {
                 high: Bound::Included(number("0")),
             },
             &Interval { low: Bound::Included(number("0")), high: Bound::Included(number("0")) },
-            false,
+            Raises::Never,
         );
-        assert!(!error);
+        assert_eq!(error, Raises::Never);
         assert_eq!(
             values_numbers(&values),
             Interval {
@@ -1967,16 +1998,16 @@ mod tests {
                 high: Bound::Included(number("0")),
             },
             &Interval { low: Bound::Included(number("0")), high: Bound::Included(number("0")) },
-            false,
+            Raises::Never,
         );
-        assert!(error);
+        assert_eq!(error, Raises::Only(pg::NUMERIC_VALUE_OUT_OF_RANGE));
 
         // an unlisted endpoint the width cannot hold raises
         let result = arithmetic(
             &Evaluation::new(
                 Some(Type::Builtin(BuiltinType::Integer)),
                 false,
-                false,
+                Raises::Never,
                 Values::Unlisted(Unlisted::any()),
             ),
             &BinaryOperator::Plus,
@@ -2062,7 +2093,7 @@ mod tests {
         Evaluation::new(
             Some(Type::Builtin(BuiltinType::Numeric(None))),
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted {
                 excluded: BTreeSet::new(),
                 numbers: Interval { low, high },

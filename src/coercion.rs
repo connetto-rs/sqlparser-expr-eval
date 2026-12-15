@@ -3,10 +3,11 @@
 use alloc::{collections::BTreeSet, vec::Vec};
 
 use sql_values::postgres::{PgArray, PgValue};
+use sqlstate::pg;
 
 use crate::{
-    CastDescription, Coercion, CoercionStep, Context, Evaluation, NullInput, Type, Unlisted,
-    Values,
+    CastDescription, Coercion, CoercionStep, Context, Evaluation, NullInput, Raises, Type,
+    Unlisted, Values,
     scalar::{self, Cast},
 };
 
@@ -113,11 +114,11 @@ fn check_domain<C: Context>(
     domain: &C::Type,
     value: Evaluation<C::Type>,
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    let raises = value.may_raise();
+    let raises = value.raises();
     let checked =
         if context.cast_checks(domain)? { context.checked_cast(domain, value)? } else { value };
-    let raises = raises || checked.may_raise();
-    Ok(checked.with_type(Type::Catalog(domain.clone())).with_error(raises))
+    let raises = raises | checked.raises();
+    Ok(checked.with_type(Type::Catalog(domain.clone())).with_raises(raises))
 }
 
 fn has_domain_input<C: Context>(context: &C, target: &Type<C::Type>) -> bool {
@@ -162,9 +163,9 @@ fn function_value<C: Context>(
     let Some(callee) = context.function(function)? else {
         return Ok(Evaluation::unknown(None));
     };
-    let raises = value.may_raise();
+    let raises = value.raises();
     if callee.null_input == NullInput::Strict && value.is_always_null() {
-        return Ok(Evaluation::null(callee.returns).with_error(raises));
+        return Ok(Evaluation::null(callee.returns).with_raises(raises));
     }
     let input_null = callee.null_input.nulls_at(0) && value.may_be_null();
     if callee.volatility == crate::Volatility::Immutable {
@@ -185,15 +186,15 @@ fn function_value<C: Context>(
             context.evaluate_body(&callee, &arguments[..arity.argument_count()])?
         {
             let null = result.may_be_null() || input_null;
-            let raises = raises || result.may_raise();
-            return Ok(result.with_null(null).with_error(raises));
+            let raises = raises | result.raises();
+            return Ok(result.with_null(null).with_raises(raises));
         }
     }
     let null = input_null || callee.nulls_on_non_null_arguments(arity.argument_count());
     Ok(Evaluation::new(
         callee.returns,
         null,
-        raises || callee.error,
+        raises | Raises::Any.when(callee.error),
         Values::Unlisted(Unlisted::any()),
     ))
 }
@@ -220,29 +221,32 @@ fn convert<C: Context>(
     {
         return value.with_type(target.clone());
     }
+    let too_long = Raises::Only(pg::STRING_DATA_RIGHT_TRUNCATION);
     let modifier_raises = match scalar::cast_target(Some(target), context) {
         Some(
             sql_values::postgres::BuiltinType::Varchar(Some(_))
             | sql_values::postgres::BuiltinType::Bpchar(Some(_)),
-        ) => !explicit,
+        ) => too_long.when(!explicit),
         Some(sql_values::postgres::BuiltinType::Numeric(Some(modifier))) => {
-            crate::postgres::numeric_typmod_raises(&value, modifier)
+            Raises::Only(pg::NUMERIC_VALUE_OUT_OF_RANGE)
+                .when(crate::postgres::numeric_typmod_raises(&value, modifier))
         }
-        _ => false,
+        _ => Raises::Never,
     };
-    let safe = !modifier_raises && !crate::postgres::cast_raises(&value, Some(target), context);
+    let unsafe_raises = modifier_raises
+        | Raises::Any.when(crate::postgres::cast_raises(&value, Some(target), context));
     let Values::Listed(values) = value.values() else {
         return Evaluation::new(
             target.clone(),
             value.may_be_null(),
-            value.may_raise() || !safe,
+            value.raises() | unsafe_raises,
             Values::Unlisted(Unlisted::any()),
         )
         .with_collation(value.collation());
     };
     let mut converted = BTreeSet::new();
     let mut null = value.may_be_null();
-    let mut raises = value.may_raise();
+    let mut raises = value.raises();
     let character_limit = match scalar::cast_target(Some(target), context) {
         Some(
             sql_values::postgres::BuiltinType::Varchar(Some(length))
@@ -259,7 +263,7 @@ fn convert<C: Context>(
             };
             if text.is_some_and(|text| text.chars().skip(length).any(|character| character != ' '))
             {
-                raises = true;
+                raises |= too_long;
                 continue;
             }
         }
@@ -268,12 +272,12 @@ fn convert<C: Context>(
                 converted.insert(datum);
             }
             Cast::Null => null = true,
-            Cast::Raises => raises = true,
+            Cast::Raises(sqlstate) => raises |= Raises::Only(sqlstate),
             Cast::Unknown => {
                 return Evaluation::new(
                     target.clone(),
                     null,
-                    raises || !safe,
+                    raises | unsafe_raises,
                     Values::Unlisted(Unlisted::any()),
                 )
                 .with_collation(value.collation());
@@ -298,7 +302,7 @@ fn array<C: Context>(
     };
     let source = value.ty().and_then(|identity| identity.element(context));
     let mut converted = BTreeSet::new();
-    let mut raises = value.may_raise();
+    let mut raises = value.raises();
     for datum in values {
         let PgValue::Array(array) = datum else {
             return Ok(Evaluation::unknown(target.clone()));
@@ -311,7 +315,7 @@ fn array<C: Context>(
                 None => Evaluation::null(source.clone()),
             };
             let output = convert_element(context, input)?;
-            raises |= output.may_raise();
+            raises |= output.raises();
             if output.always_raises() {
                 possible = false;
                 break;
@@ -321,7 +325,7 @@ fn array<C: Context>(
             } else if let Some(datum) = output.constant() {
                 elements.push(Some(datum.clone()));
             } else {
-                return Ok(Evaluation::unknown(target.clone()).with_error(raises));
+                return Ok(Evaluation::unknown(target.clone()).with_raises(raises));
             }
         }
         if possible {

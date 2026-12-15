@@ -11,8 +11,8 @@ use sqlparser::{
 };
 use sqlparser_expr_eval::{
     Callee, CalleeKind, CastDescription, CastFunctionArity, Coercion, CoercionStep, Context,
-    Evaluation, Guarantees, NullInput, NullResult, PostgreSqlOptions, Resolved, Type, Volatility,
-    evaluate,
+    Evaluation, Guarantees, NullInput, NullResult, PostgreSqlOptions, Raises, Resolved, Type,
+    Volatility, evaluate, sqlstate::pg,
 };
 
 #[derive(Clone, Copy)]
@@ -35,15 +35,26 @@ impl Context for Catalog {
     type Error = Infallible;
 
     fn reference(&mut self, expression: &Expr) -> Result<Option<Resolved<u32, u32>>, Self::Error> {
-        Ok(matches!(expression, Expr::Identifier(identifier) if identifier.value == "x").then(
-            || {
-                Resolved {
+        let Expr::Identifier(identifier) = expression else { return Ok(None) };
+        Ok(match identifier.value.as_str() {
+            "x" => {
+                Some(Resolved {
                     reference: 1,
                     evaluation: Evaluation::unknown(Type::Builtin(BuiltinType::Boolean))
-                        .with_error(false),
-                }
-            },
-        ))
+                        .with_raises(Raises::Never),
+                })
+            }
+            "raising" => {
+                Some(Resolved {
+                    reference: 2,
+                    evaluation: Evaluation::raising(
+                        Type::Builtin(BuiltinType::Integer),
+                        Some(pg::DIVISION_BY_ZERO),
+                    ),
+                })
+            }
+            _ => None,
+        })
     }
     fn callees(&mut self, _: &Function) -> Result<Vec<Callee<u32>>, Self::Error> {
         Ok(Vec::new())
@@ -70,15 +81,15 @@ impl Context for Catalog {
         converted: Evaluation<u32>,
     ) -> Result<Evaluation<u32>, Self::Error> {
         if *handle == 11 {
-            return Ok(converted.with_error(true));
+            return Ok(converted.with_raises(Raises::Any));
         }
         if *handle == 12 {
-            return Ok(Evaluation::raising(converted.ty().cloned()));
+            return Ok(Evaluation::raising(converted.ty().cloned(), Some(pg::CHECK_VIOLATION)));
         }
         if converted.is_always_null()
             || matches!(converted.constant(), Some(PgValue::Integer(value)) if *value <= 0)
         {
-            Ok(Evaluation::raising(converted.ty().cloned()))
+            Ok(Evaluation::raising(converted.ty().cloned(), Some(pg::CHECK_VIOLATION)))
         } else {
             Ok(converted)
         }
@@ -176,9 +187,10 @@ impl Context for Catalog {
         assert_eq!(arguments[1].constant(), Some(&PgValue::Integer(7)));
         self.1 = true;
         if arguments[2].constant() == Some(&PgValue::Boolean(false)) {
-            return Ok(Some(Evaluation::raising(Type::Builtin(BuiltinType::Varchar(
-                CharLength::new(3),
-            )))));
+            return Ok(Some(Evaluation::raising(
+                Type::Builtin(BuiltinType::Varchar(CharLength::new(3))),
+                Some(pg::STRING_DATA_RIGHT_TRUNCATION),
+            )));
         }
         assert_eq!(arguments[2].constant(), Some(&PgValue::Boolean(true)));
         let Some(PgValue::Text(text)) = arguments[0].constant() else { panic!("text source") };
@@ -241,6 +253,16 @@ fn unresolved_catalog_cast_is_unknown() {
 }
 
 #[test]
+fn a_cast_of_a_raising_source_keeps_its_sqlstate_only_where_the_cast_exists() {
+    let cast = read("raising::uuid", Mode::Opaque);
+    assert!(cast.always_raises());
+    assert_eq!(cast.raises(), Raises::Only(pg::DIVISION_BY_ZERO));
+    let missing = read("raising::uuid", Mode::Unresolved);
+    assert!(missing.always_raises());
+    assert_eq!(missing.raises().sqlstate(), None);
+}
+
+#[test]
 fn catalog_function_replaces_builtin_cast() {
     let value = read("1::uuid", Mode::Opaque);
     assert_eq!(value.ty(), Some(&Type::Builtin(BuiltinType::Uuid)));
@@ -280,7 +302,7 @@ fn catalog_cast_does_not_narrow_its_source_as_an_identity() {
 #[test]
 fn output_casts_of_unlisted_builtin_values_do_not_raise() {
     for source in [BuiltinType::Integer, BuiltinType::Name] {
-        let value = Evaluation::unknown(Type::Builtin(source)).with_error(false);
+        let value = Evaluation::unknown(Type::Builtin(source)).with_raises(Raises::Never);
         let target = Type::Builtin(BuiltinType::Text);
         let converted = sqlparser_expr_eval::coerce(
             &mut Catalog(Mode::NoCatalog, false),
@@ -373,7 +395,7 @@ fn representation_preserving_input_reuses_owned_text_and_set() {
         let value =
             Evaluation::known(PgValue::Text("retained allocation".into()), Type::Builtin(source))
                 .with_null(true)
-                .with_error(true)
+                .with_raises(Raises::Any)
                 .with_collation(sqlparser_expr_eval::TextRules {
                     explicit: true,
                     ..sqlparser_expr_eval::TextRules::UNKNOWN

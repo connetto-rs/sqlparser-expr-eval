@@ -5,6 +5,7 @@ use core::{cmp::Ordering, fmt::Debug, ops::Bound};
 
 use sql_values::postgres::{BuiltinType, PgNumeric, PgValue};
 use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator};
+use sqlstate::pg;
 
 use super::{
     super::{
@@ -18,6 +19,7 @@ use super::{
     },
     State, forward,
 };
+use crate::Raises;
 
 /// The category two operands compare in, with the text rules when both are
 /// text, the enum type when both are the one enum, and the element type
@@ -139,15 +141,16 @@ impl RowKinds {
 pub struct Comparison {
     /// The kinds of answer a left value may give against the right values.
     pub rows: RowKinds,
-    /// Evaluating the operands or applying the operator may raise.
-    pub error: bool,
+    /// The errors evaluating the operands or applying the operator may
+    /// raise.
+    pub raises: Raises,
 }
 
 impl Comparison {
-    /// The reading with `rows` and the raise possibility `error`.
+    /// The reading with `rows` raising what `raises` names.
     #[must_use]
-    pub fn new(rows: RowKinds, error: bool) -> Self {
-        Self { rows, error }
+    pub fn new(rows: RowKinds, raises: Raises) -> Self {
+        Self { rows, raises }
     }
 }
 
@@ -158,8 +161,9 @@ pub(crate) struct Compared {
     pub(crate) rows: RowKinds,
     /// A side may be `NULL`.
     pub(crate) null: bool,
-    /// Evaluating the operands or applying the operator may raise.
-    pub(crate) error: bool,
+    /// The errors evaluating the operands or applying the operator may
+    /// raise.
+    pub(crate) raises: Raises,
 }
 
 impl Compared {
@@ -181,13 +185,13 @@ pub(super) fn comparison_evals<D: EvalDialect, C: Context>(
     right: Evaluation<C::Type>,
 ) -> Compared {
     if left.is_impossible() || right.is_impossible() {
-        let error = left.may_raise() || right.may_raise();
-        return Compared { rows: RowKinds::NONE, null: false, error };
+        let raises = left.raises() | right.raises();
+        return Compared { rows: RowKinds::NONE, null: false, raises };
     }
     let null = left.may_be_null() || right.may_be_null();
-    let Comparison { rows, error } =
+    let Comparison { rows, raises } =
         state.dialect.comparison(left, op, right, state.options, state.context);
-    Compared { rows, null, error }
+    Compared { rows, null, raises }
 }
 
 /// The conservative reading of a comparison: number values and, for
@@ -198,13 +202,14 @@ pub(crate) fn standard_comparison<C: Context>(
     left: &Evaluation<C::Type>,
     op: &BinaryOperator,
     right: &Evaluation<C::Type>,
-    error: bool,
+    raises: Raises,
     context: &C,
 ) -> Comparison {
+    let refused = || raises | Raises::Any.when(!comparable(left, right, context));
     // A comparison operator is strict, so an always-`NULL` side meets no
     // value.
     if left.is_always_null() || right.is_always_null() {
-        return Comparison::new(RowKinds::NONE, error || !comparable(left, right, context));
+        return Comparison::new(RowKinds::NONE, refused());
     }
     let category = if left.scalar(context).is_number() && right.scalar(context).is_number() {
         Some(Category::Number)
@@ -219,9 +224,9 @@ pub(crate) fn standard_comparison<C: Context>(
     // pair facts are undecidable; every outcome they support stays
     // possible.
     let Some(category) = category else {
-        return Comparison::new(RowKinds::ANY, error || !comparable(left, right, context));
+        return Comparison::new(RowKinds::ANY, refused());
     };
-    Comparison::new(pair_analysis(left, right, &category, op), error)
+    Comparison::new(pair_analysis(left, right, &category, op), raises)
 }
 
 /// The kinds of answer a left value may give against the right values of two
@@ -285,7 +290,7 @@ pub(crate) fn reinterpret_unknown<C: Context>(
         let fold = scalar::cast_datums(listed, |datum| {
             scalar::cast(datum, evaluation.ty(), target, context)
         });
-        let error = evaluation.may_raise() || fold.raises || fold.undecided;
+        let raises = evaluation.raises() | fold.raises | Raises::Any.when(fold.undecided);
         let values = if fold.undecided {
             Values::Unlisted(Unlisted::any())
         } else {
@@ -294,7 +299,7 @@ pub(crate) fn reinterpret_unknown<C: Context>(
         return Evaluation::new(
             target.cloned(),
             evaluation.may_be_null() || fold.null,
-            error,
+            raises,
             values,
         )
         .with_collation(evaluation.collation());
@@ -302,7 +307,7 @@ pub(crate) fn reinterpret_unknown<C: Context>(
     Evaluation::new(
         target.cloned(),
         evaluation.may_be_null(),
-        true,
+        Raises::Any,
         Values::Unlisted(Unlisted::any()),
     )
     .with_collation(evaluation.collation())
@@ -710,14 +715,19 @@ pub(super) fn comparison_values<D: EvalDialect, C: Context>(
     use_relations: bool,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     if strict_raises(state, (left, &left_evaluation), (right, &right_evaluation))? {
-        return Ok(Evaluation::raising(Type::Builtin(BuiltinType::Boolean)));
+        // A comparison PostgreSQL refuses for the operand types raises while
+        // it parses, before an operand folded at plan time runs.
+        let operands = left_evaluation.raises() | right_evaluation.raises();
+        let raises =
+            operands | comparison_evals(state, left_evaluation, op, right_evaluation).raises;
+        return Ok(Evaluation::raising(Type::Builtin(BuiltinType::Boolean), raises.sqlstate()));
     }
     let comparison = if use_relations {
         related(state, (left, left_evaluation), op, (right, right_evaluation))?
     } else {
         comparison_evals(state, left_evaluation, op, right_evaluation)
     };
-    Ok(Evaluation::condition(comparison.outcomes(), comparison.error))
+    Ok(Evaluation::condition(comparison.outcomes(), comparison.raises))
 }
 
 /// What the planner makes of an operand of a strict operator.
@@ -852,7 +862,7 @@ pub(super) fn between<D: EvalDialect, C: Context>(
     let high_cmp = related(state, (expr, x), &BinaryOperator::LtEq, (high, high_evaluation))?;
     let outcomes = support::and_outcomes(low_cmp.outcomes(), high_cmp.outcomes());
     let outcomes = if negated { support::not_outcomes(outcomes) } else { outcomes };
-    Ok(Evaluation::condition(outcomes, low_cmp.error || high_cmp.error))
+    Ok(Evaluation::condition(outcomes, low_cmp.raises | high_cmp.raises))
 }
 
 /// The operator of a binary expression, forward.
@@ -898,14 +908,14 @@ pub(super) fn binary<D: EvalDialect, C: Context>(
                 .dialect
                 .regex_match(&subject, negated, &pattern, state.options, state.context)
                 .unwrap_or_else(|| {
-                    Evaluation::new(None, true, true, Values::Unlisted(Unlisted::any()))
+                    Evaluation::new(None, true, Raises::Any, Values::Unlisted(Unlisted::any()))
                 }))
         }
         BinaryOperator::Glob => {
             let subject = forward(state, left)?;
             let pattern = forward(state, right)?;
             Ok(state.dialect.glob_match(&subject, &pattern, state.options).unwrap_or_else(|| {
-                Evaluation::new(None, true, true, Values::Unlisted(Unlisted::any()))
+                Evaluation::new(None, true, Raises::Any, Values::Unlisted(Unlisted::any()))
             }))
         }
         BinaryOperator::Is | BinaryOperator::IsNot => {
@@ -918,7 +928,7 @@ pub(super) fn binary<D: EvalDialect, C: Context>(
             forward(state, right)?;
             let ty = crate::syntax::boolean_operator(op)
                 .then_some(crate::Type::Builtin(BuiltinType::Boolean));
-            Ok(Evaluation::new(ty, true, true, Values::Unlisted(Unlisted::any())))
+            Ok(Evaluation::new(ty, true, Raises::Any, Values::Unlisted(Unlisted::any())))
         }
     }
 }
@@ -944,7 +954,7 @@ pub(super) fn and_or<D: EvalDialect, C: Context>(
             record_chain_aliases(facts, operands, and);
         }
         let decided = if and { Outcomes::FALSE } else { Outcomes::TRUE };
-        return Ok(Evaluation::condition(decided, error));
+        return Ok(Evaluation::condition(decided, Raises::Any.when(error)));
     }
     if state.facts.is_some() {
         record_chain(state, operands, and)?;
@@ -952,7 +962,7 @@ pub(super) fn and_or<D: EvalDialect, C: Context>(
     let base = state.guarantees.clone();
     let mut prefix = Prefix::start(&base, and);
     let mut outcomes = if and { Outcomes::TRUE } else { Outcomes::FALSE };
-    let mut error = false;
+    let mut raises = Raises::Never;
     // A term that decides the chain may be read first, and the engine then
     // skips a term that would raise.
     let mut deciding = false;
@@ -995,7 +1005,7 @@ pub(super) fn and_or<D: EvalDialect, C: Context>(
                     }
                     next_outcomes = next_outcomes.union(combine(single, reading));
                 }
-                error |= evaluation.may_raise();
+                raises |= evaluation.raises();
             }
             outcomes = next_outcomes;
         } else {
@@ -1014,7 +1024,7 @@ pub(super) fn and_or<D: EvalDialect, C: Context>(
             let evaluation_outcomes = evaluation.outcomes();
             deciding |= if and { evaluation_outcomes.falsity } else { evaluation_outcomes.truth };
             outcomes = combine(outcomes, evaluation_outcomes);
-            error |= evaluation.may_raise();
+            raises |= evaluation.raises();
         }
         first = false;
         // The running guarantees feed the next term's correlated reads, so
@@ -1026,7 +1036,7 @@ pub(super) fn and_or<D: EvalDialect, C: Context>(
     if deciding {
         outcomes = outcomes.union(if and { Outcomes::FALSE } else { Outcomes::TRUE });
     }
-    Ok(Evaluation::condition(outcomes, error))
+    Ok(Evaluation::condition(outcomes, raises))
 }
 
 fn record_chain_aliases<Handle, Cast>(
@@ -1083,7 +1093,7 @@ pub(super) fn record_chain<'expression, D: EvalDialect, C: Context>(
                     let volatility = left_volatility.max(right_volatility);
                     let evaluation = Evaluation::condition(
                         combine(left.outcomes(), right.outcomes()),
-                        left.may_raise() || right.may_raise(),
+                        left.raises() | right.raises(),
                     );
                     if let Some(facts) = state.facts.as_mut() {
                         facts.record(node, &evaluation, volatility);
@@ -1422,7 +1432,7 @@ pub(super) fn unary<D: EvalDialect, C: Context>(
             let outcomes = inner.outcomes();
             Ok(Evaluation::condition(
                 Outcomes { truth: outcomes.falsity, falsity: outcomes.truth, null: outcomes.null },
-                inner.may_raise(),
+                inner.raises(),
             ))
         }
         UnaryOperator::Minus => negate(state, expr),
@@ -1435,7 +1445,7 @@ pub(super) fn unary<D: EvalDialect, C: Context>(
             Ok(Evaluation::new(
                 inner.ty().cloned(),
                 inner.may_be_null(),
-                inner.may_raise() || support::sign_may_raise(&inner, state.context),
+                inner.raises() | Raises::Any.when(support::sign_may_raise(&inner, state.context)),
                 Values::Unlisted(Unlisted::any()),
             )
             .with_collation(inner.collation()))
@@ -1444,7 +1454,7 @@ pub(super) fn unary<D: EvalDialect, C: Context>(
             // An operator the reading does not model may raise or answer
             // `NULL`.
             forward(state, expr)?;
-            Ok(Evaluation::new(None, true, true, Values::Unlisted(Unlisted::any())))
+            Ok(Evaluation::new(None, true, Raises::Any, Values::Unlisted(Unlisted::any())))
         }
     }
 }
@@ -1512,6 +1522,7 @@ fn left_deep<D: EvalDialect, C: Context>(
         }
         let right = forward(state, r)?;
         let mut raises = strict && (acc.always_raises() || right.always_raises());
+        let operand_raises = acc.raises() | right.raises();
         if raises || planned.is_some() {
             let left_planned = match planned {
                 Some(left_planned) => left_planned,
@@ -1521,17 +1532,27 @@ fn left_deep<D: EvalDialect, C: Context>(
             raises &= raises_through((&acc, left_planned), (&right, right_planned));
             planned = Some(left_planned.joined(right_planned));
         }
-        let combined = match class {
-            Class::Additive | Class::Multiplicative => arithmetic_combine(state, acc, o, right),
-            Class::Concat => {
-                let collation = Evaluation::derived_collation([&acc, &right], state.context);
-                concat_combine(state, &acc, &right).with_derived_collation(collation, state.context)
+        let combine = |left: Evaluation<C::Type>, right: Evaluation<C::Type>| {
+            match class {
+                Class::Additive | Class::Multiplicative => {
+                    arithmetic_combine(state, left, o, right)
+                }
+                Class::Concat => {
+                    let collation = Evaluation::derived_collation([&left, &right], state.context);
+                    concat_combine(state, &left, &right)
+                        .with_derived_collation(collation, state.context)
+                }
             }
         };
         acc = if raises {
-            combined.with_null(false).with_error(true).with_values(Values::none())
+            // An operator PostgreSQL refuses for the operand types raises
+            // while it parses, before an operand folded at plan time runs.
+            let typed = |operand: &Evaluation<C::Type>| Evaluation::unknown(operand.ty().cloned());
+            let refusal = combine(typed(&acc), typed(&right));
+            let raises = operand_raises | refusal.raises().when(refusal.always_raises());
+            combine(acc, right).with_null(false).with_raises(raises).with_values(Values::none())
         } else {
-            combined
+            combine(acc, right)
         };
     }
     Ok(acc)
@@ -1546,7 +1567,7 @@ fn concat_combine<D: EvalDialect, C: Context>(
     if left.is_uninformative() || right.is_uninformative() {
         return Evaluation::unknown(None);
     }
-    let error = left.may_raise() || right.may_raise();
+    let raises = left.raises() | right.raises();
     let null = left.may_be_null() || right.may_be_null();
     if left.is_impossible() || right.is_impossible() {
         return Evaluation::impossible(Type::Builtin(BuiltinType::Text));
@@ -1565,13 +1586,13 @@ fn concat_combine<D: EvalDialect, C: Context>(
         return Evaluation::new(
             Type::Builtin(BuiltinType::Text),
             null,
-            true,
+            Raises::Any,
             Values::Unlisted(Unlisted::any()),
         );
     }
     // `||` is strict: a `NULL` side nulls the result.
     if left.is_always_null() || right.is_always_null() {
-        return Evaluation::null(Type::Builtin(BuiltinType::Text)).with_error(error);
+        return Evaluation::null(Type::Builtin(BuiltinType::Text)).with_raises(raises);
     }
     if let Some(folded) = state.dialect.concat(left, right, state.options, state.context) {
         return folded;
@@ -1579,7 +1600,7 @@ fn concat_combine<D: EvalDialect, C: Context>(
     Evaluation::new(
         Type::Builtin(BuiltinType::Text),
         null,
-        error,
+        raises,
         Values::Unlisted(Unlisted::any()),
     )
 }
@@ -1706,23 +1727,23 @@ pub(crate) fn datetime_widened<Handle: Clone + Ord + Debug>(
     let null = evaluation.may_be_null();
     let unlisted = || Values::Unlisted(Unlisted::over(Some(target), &[evaluation]));
     if from != BuiltinType::Date || to != BuiltinType::Timestamp(None) {
-        let error = evaluation.may_raise() || chain == 0;
-        return Some(Evaluation::new(target.clone(), null, error, unlisted()));
+        let raises = evaluation.raises() | Raises::Any.when(chain == 0);
+        return Some(Evaluation::new(target.clone(), null, raises, unlisted()));
     }
     let Values::Listed(listed) = evaluation.values() else {
-        return Some(Evaluation::new(target.clone(), null, true, unlisted()));
+        return Some(Evaluation::new(target.clone(), null, Raises::Any, unlisted()));
     };
-    let mut error = evaluation.may_raise();
+    let mut raises = evaluation.raises();
     let mut values = BTreeSet::new();
     for date in listed.iter().filter_map(PgValue::as_date) {
         match date.to_timestamp() {
             Ok(timestamp) => {
                 values.insert(PgValue::Timestamp(timestamp));
             }
-            Err(_) => error = true,
+            Err(_) => raises |= Raises::Any,
         }
     }
-    Some(Evaluation::new(target.clone(), null, error, Values::Listed(values)))
+    Some(Evaluation::new(target.clone(), null, raises, Values::Listed(values)))
 }
 
 /// Resolves arithmetic literals against their numeric operand.
@@ -1742,7 +1763,7 @@ fn arithmetic_sides<C: Context>(
         (ScalarType::UnknownLiteral, ScalarType::UnknownLiteral) => {
             let integer = Type::Builtin(BuiltinType::Integer);
             (
-                reinterpret_unknown(left, Some(&integer), context).with_error(true),
+                reinterpret_unknown(left, Some(&integer), context).with_raises(Raises::Any),
                 reinterpret_unknown(right, Some(&integer), context),
             )
         }
@@ -1835,8 +1856,12 @@ fn negate<D: EvalDialect, C: Context>(
                 })
                 .collect::<Option<BTreeSet<PgValue>>>()
         {
-            let (null, error) = (inner.may_be_null(), inner.may_raise());
-            return Ok(Evaluation::new(ty, null, error, Values::Listed(negated)));
+            return Ok(Evaluation::new(
+                ty,
+                inner.may_be_null(),
+                inner.raises(),
+                Values::Listed(negated),
+            ));
         }
         // A `real` or an unlisted float negates to a value of its type the
         // reading does not fold.
@@ -1844,7 +1869,7 @@ fn negate<D: EvalDialect, C: Context>(
         return Ok(Evaluation::new(
             negated,
             inner.may_be_null(),
-            inner.may_raise() || support::sign_may_raise(&inner, state.context),
+            inner.raises() | Raises::Any.when(support::sign_may_raise(&inner, state.context)),
             Values::Unlisted(Unlisted::any()),
         ));
     }
@@ -1852,18 +1877,19 @@ fn negate<D: EvalDialect, C: Context>(
         return Ok(Evaluation::impossible(ty));
     }
     let null = inner.may_be_null();
-    let error0 = inner.may_raise();
+    // The negation of an integer type's minimum is out of its range.
+    let out_of_range = inner.raises() | Raises::Only(pg::NUMERIC_VALUE_OUT_OF_RANGE);
     match inner.values() {
         Values::Listed(listed) => {
             let mut out = BTreeSet::new();
-            let mut error = error0;
+            let mut raises = inner.raises();
             for datum in listed {
                 // A numeric type lists only numeric datums.
                 if let PgValue::Integer(value) = datum {
                     if let ScalarType::Integer(target) = category
                         && *value == *target.range().start()
                     {
-                        error = true;
+                        raises = out_of_range;
                         continue;
                     }
                     // The negation of the `i64` minimum lies in the wider type.
@@ -1877,20 +1903,20 @@ fn negate<D: EvalDialect, C: Context>(
                     out.insert(PgValue::Numeric(-numeric.clone()));
                 }
             }
-            Ok(Evaluation::new(ty, null, error, Values::Listed(out)))
+            Ok(Evaluation::new(ty, null, raises, Values::Listed(out)))
         }
         Values::Unlisted(unlisted) => {
             let (low, high) = (neg_bound(&unlisted.numbers.high), neg_bound(&unlisted.numbers.low));
-            let mut error = error0;
+            let mut raises = inner.raises();
             if let ScalarType::Integer(target) = category {
                 let min = PgNumeric::from(*target.range().start());
                 if unlisted.numbers.contains(&min) {
-                    error = true;
+                    raises = out_of_range;
                 }
             }
             let mut narrowed = unlisted.clone();
             narrowed.numbers = Interval { low, high };
-            Ok(Evaluation::new(ty, null, error, Values::Unlisted(narrowed)))
+            Ok(Evaluation::new(ty, null, raises, Values::Unlisted(narrowed)))
         }
     }
     .map(|evaluation| evaluation.with_numeric_scale(numeric_scale))
@@ -1898,6 +1924,7 @@ fn negate<D: EvalDialect, C: Context>(
 
 #[cfg(test)]
 mod tests {
+    use crate::Raises;
     #[test]
     fn an_enum_domain_does_not_compare_as_its_base_enum() {
         struct Catalog {
@@ -2011,11 +2038,11 @@ mod tests {
     fn uncertain_unknown_literals_keep_comparison_errors() {
         for literal in [
             Evaluation::known(PgValue::Text("7".into()), Type::Builtin(BuiltinType::Unknown))
-                .with_error(true),
+                .with_raises(Raises::Any),
             Evaluation::new(
                 Type::Builtin(BuiltinType::Unknown),
                 false,
-                false,
+                Raises::Never,
                 Values::Unlisted(Unlisted::any()),
             ),
         ] {
@@ -2045,7 +2072,7 @@ mod tests {
         Evaluation::<core::convert::Infallible>::new(
             Type::Builtin(BuiltinType::Integer),
             true,
-            false,
+            Raises::Never,
             values,
         )
     }
@@ -2058,7 +2085,7 @@ mod tests {
         Evaluation::<core::convert::Infallible>::new(
             Type::Builtin(BuiltinType::Numeric(None)),
             true,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         )
     }
@@ -2074,7 +2101,7 @@ mod tests {
         Evaluation::<core::convert::Infallible>::new(
             Type::Builtin(BuiltinType::Numeric(None)),
             false,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted { numbers: interval, ..Unlisted::any() }),
         )
     }
@@ -2104,7 +2131,7 @@ mod tests {
             Evaluation::<core::convert::Infallible>::new(
                 ty,
                 false,
-                false,
+                Raises::Never,
                 Values::Unlisted(Unlisted { numbers: interval, ..Unlisted::any() }),
             ),
         );
@@ -2133,29 +2160,53 @@ mod tests {
         let two = point(2);
         // every non-`NULL` pair satisfies, closing `ALL`'s falsity
         assert!(
-            !standard_comparison(&one, &BinaryOperator::Eq, &one, false, &ColumnContext::new())
-                .rows
-                .may_be_false()
+            !standard_comparison(
+                &one,
+                &BinaryOperator::Eq,
+                &one,
+                Raises::Never,
+                &ColumnContext::new()
+            )
+            .rows
+            .may_be_false()
         );
         // no non-`NULL` pair satisfies, closing `ANY`'s truth
         assert!(
-            !standard_comparison(&one, &BinaryOperator::Eq, &two, false, &ColumnContext::new())
-                .rows
-                .may_be_true()
+            !standard_comparison(
+                &one,
+                &BinaryOperator::Eq,
+                &two,
+                Raises::Never,
+                &ColumnContext::new()
+            )
+            .rows
+            .may_be_true()
         );
         // some left value satisfies every right value, keeping `ALL`'s
         // `NULL` reading when a `NULL` member is possible
         assert!(
-            standard_comparison(&one, &BinaryOperator::Eq, &one, false, &ColumnContext::new())
-                .rows
-                .all_true
+            standard_comparison(
+                &one,
+                &BinaryOperator::Eq,
+                &one,
+                Raises::Never,
+                &ColumnContext::new()
+            )
+            .rows
+            .all_true
         );
         // some left value satisfies no right value, keeping `ANY`'s
         // `NULL` reading when a `NULL` member is possible
         assert!(
-            standard_comparison(&one, &BinaryOperator::Eq, &two, false, &ColumnContext::new())
-                .rows
-                .all_false
+            standard_comparison(
+                &one,
+                &BinaryOperator::Eq,
+                &two,
+                Raises::Never,
+                &ColumnContext::new()
+            )
+            .rows
+            .all_false
         );
     }
 
@@ -2167,7 +2218,7 @@ mod tests {
             Evaluation::<core::convert::Infallible>::new(
                 Type::Builtin(BuiltinType::Text),
                 false,
-                false,
+                Raises::Never,
                 Values::Listed(BTreeSet::from([PgValue::Text(value.to_string())])),
             )
         };
@@ -2175,7 +2226,7 @@ mod tests {
             &text("a"),
             &BinaryOperator::Eq,
             &text("b"),
-            false,
+            Raises::Never,
             &ColumnContext::new(),
         );
         assert_eq!(comparison.rows, RowKinds::ANY);
@@ -2325,7 +2376,7 @@ mod tests {
         let empty = Evaluation::<core::convert::Infallible>::new(
             Type::Builtin(BuiltinType::Integer),
             false,
-            true,
+            Raises::Any,
             Values::none(),
         );
         assert_eq!(
@@ -2336,7 +2387,7 @@ mod tests {
         let flag = Evaluation::<core::convert::Infallible>::new(
             Type::Builtin(BuiltinType::Boolean),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([PgValue::Boolean(true)])),
         );
         assert_eq!(
@@ -2372,7 +2423,7 @@ mod tests {
         let both = Evaluation::<core::convert::Infallible>::new(
             Type::Builtin(BuiltinType::Boolean),
             true,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([PgValue::Boolean(false), PgValue::Boolean(true)])),
         );
         assert_eq!(
@@ -2457,7 +2508,7 @@ mod tests {
         let flag = Evaluation::<core::convert::Infallible>::new(
             Type::Builtin(BuiltinType::Boolean),
             true,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         );
         let result = read(ColumnContext::new().with_column("flag", flag), "NOT flag");
@@ -2486,7 +2537,7 @@ mod tests {
         let s = Evaluation::<core::convert::Infallible>::new(
             Type::Builtin(BuiltinType::Text),
             true,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         );
         let result = read(ColumnContext::new().with_column("s", s), "+s");
@@ -2519,7 +2570,7 @@ mod tests {
         Evaluation::<core::convert::Infallible>::new(
             Type::Builtin(BuiltinType::Text),
             true,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         )
     }
@@ -2532,7 +2583,7 @@ mod tests {
         let min = Evaluation::<core::convert::Infallible>::new(
             Type::Builtin(BuiltinType::Integer),
             true,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([
                 PgValue::Integer(i64::from(i32::MIN)),
                 PgValue::Integer(1),
@@ -2554,7 +2605,7 @@ mod tests {
         let listed = Evaluation::<core::convert::Infallible>::new(
             Type::Builtin(BuiltinType::Numeric(None)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([PgValue::Numeric(
                 PgNumeric::parse("1.5").expect("valid"),
             )])),
@@ -2664,7 +2715,7 @@ mod tests {
                     Evaluation::<core::convert::Infallible>::new(
                         Type::Builtin(BuiltinType::DoublePrecision),
                         true,
-                        false,
+                        Raises::Never,
                         Values::Unlisted(Unlisted::any()),
                     ),
                 ),
@@ -2753,7 +2804,7 @@ mod tests {
                 Evaluation::<core::convert::Infallible>::new(
                     Type::Builtin(BuiltinType::DoublePrecision),
                     true,
-                    false,
+                    Raises::Never,
                     Values::Unlisted(Unlisted::any()),
                 ),
             ),
@@ -2767,7 +2818,7 @@ mod tests {
         Evaluation::<core::convert::Infallible>::new(
             Type::Builtin(BuiltinType::Text),
             false,
-            false,
+            Raises::Never,
             Values::Listed(values.iter().map(|value| PgValue::Text(value.to_string())).collect()),
         )
         .with_collation(rules)
@@ -2782,7 +2833,7 @@ mod tests {
                 &Evaluation::<core::convert::Infallible>::new(
                     Type::Builtin(BuiltinType::Text),
                     false,
-                    false,
+                    Raises::Never,
                     Values::Unlisted(Unlisted::any()),
                 ),
                 &Category::Text(TextRules::DEFAULT, TextRules::DEFAULT),
@@ -2804,7 +2855,7 @@ mod tests {
         let empty = Evaluation::<core::convert::Infallible>::new(
             Type::Builtin(BuiltinType::Text),
             false,
-            true,
+            Raises::Any,
             Values::none(),
         );
         assert_eq!(
@@ -2862,7 +2913,7 @@ mod tests {
         let empty = Evaluation::<core::convert::Infallible>::new(
             Type::Builtin(BuiltinType::Timestamp(None)),
             false,
-            true,
+            Raises::Any,
             Values::none(),
         );
         assert_eq!(
@@ -2952,7 +3003,7 @@ mod tests {
         let date = Evaluation::<core::convert::Infallible>::new(
             Type::Builtin(BuiltinType::Date),
             true,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([PgValue::Date(
                 sql_values::postgres::parse_date("2026-01-01").expect("valid"),
             )])),
@@ -2966,7 +3017,7 @@ mod tests {
         let ts = Evaluation::<core::convert::Infallible>::new(
             Type::Builtin(BuiltinType::Timestamp(None)),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([PgValue::Timestamp(
                 sql_values::postgres::parse_timestamp("2026-01-01 01:00:00").expect("valid"),
             )])),
@@ -3019,7 +3070,7 @@ mod tests {
         let literals = Evaluation::<core::convert::Infallible>::new(
             Type::Builtin(BuiltinType::Unknown),
             false,
-            false,
+            Raises::Never,
             Values::Listed(BTreeSet::from([
                 PgValue::Text("5".to_string()),
                 PgValue::Text("oops".to_string()),
@@ -3053,7 +3104,7 @@ mod tests {
         let float = Evaluation::<core::convert::Infallible>::new(
             Type::Builtin(BuiltinType::DoublePrecision),
             true,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         );
         let read = |sql: &str| read(ColumnContext::new().with_column("f", float.clone()), sql);
@@ -3075,7 +3126,7 @@ mod tests {
         let float = Evaluation::<core::convert::Infallible>::new(
             Type::Builtin(BuiltinType::DoublePrecision),
             true,
-            false,
+            Raises::Never,
             Values::Unlisted(Unlisted::any()),
         );
         let negated = super::super::evaluate(
@@ -3125,7 +3176,7 @@ mod tests {
             Evaluation::<core::convert::Infallible>::new(
                 ty,
                 true,
-                false,
+                Raises::Never,
                 Values::Unlisted(Unlisted::any()),
             )
         };

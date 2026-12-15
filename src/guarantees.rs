@@ -909,7 +909,7 @@ mod tests {
     use sqlparser::ast::{Expr, Ident};
 
     use super::*;
-    use crate::{Type, Values};
+    use crate::{Raises, Type, Values};
 
     fn ref_subject(name: &str) -> Subject<String> {
         Subject::Reference(name.to_string())
@@ -965,7 +965,7 @@ mod tests {
         Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Integer)),
             null,
-            false,
+            Raises::Never,
             Values::Unlisted(crate::Unlisted::any()),
         )
     }
@@ -1522,13 +1522,13 @@ mod tests {
         let nullable = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Integer)),
             true,
-            false,
+            Raises::Never,
             Values::Listed(alloc::collections::BTreeSet::from([PgValue::Integer(1)])),
         );
         let other = Evaluation::<core::convert::Infallible>::new(
             Some(Type::Builtin(BuiltinType::Integer)),
             true,
-            false,
+            Raises::Never,
             Values::Listed(alloc::collections::BTreeSet::from([PgValue::Integer(2)])),
         );
         guarantees.restrict(ref_subject("x"), nullable);

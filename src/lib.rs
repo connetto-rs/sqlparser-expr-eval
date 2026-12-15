@@ -20,6 +20,7 @@ mod minimal;
 mod pattern_lengths;
 mod postgres;
 pub mod predicate;
+mod raises;
 mod relation;
 mod resolution;
 mod resolution_effects;
@@ -54,6 +55,7 @@ pub use postgres::{
     ComparisonError, ComparisonOperator, PostgreSqlOptions, PreparedComparison, PreparedMembership,
     Quantifier, Truth, regex_longest_match, regex_matches_empty,
 };
+pub use raises::Raises;
 pub use relation::{Order, Relation};
 pub use resolution::{
     ArrayCoercions, CallArgument, CallCoercions, CallResolution, CastDescription,
@@ -65,4 +67,5 @@ pub use resolution_effects::coercion_volatility;
 pub use scalar::{Collation, ScalarType, TextRules, Type};
 pub use site::Site;
 pub use sql_values;
+pub use sqlstate;
 pub use units::{Measure, UnitAlgebra, UnitFact, UnitInference, UnitRefusal, Units, infer_units};

@@ -36,9 +36,9 @@ pub(super) fn regex_match<C: Context>(
     if subject.is_impossible() || pattern.is_impossible() {
         return Some(Evaluation::impossible(Type::Builtin(BuiltinType::Boolean)));
     }
-    let error = subject.may_raise() || pattern.may_raise();
+    let raises = subject.raises() | pattern.raises();
     if subject.is_always_null() || pattern.is_always_null() {
-        return Some(Evaluation::null(Type::Builtin(BuiltinType::Boolean)).with_error(error));
+        return Some(Evaluation::null(Type::Builtin(BuiltinType::Boolean)).with_raises(raises));
     }
     TextRules::resolved(subject.collation(), pattern.collation())
         .filter(|rules| rules.identity_equality)?;
@@ -79,7 +79,7 @@ pub(super) fn regex_match<C: Context>(
             outcomes.falsity = true;
         }
     }
-    Some(Evaluation::condition(outcomes, error))
+    Some(Evaluation::condition(outcomes, raises))
 }
 
 #[cfg(test)]
@@ -90,7 +90,7 @@ mod tests {
 
     use super::regex_match;
     use crate::{
-        Type,
+        Raises, Type,
         domain::{Evaluation, Values},
         test_context::ColumnContext,
     };
@@ -101,7 +101,7 @@ mod tests {
         Evaluation::new(
             Type::Builtin(ty),
             false,
-            false,
+            Raises::Never,
             Values::Listed(values.into_iter().collect::<BTreeSet<_>>()),
         )
     }
