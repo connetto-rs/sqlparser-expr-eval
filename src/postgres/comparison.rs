@@ -35,9 +35,13 @@ pub(crate) enum PairRule<'catalog> {
     /// and zoneless times, `interval`, `bytea` and the equality of `jsonb`
     /// are.
     Ordered,
-    /// Two `char(n)` values, compared as text without trailing spaces under
-    /// the collation the two sides resolve to.
+    /// Two `char(n)` values, or a `char(n)` and a `varchar` read as one,
+    /// compared as text without trailing spaces under the collation the two
+    /// sides resolve to.
     Bpchar,
+    /// A `char(n)` and a `text`, compared as text once the cast of the
+    /// `char(n)` side to `text` drops its trailing spaces.
+    BpcharText,
     /// Numbers compared as `double precision`, as the `float8` operators and
     /// the `float48` ones that widen a `real` side exactly compare them. Two
     /// `real` values order alike widened.
@@ -62,14 +66,11 @@ impl<'catalog> PairRule<'catalog> {
             !left.scalar(context).is_unmodelled() && !right.scalar(context).is_unmodelled();
         let valid_op = ordered_truth(op, core::cmp::Ordering::Equal).is_some();
         if !modelled {
-            let bpchar = |side: &Evaluation<C::Type>| {
-                matches!(side.ty().and_then(Type::builtin), Some(BuiltinType::Bpchar(_)))
-            };
-            if valid_op && bpchar(left) && bpchar(right) {
+            if valid_op && let Some(rule) = bpchar_rule(left.ty(), right.ty()) {
                 if TextRules::conflicting(left.collation(), right.collation()) {
                     return Self::ConflictingCollations;
                 }
-                return Self::Bpchar;
+                return rule;
             }
             if valid_op && let Some(raises) = cross_type_raises(left.ty(), right.ty()) {
                 if TextRules::conflicting(left.collation(), right.collation()) {
@@ -159,7 +160,7 @@ pub(super) fn comparison<C: Context>(
         PairRule::Open { raises: true } => {
             crate::forward::fold::standard_comparison(&left, op, &right, Raises::Any, context)
         }
-        PairRule::Open { raises: false } | PairRule::Bpchar => {
+        PairRule::Open { raises: false } | PairRule::Bpchar | PairRule::BpcharText => {
             Comparison::new(RowKinds::ANY, raises)
         }
         PairRule::CrossType { raises: converted } => {
@@ -266,12 +267,28 @@ fn cross_type_raises<H: Clone + Ord + core::fmt::Debug>(
             | (B::Time(_), B::TimeTz(_) | B::Interval(_))
             | (B::Inet, B::Cidr)
             | (B::Smallint | B::Integer, B::Oid)
-            | (B::Bpchar(_), B::Text | B::Varchar(_) | B::Name) => Raises::Never,
+            | (B::Bpchar(_), B::Name) => Raises::Never,
             (B::Bigint, B::Oid) => Raises::Only(pg::NUMERIC_VALUE_OUT_OF_RANGE),
             _ => return None,
         })
     };
     one_way(left, right).or_else(|| one_way(right, left))
+}
+
+/// The rule for a `char(n)` against a `char(n)`, a `varchar` or a `text`,
+/// `None` for another pair of types.
+fn bpchar_rule<'catalog, H: Clone + Ord + core::fmt::Debug>(
+    left: Option<&Type<H>>,
+    right: Option<&Type<H>>,
+) -> Option<PairRule<'catalog>> {
+    use BuiltinType as B;
+    match (left.and_then(Type::builtin)?, right.and_then(Type::builtin)?) {
+        (B::Bpchar(_), B::Bpchar(_) | B::Varchar(_)) | (B::Varchar(_), B::Bpchar(_)) => {
+            Some(PairRule::Bpchar)
+        }
+        (B::Bpchar(_), B::Text) | (B::Text, B::Bpchar(_)) => Some(PairRule::BpcharText),
+        _ => None,
+    }
 }
 
 /// Whether both operands use the same ordered built-in type.

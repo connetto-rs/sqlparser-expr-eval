@@ -551,6 +551,7 @@ fn texts_answer_as_apply_under_every_rule() {
         BuiltinType::Bpchar(None),
         words.map(|word| PgValue::Bpchar(PgBpchar::new(String::from(word)))),
     );
+    let varchar = Side::new(BuiltinType::Varchar(None), texts(&words));
     let cases = [
         ("text under C", text(TextRules::C), text(TextRules::C)),
         ("text under the default collation", text(TextRules::DEFAULT), text(TextRules::DEFAULT)),
@@ -558,6 +559,12 @@ fn texts_answer_as_apply_under_every_rule() {
         ("text under conflicting collations", text(one), text(two)),
         ("char", bpchar.clone(), bpchar.clone()),
         ("char against text", bpchar.clone(), text(TextRules::DEFAULT)),
+        ("char against varchar", bpchar.clone(), varchar.clone()),
+        (
+            "varchar against char",
+            varchar.collated(TextRules::C),
+            bpchar.clone().collated(TextRules::C),
+        ),
         ("text against char", text(TextRules::C), bpchar.collated(TextRules::C)),
     ];
     for (name, left, right) in &cases {

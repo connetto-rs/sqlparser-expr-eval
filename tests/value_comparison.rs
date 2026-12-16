@@ -252,6 +252,13 @@ fn a_prepared_comparison_says_whether_it_decides_every_pair() {
         (texts(case_insensitive), eq, texts(case_insensitive), false),
         (builtin(BuiltinType::Inet), eq, builtin(BuiltinType::Inet), false),
         (builtin(BuiltinType::RealArray), eq, builtin(BuiltinType::RealArray), false),
+        // A `char(n)` compares with a `text` or a `varchar` as two texts.
+        (builtin(BuiltinType::Bpchar(None)), eq, text(TextRules::DEFAULT), true),
+        (text(TextRules::DEFAULT), eq, builtin(BuiltinType::Bpchar(None)), true),
+        (builtin(BuiltinType::Bpchar(None)), eq, builtin(BuiltinType::Varchar(None)), true),
+        (builtin(BuiltinType::Varchar(None)), eq, builtin(BuiltinType::Bpchar(None)), true),
+        ((Type::Builtin(BuiltinType::Bpchar(None)), TextRules::C), lt, text(TextRules::C), true),
+        (builtin(BuiltinType::Bpchar(None)), lt, builtin(BuiltinType::Varchar(None)), false),
     ] {
         let comparison = prepared((&left.0, left.1), operator, (&right.0, right.1));
         assert_eq!(comparison.always_decides(), decides, "{left:?} {operator:?} {right:?}");
@@ -320,4 +327,46 @@ fn char_values_compare_without_trailing_spaces() {
         matches!(truth, Truth::Raises(error) if error.sqlstate() == pg::INDETERMINATE_COLLATION)
     );
     assert_eq!(conflicting.apply(None, Some(&padded("a"))), Truth::Null);
+}
+
+/// The answers PostgreSQL 18.7 gives. The cast of a `char(n)` to `text`
+/// drops its trailing spaces and leaves the `text` side as it is, while a
+/// `varchar` compares with a `char(n)` as one, both without trailing spaces.
+#[test]
+fn a_char_value_compares_with_text_and_varchar_as_postgresql_does() {
+    let bpchar = Type::Builtin(BuiltinType::Bpchar(None));
+    let text = Type::Builtin(BuiltinType::Text);
+    let varchar = Type::Builtin(BuiltinType::Varchar(None));
+    let padded = |value| PgValueRef::Bpchar(PgBpchar::new(value));
+    let plain = PgValueRef::Text;
+    let (default, bytes) = (TextRules::DEFAULT, TextRules::C);
+    let (eq, lt, gt, gt_eq) = (
+        ComparisonOperator::Eq,
+        ComparisonOperator::Lt,
+        ComparisonOperator::Gt,
+        ComparisonOperator::GtEq,
+    );
+    for (left, operator, right, rules, expected) in [
+        ((&bpchar, padded("ab  ")), eq, (&text, plain("ab ")), default, false),
+        ((&bpchar, padded("ab  ")), eq, (&text, plain("ab")), default, true),
+        ((&text, plain("ab ")), eq, (&bpchar, padded("ab  ")), default, false),
+        ((&bpchar, padded("ab  ")), lt, (&text, plain("ab ")), bytes, true),
+        ((&bpchar, padded("B ")), lt, (&text, plain("a")), bytes, true),
+        ((&bpchar, padded("ab  ")), eq, (&varchar, plain("ab  ")), default, true),
+        ((&varchar, plain("ab  ")), eq, (&bpchar, padded("ab")), default, true),
+        ((&bpchar, padded("ab  ")), eq, (&varchar, plain("ab\t")), default, false),
+        ((&bpchar, padded("ab  ")), gt, (&varchar, plain("ab ")), bytes, false),
+        ((&bpchar, padded("ab  ")), gt_eq, (&varchar, plain("ab ")), bytes, true),
+        ((&bpchar, padded("a ")), lt, (&varchar, plain("a b")), bytes, true),
+    ] {
+        let ((left_type, left_value), (right_type, right_value)) = (left, right);
+        let comparison = prepared((left_type, rules), operator, (right_type, rules));
+        let expected = if expected { Truth::True } else { Truth::False };
+        assert_eq!(
+            comparison.apply(Some(&left_value), Some(&right_value)),
+            expected,
+            "{left_value:?} {operator:?} {right_value:?} under {rules:?}"
+        );
+        assert!(comparison.always_decides(), "{left_type:?} {operator:?} {right_type:?}");
+    }
 }

@@ -204,6 +204,9 @@ enum Rule {
     /// Texts compare under the resolved collation, a `char(n)` without its
     /// trailing spaces, identical texts as equal.
     Text(Differing),
+    /// Texts compare as `char(n)` values under the resolved collation, each
+    /// without its trailing spaces, identical texts as equal.
+    Bpchar(Differing),
     /// Numbers compare as `double precision`, a `real` widened exactly.
     Float8,
     /// The collations conflict, so every pair raises.
@@ -244,11 +247,11 @@ impl PreparedComparison {
             return None;
         }
         let holds = Holds::of(operator);
-        let text = || {
-            Rule::Text(Differing::of(
+        let differing = || {
+            Differing::of(
                 TextRules::resolved(left_collation, right_collation).unwrap_or(TextRules::UNKNOWN),
                 holds,
-            ))
+            )
         };
         let rule = match PairRule::of(&left, &operator.binary(), &right, context) {
             PairRule::Refused => return None,
@@ -261,7 +264,10 @@ impl PreparedComparison {
                 Rule::Values
             }
             PairRule::Float8 => Rule::Float8,
-            PairRule::Bpchar | PairRule::Category(Category::Text(..)) => text(),
+            PairRule::Bpchar => Rule::Bpchar(differing()),
+            PairRule::BpcharText | PairRule::Category(Category::Text(..)) => {
+                Rule::Text(differing())
+            }
             PairRule::Category(Category::Enum(labels)) => Rule::Labels(labels.to_vec()),
             // Text elements order under their collation, which decides only
             // what its rules allow.
@@ -318,7 +324,7 @@ impl PreparedComparison {
     pub fn always_decides(&self) -> bool {
         match &self.rule {
             Rule::Values | Rule::Labels(_) | Rule::Float8 | Rule::Raises(_) => true,
-            Rule::Text(differing) => *differing != Differing::Open,
+            Rule::Text(differing) | Rule::Bpchar(differing) => *differing != Differing::Open,
             Rule::Undecided => false,
         }
     }
@@ -330,15 +336,9 @@ impl PreparedComparison {
         match &self.rule {
             Rule::Values => holds.truth(left.cmp(right)),
             Rule::Labels(labels) => holds.truth(ValueOrder::Labels(labels).compare(left, right)),
-            Rule::Text(differing) => {
-                match (text(left), text(right), differing) {
-                    (Some(left), Some(right), Differing::Bytes) => {
-                        holds.truth(left.as_bytes().cmp(right.as_bytes()))
-                    }
-                    (Some(left), Some(right), _) if left == right => holds.truth(Ordering::Equal),
-                    (Some(_), Some(_), Differing::Unequal) => holds.truth(Ordering::Less),
-                    _ => Truth::Undecided,
-                }
+            Rule::Text(differing) => texts(holds, *differing, text(left), text(right)),
+            Rule::Bpchar(differing) => {
+                texts(holds, *differing, text(left).map(blankless), text(right).map(blankless))
             }
             Rule::Float8 => {
                 match (float8(left), float8(right)) {
@@ -360,6 +360,26 @@ fn text<'a>(value: &'a PgValueRef<'_>) -> Option<&'a str> {
         PgValueRef::Bpchar(bpchar) => Some(bpchar.as_text()),
         PgValueRef::Text(text) => Some(text),
         _ => None,
+    }
+}
+
+/// A text read as a `char(n)`, without its trailing spaces.
+#[inline]
+fn blankless(text: &str) -> &str {
+    text.trim_end_matches(' ')
+}
+
+/// The answer for two texts under `differing`, undecided when a side is not
+/// a text.
+#[inline]
+fn texts(holds: Holds, differing: Differing, left: Option<&str>, right: Option<&str>) -> Truth {
+    match (left, right, differing) {
+        (Some(left), Some(right), Differing::Bytes) => {
+            holds.truth(left.as_bytes().cmp(right.as_bytes()))
+        }
+        (Some(left), Some(right), _) if left == right => holds.truth(Ordering::Equal),
+        (Some(_), Some(_), Differing::Unequal) => holds.truth(Ordering::Less),
+        _ => Truth::Undecided,
     }
 }
 
