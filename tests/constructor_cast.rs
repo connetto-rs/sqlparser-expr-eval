@@ -18,6 +18,8 @@ use sqlparser_expr_eval::{
 /// The domain `d` over `text[]`.
 const DOMAIN: u32 = 1;
 
+const REFUSING_DOMAIN: u32 = 2;
+
 #[derive(Default)]
 struct Catalog {
     lookups: Vec<(Type<u32>, Type<u32>)>,
@@ -75,12 +77,15 @@ impl Context for Catalog {
     fn data_type(&self, data_type: &DataType) -> Option<Type<u32>> {
         match data_type {
             DataType::Custom(name, _) if name.to_string() == "d" => Some(Type::Catalog(DOMAIN)),
+            DataType::Custom(name, _) if name.to_string() == "refusing" => {
+                Some(Type::Catalog(REFUSING_DOMAIN))
+            }
             data_type => builtin_type(data_type).map(Type::Builtin),
         }
     }
 
     fn domain_base(&self, handle: &u32) -> Option<Type<u32>> {
-        (*handle == DOMAIN).then_some(Type::Builtin(BuiltinType::TextArray))
+        matches!(*handle, DOMAIN | REFUSING_DOMAIN).then_some(Type::Builtin(BuiltinType::TextArray))
     }
 
     /// Untyped literals meet as `text`, constructors as `text[]`.
@@ -103,8 +108,8 @@ impl Context for Catalog {
         }))
     }
 
-    /// `boolean` has no cast to `bigint`, and every other unlisted pair is
-    /// unresolved.
+    /// `boolean` has no cast to `bigint` nor `text[]` to `refusing`, and every
+    /// other unlisted pair is unresolved.
     fn explicit_coercion(
         &mut self,
         source: &Type<u32>,
@@ -123,7 +128,8 @@ impl Context for Catalog {
             (Type::Builtin(BuiltinType::TextArray), Type::Catalog(DOMAIN)) => {
                 vec![CoercionStep::DomainCheck { domain: DOMAIN }]
             }
-            (Type::Builtin(BuiltinType::Boolean), Type::Builtin(BuiltinType::Bigint)) => {
+            (Type::Builtin(BuiltinType::Boolean), Type::Builtin(BuiltinType::Bigint))
+            | (Type::Builtin(BuiltinType::TextArray), Type::Catalog(REFUSING_DOMAIN)) => {
                 return Ok(CastResolution::Missing);
             }
             _ => return Ok(CastResolution::Unresolved),
@@ -315,6 +321,16 @@ fn an_element_without_a_cast_raises_cannot_coerce_before_any_element_runs() {
         assert_eq!(cast.base().ty(), Some(&Type::Builtin(BuiltinType::BigintArray)), "{text}");
         assert_eq!(cast.volatility(), Volatility::Volatile, "{text}");
     }
+}
+
+#[test]
+fn a_domain_without_a_cast_from_its_base_raises_cannot_coerce() {
+    let expression = parse("ARRAY['a']::refusing");
+    let facts = facts(&expression, &mut Catalog::default());
+    let cast = facts.get(&expression).expect("cast facts");
+    assert_eq!(cast.base().raises(), Raises::Only(pg::CANNOT_COERCE));
+    assert!(cast.base().always_raises());
+    assert_eq!(cast.base().ty(), Some(&Type::Catalog(REFUSING_DOMAIN)));
 }
 
 #[test]
