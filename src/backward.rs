@@ -16,7 +16,7 @@ use sqlparser::ast::{
 };
 
 use super::{
-    context::{Callee, Context, NullInput},
+    context::{Builtin, Callee, Context, NullInput},
     dialect::{EvalDialect, LengthUnit},
     domain::{Evaluation, Interval, Outcomes, Unlisted, Values},
     forward::{
@@ -439,10 +439,73 @@ fn restrict_subject<D: EvalDialect, C: Context>(
     } else {
         expression
     };
+    if let Expr::Function(call) = expression {
+        restrict_null_counted(state, call, &evaluation)?;
+    }
     if let Some(subject) =
         support::subject(state.dialect, state.options, state.context, expression)?
     {
         state.guarantees.restrict(subject, evaluation);
+    }
+    Ok(())
+}
+
+/// Restricts each argument of a `num_nonnulls` or `num_nulls` call to the
+/// nullness that every count `evaluation` admits forces on it. An argument
+/// is forced counted when no admitted count is reachable without it, and
+/// uncounted when none is reachable with it.
+fn restrict_null_counted<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    call: &Function,
+    evaluation: &Evaluation<C::Type>,
+) -> Result<(), C::Error> {
+    let Values::Listed(admitted) = evaluation.values() else {
+        return Ok(());
+    };
+    let Some(arguments) = syntax::plain_arguments(call) else {
+        return Ok(());
+    };
+    let callees = state.context.callees(call)?;
+    let nulls = match callees.first().and_then(|callee| callee.builtin) {
+        Some(builtin @ (Builtin::NumNonnulls | Builtin::NumNulls))
+            if callees.iter().all(|callee| callee.builtin == Some(builtin)) =>
+        {
+            builtin == Builtin::NumNulls
+        }
+        _ => return Ok(()),
+    };
+    let mut open = Vec::new();
+    let mut counted = 0_usize;
+    for argument in arguments.iter().filter_map(syntax::argument_expression) {
+        match support::null_counted(nulls, &forward_of(state, argument)?) {
+            Some(true) => counted += 1,
+            Some(false) => {}
+            None => open.push(argument),
+        }
+    }
+    let Some(others) = open.len().checked_sub(1) else {
+        return Ok(());
+    };
+    // Whether an admitted count lies in `low..=high`.
+    let reachable = |low: usize, high: usize| {
+        admitted.iter().any(|count| {
+            matches!(count, PgValue::Integer(count)
+                if usize::try_from(*count).is_ok_and(|count| (low..=high).contains(&count)))
+        })
+    };
+    // The other open arguments reach every count from `counted` to
+    // `counted + others`.
+    let (with, without) =
+        (reachable(counted + 1, counted + others + 1), reachable(counted, counted + others));
+    if with == without {
+        return Ok(());
+    }
+    for argument in open {
+        if with == nulls {
+            restrict_none(state, argument)?;
+        } else {
+            restrict_non_null(state, argument)?;
+        }
     }
     Ok(())
 }

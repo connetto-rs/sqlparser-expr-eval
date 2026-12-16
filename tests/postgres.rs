@@ -421,6 +421,8 @@ fn postgres_builtin_names_resolve_without_a_catalog() {
         (&["abs"][..], Builtin::Abs),
         (&["concat"][..], Builtin::Concat),
         (&["concat_ws"][..], Builtin::ConcatWs),
+        (&["num_nonnulls"][..], Builtin::NumNonnulls),
+        (&["num_nulls"][..], Builtin::NumNulls),
         (&["string_to_array"][..], Builtin::StringToArray),
         (&["ceil", "ceiling"][..], Builtin::Ceil),
         (&["floor"][..], Builtin::Floor),
@@ -995,6 +997,123 @@ fn a_function_returning_null_only_on_null_input_without_arguments_is_never_null(
     let guarantees =
         restrict(context().with_callee("now", now_callee()), "now() IS NULL", Outcomes::TRUE);
     assert!(guarantees.is_impossible());
+}
+
+/// `builtin`, `num_nonnulls` or `num_nulls`, as `pg_proc` declares it, called
+/// on `NULL` input with nothing in the declaration bounding its `NULL`
+/// results or its errors.
+fn null_count_callee(builtin: Builtin) -> Callee<String> {
+    Callee::new(
+        Some(builtin),
+        NullInput::CalledOnNull(vec![]),
+        NullResult::AnyInput,
+        Volatility::Immutable,
+        CalleeKind::Normal,
+        Type::Builtin(BuiltinType::Integer),
+        false,
+        true,
+        false,
+        0,
+    )
+}
+
+/// The nullable integers `a` and `b`, the non-`NULL` integer `id`,
+/// `num_nonnulls` and `num_nulls`.
+fn null_counting() -> Ctx {
+    Ctx::with_columns(vec![
+        ("a".into(), column(Type::Builtin(BuiltinType::Integer), true)),
+        ("b".into(), column(Type::Builtin(BuiltinType::Integer), true)),
+        ("id".into(), column(Type::Builtin(BuiltinType::Integer), false)),
+    ])
+    .with_callee("num_nonnulls", null_count_callee(Builtin::NumNonnulls))
+    .with_callee("num_nulls", null_count_callee(Builtin::NumNulls))
+}
+
+/// The outcomes `asked` may take on the rows where `held` is true.
+fn truth_under(held: &str, asked: &str) -> Outcomes {
+    let dialect = PostgreSqlDialect {};
+    let options = PostgreSqlOptions::default();
+    let guarantees = restrict(null_counting(), held, Outcomes::TRUE);
+    evaluate(&parse(asked), &dialect, &options, &mut null_counting(), &guarantees)
+        .expect("the context resolves")
+        .outcomes()
+}
+
+#[test]
+fn null_counts_read_every_count_the_nullness_admits() {
+    let integers =
+        |counts: &[i64]| Values::Listed(counts.iter().copied().map(PgValue::Integer).collect());
+    for (sql, counts) in [
+        ("num_nonnulls(a, b)", integers(&[0, 1, 2])),
+        ("num_nulls(a, b)", integers(&[0, 1, 2])),
+        ("num_nonnulls(id, NULL)", integers(&[1])),
+        ("num_nulls(id, NULL, NULL)", integers(&[2])),
+        ("num_nonnulls(a, id, NULL)", integers(&[1, 2])),
+        ("num_nulls(a, id, NULL)", integers(&[1, 2])),
+    ] {
+        let evaluation = read(null_counting(), sql);
+        assert_eq!(evaluation.values(), &counts, "{sql}");
+        assert!(!evaluation.may_be_null(), "{sql}");
+        assert_eq!(evaluation.ty(), Some(&Type::Builtin(BuiltinType::Integer)), "{sql}");
+    }
+    assert!(!read(null_counting(), "num_nonnulls(a, b)").may_raise());
+    assert!(read(null_counting(), "num_nonnulls(a, id / 0)").may_raise());
+}
+
+#[test]
+fn a_null_count_comparison_reads_the_counts_the_nullness_admits() {
+    assert_eq!(truth_under("a IS NULL", "num_nonnulls(a, b) <= 1"), Outcomes::TRUE);
+    assert_eq!(truth_under("a IS NULL", "num_nulls(a, b) >= 1"), Outcomes::TRUE);
+    assert_eq!(truth_under("num_nonnulls(id, NULL) = 1", "id IS NULL"), Outcomes::FALSE);
+    let unbounded = read(null_counting(), "num_nonnulls(a, b) <= 2");
+    assert_eq!(unbounded.outcomes(), Outcomes::TRUE);
+    assert!(!unbounded.may_raise());
+}
+
+#[test]
+fn an_extreme_null_count_forces_every_argument() {
+    for (held, asked, outcomes) in [
+        ("a IS NULL AND (num_nonnulls(a, b) = 0 OR num_nonnulls(a, b) = 2)", "b IS NULL", true),
+        (
+            "a IS NOT NULL AND (num_nonnulls(a, b) = 0 OR num_nonnulls(a, b) = 2)",
+            "b IS NULL",
+            false,
+        ),
+        ("a IS NULL AND (num_nulls(a, b) = 0 OR num_nulls(a, b) = 2)", "b IS NULL", true),
+        ("a IS NOT NULL AND (num_nulls(a, b) = 0 OR num_nulls(a, b) = 2)", "b IS NULL", false),
+        ("num_nonnulls(a, b) < 1", "a IS NULL AND b IS NULL", true),
+        ("num_nonnulls(a, b, id) >= 3", "a IS NULL OR b IS NULL", false),
+        ("num_nulls(a, b) IN (2)", "a IS NULL AND b IS NULL", true),
+        // Only the other argument reaches the count once `a`'s nullness is
+        // known.
+        ("a IS NULL AND num_nonnulls(a, b) = 1", "b IS NULL", false),
+        ("a IS NOT NULL AND num_nulls(a, b) = 1", "b IS NULL", true),
+    ] {
+        let expected = if outcomes { Outcomes::TRUE } else { Outcomes::FALSE };
+        assert_eq!(truth_under(held, asked), expected, "{held} / {asked}");
+    }
+}
+
+#[test]
+fn an_intermediate_null_count_forces_no_argument() {
+    for held in ["num_nonnulls(a, b) = 1", "num_nulls(a, b) = 1", "num_nonnulls(a, b) IN (0, 2)"] {
+        for asked in ["a IS NULL", "b IS NULL"] {
+            assert_eq!(
+                truth_under(held, asked),
+                Outcomes::TRUE.union(Outcomes::FALSE),
+                "{held} / {asked}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_unreachable_null_count_is_impossible() {
+    for held in
+        ["a IS NULL AND num_nonnulls(a, b) = 2", "num_nulls(id, a) = 2", "num_nonnulls(a) = 2"]
+    {
+        assert!(restrict(null_counting(), held, Outcomes::TRUE).is_impossible(), "{held}");
+    }
 }
 
 /// `string_to_array` as `pg_proc` declares it, called on `NULL` input,

@@ -150,6 +150,8 @@ const CALLEES: &[Overloads] = &[
     ("concat", Some(Builtin::Concat), &[BuiltinType::Text], Some(&[])),
     ("concat_ws", Some(Builtin::ConcatWs), &[BuiltinType::Text], Some(&[0])),
     ("string_to_array", Some(Builtin::StringToArray), &[BuiltinType::TextArray], Some(&[0])),
+    ("num_nonnulls", Some(Builtin::NumNonnulls), &[BuiltinType::Integer], Some(&[])),
+    ("num_nulls", Some(Builtin::NumNulls), &[BuiltinType::Integer], Some(&[])),
     ("left", Some(Builtin::Left), &[BuiltinType::Text], None),
     ("right", Some(Builtin::Right), &[BuiltinType::Text], None),
     ("substr", Some(Builtin::Substring), &[BuiltinType::Text], None),
@@ -727,6 +729,25 @@ fn a_definite_answer_settles_every_sampled_binding() {
             );
         }
     }
+}
+
+#[test]
+fn null_counts_settle_over_nullable_arguments() {
+    let mut rule =
+        Rule::declared(&[("t", BuiltinType::Text, true), ("i", BuiltinType::Integer, true)]);
+    for sql in ["num_nonnulls(t, i)", "num_nulls(t, i)"] {
+        assert_eq!(open_at(sql, &mut rule), Vec::<String>::new(), "{sql}");
+    }
+    let expression = parse("num_nonnulls(t, i)");
+    let mut bound = rule.bound(vec![("t", Some(PgValue::Text("a".into()))), ("i", None)]);
+    let Ok(evaluation) = evaluate(
+        &expression,
+        &PostgreSqlDialect {},
+        &PostgreSqlOptions::default(),
+        &mut bound,
+        &Guarantees::new(),
+    );
+    assert_eq!(evaluation.constant(), Some(&PgValue::Integer(1)));
 }
 
 #[test]

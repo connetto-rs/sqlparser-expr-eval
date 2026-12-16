@@ -730,6 +730,22 @@ pub(crate) fn call_arguments(function: &Function) -> Vec<Option<Expr>> {
     list.args.iter().map(|argument| argument_expression(argument).cloned()).collect()
 }
 
+/// Whether `num_nulls`, when `nulls`, or `num_nonnulls` counts an argument
+/// read as `argument`, `None` while its nullness is open.
+#[must_use]
+pub(crate) fn null_counted<Handle: Clone + Ord + core::fmt::Debug>(
+    nulls: bool,
+    argument: &Evaluation<Handle>,
+) -> Option<bool> {
+    if !argument.may_be_null() {
+        Some(!nulls)
+    } else if argument.values().is_empty() {
+        Some(nulls)
+    } else {
+        None
+    }
+}
+
 /// The numeric value of a character count, `None` past `i64`.
 #[must_use]
 pub(crate) fn count_numeric(count: u64) -> Option<PgNumeric> {
