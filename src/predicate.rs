@@ -8,19 +8,25 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::{convert::Infallible, mem, ops::ControlFlow, slice};
+use core::{convert::Infallible, iter, mem, ops::ControlFlow, ptr, slice};
 
+use sql_values::postgres::PgValue;
 use sqlparser::{
     ast::{
-        AccessExpr, BinaryOperator, Distinct, Expr, Function, FunctionArg, FunctionArgExpr,
-        FunctionArgumentList, FunctionArguments, Ident, InTarget, Query, Select, SelectItem,
-        SetExpr, TableAlias, TableFactor, Value, Visitor, VisitorMut, WildcardAdditionalOptions,
+        AccessExpr, BinaryOperator, CastKind, DataType, Distinct, Expr, Function, FunctionArg,
+        FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, InTarget,
+        JoinConstraint, JoinOperator, LimitClause, ObjectName, ObjectNamePart, Query, Select,
+        SelectFlavor, SelectItem, SetExpr, TableAlias, TableFactor, UnaryOperator, Value, Visitor,
+        VisitorMut, WildcardAdditionalOptions,
     },
     dialect::{Dialect, PostgreSqlDialect},
 };
-use sqlparser_walk::{walk, walk_expressions, walk_expressions_mut, walk_mut};
+use sqlparser_walk::{Walk, WalkMut, walk, walk_expressions, walk_expressions_mut, walk_mut};
 
-use crate::syntax::unnest;
+use crate::{
+    Callee, Context, Evaluation, PostgreSqlOptions, Resolved, forward::evaluate,
+    guarantees::Guarantees, syntax::unnest,
+};
 
 /// What a name a filter writes like a column's stands for.
 pub enum Term {
@@ -31,26 +37,28 @@ pub enum Term {
     Parameter(usize),
 }
 
-/// The values an input parameter of an enum type may hold.
+/// The values an input parameter of an enum or boolean type may hold.
 pub struct ParameterValues {
-    /// Each label of the enum, as a string literal.
-    pub labels: Vec<Expr>,
+    /// Each label of the enum as a string literal, or `true` and `false`.
+    pub literals: Vec<Expr>,
     /// Whether the parameter may also be `NULL`, as in a function that runs
     /// on `NULL` input.
     pub null: bool,
 }
 
 /// One value of the row a policy condition tests against a set.
-pub enum Operand<'e> {
+pub enum Operand<'e, T> {
     /// The condition columns this column names.
-    Tested(String),
+    Tested(T),
     /// A value that reads no column, met as written.
     Value(&'e Expr),
 }
 
 /// How the columns a policy condition tests map onto those a filter tests.
 pub trait Columns {
-    /// A set-resolution failure.
+    /// The condition columns a set membership tests.
+    type Tested;
+    /// A lookup failure.
     type Error;
 
     /// Whether every value the set expression `narrower` yields is one
@@ -63,38 +71,121 @@ pub trait Columns {
 
     /// The condition columns `column` names, when it names one the filter can
     /// test.
-    fn tested(&self, column: &Expr) -> Option<String>;
+    fn tested(&self, column: &Expr) -> Option<Self::Tested>;
 
     /// Whether the filter column `column` is one of `tested`.
-    fn tests(&self, column: &Expr, tested: &str) -> bool;
+    fn tests(&self, column: &Expr, tested: &Self::Tested) -> bool;
+
+    /// The name the filter gives the condition column stored as `column`,
+    /// by default its stored name.
+    fn rename(&self, column: Cow<'_, str>) -> Option<String> {
+        Some(column.into_owned())
+    }
+
+    /// The stored table `name` names in a subquery of a condition, `None`
+    /// for any other relation, whose columns are unknown.
+    fn relation(&self, name: &ObjectName) -> Option<StoredRelation> {
+        let _ = name;
+        None
+    }
+
+    /// The value a policy's `call` returns, written so that it reads alike
+    /// wherever it stands, `None` for a call kept as written.
+    fn inlined(&self, call: &Function) -> Option<Expr> {
+        let _ = call;
+        None
+    }
+
+    /// Whether `clause` alone meets every condition.
+    ///
+    /// # Errors
+    ///
+    /// Returns the lookup error reading what the clause leaves raised.
+    fn settles(&self, clause: &Expr) -> Result<bool, Self::Error> {
+        let _ = clause;
+        Ok(false)
+    }
 
     /// The values the input parameter at `ordinal` may hold, `None` for one
-    /// whose type is no enum.
-    fn parameter_values(&self, ordinal: usize) -> Option<&ParameterValues>;
+    /// whose type is neither an enum nor a boolean.
+    fn parameter_values(&self, ordinal: usize) -> Option<&ParameterValues> {
+        let _ = ordinal;
+        None
+    }
+
+    /// Whether `data_type` names an enum type, which PostgreSQL compares
+    /// only with values of that same enum.
+    fn is_enum(&self, data_type: &DataType) -> bool {
+        let _ = data_type;
+        false
+    }
 
     /// Whether every function `call` may reach returns `NULL` when its
     /// positional argument at `index`, counted from zero, is `NULL`.
-    fn returns_null_on_null_argument(&self, call: &Function, index: usize) -> bool;
+    fn returns_null_on_null_argument(&self, call: &Function, index: usize) -> bool {
+        let _ = (call, index);
+        false
+    }
+
+    /// Whether every row meeting each condition `beside` gives meets
+    /// `condition`, by what the constraints of the row's table hold of its
+    /// columns, both naming those columns as [`renamed`] does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the lookup error reading the table's constraints raised.
+    fn constrained(
+        &self,
+        condition: &Expr,
+        beside: impl FnOnce() -> Vec<Expr>,
+    ) -> Result<bool, Self::Error> {
+        let _ = (condition, beside);
+        Ok(false)
+    }
+
+    /// Whether `clause` draws the row it tests from rows that each meet
+    /// `condition`, when the row also meets every one of `context`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the lookup error reading the rows' source raised.
+    fn draws_implied(
+        &self,
+        clause: &Expr,
+        condition: &Condition<'_, Self::Tested>,
+        context: &[&Expr],
+    ) -> Result<bool, Self::Error> {
+        let _ = (clause, condition, context);
+        Ok(false)
+    }
 }
 
 /// A policy condition as a filter would state it.
-pub struct Condition<'e> {
+pub struct Condition<'e, T> {
+    /// The condition as the policy writes it.
+    pub original: &'e Expr,
     /// The condition with each column it tests named as the filter names it,
     /// when the filter names every one.
     renamed: Option<Expr>,
+    /// `renamed` with every setting read without `missing_ok` read with it,
+    /// when it reads one and the condition is never true while that setting
+    /// is unset and so `NULL` with `missing_ok`. Where the setting is unset
+    /// the condition read without `missing_ok` raises an error, and a filter
+    /// implying this form admits no row.
+    relaxed: Option<Expr>,
     /// The row the condition tests against a set, value by value, and the
     /// expression yielding the members of the set.
-    pub membership: Option<(Vec<Operand<'e>>, Cow<'e, Expr>)>,
+    pub membership: Option<(Vec<Operand<'e, T>>, Cow<'e, Expr>)>,
     /// The conjuncts of an `AND`, each implied for the whole.
     pub parts: Vec<Self>,
     /// The arms of an `OR`, one implied for the whole.
     arms: Vec<Self>,
 }
 
-impl<'e> Condition<'e> {
+impl<'e, T> Condition<'e, T> {
     /// `condition` as a filter naming columns as `columns` does would state
     /// it, split into its conjuncts and arms.
-    pub fn new<C: Columns>(columns: &C, condition: &'e Expr) -> Self {
+    pub fn new<C: Columns<Tested = T>>(columns: &C, condition: &'e Expr) -> Self {
         let condition = unnest(condition);
         let split = |operands: Vec<&'e Expr>| {
             if operands.len() > 1 {
@@ -103,8 +194,11 @@ impl<'e> Condition<'e> {
                 Vec::new()
             }
         };
+        let renamed = stated(columns, condition);
         Self {
-            renamed: renamed(condition, |column| columns.tested(column).map(Term::Column)),
+            original: condition,
+            relaxed: renamed.as_ref().and_then(missing_ok).filter(|_| rejects_unset(condition)),
+            renamed,
             membership: membership(condition).and_then(|(row, members)| {
                 let operands = row
                     .iter()
@@ -124,22 +218,57 @@ impl<'e> Condition<'e> {
     }
 }
 
-/// Whether every row `clause` admits meets `condition` given `context`, through
-/// matching predicates, set containment and Boolean implication.
+/// `condition` with each column it tests named as a filter naming columns
+/// as `columns` does names it, each call `columns` inlines written as its
+/// value and each enum label written bare where the other operand fixes its
+/// type, or `None` when the filter names some column it tests by no name.
+pub fn stated<C: Columns>(columns: &C, condition: &Expr) -> Option<Expr> {
+    renamed(
+        condition,
+        |column| stored_name(column).and_then(|name| columns.rename(name)).map(Term::Column),
+        |name| columns.relation(name),
+        |_| None,
+        |call| columns.inlined(call),
+    )
+    .map(|renamed| untyped_labels(renamed, columns))
+}
+
+/// Whether every row `clause` admits meets `condition`, when the row also
+/// meets every one of `context`. That holds when the clause settles it,
+/// states it, finds rows only where the condition's subquery finds one,
+/// tests the same row against a set within the condition's, or draws its
+/// row from rows meeting it, when it implies the condition in every arm or
+/// for every value it lists or in one of its conjuncts, or when it implies
+/// each conjunct, one arm or the equality with one value `condition` lists.
+/// A list is written `x IN (v, ...)` or `x = ANY (ARRAY[v, ...])`.
 ///
 /// # Errors
 ///
-/// Returns the lookup error [`Columns::is_set_within`] raised.
+/// Returns the lookup error [`Columns::settles`], [`Columns::constrained`],
+/// [`Columns::draws_implied`] or [`Columns::is_set_within`] raised.
 pub fn clause_implies<C: Columns>(
     columns: &C,
     clause: &Expr,
-    condition: &Condition<'_>,
+    condition: &Condition<'_, C::Tested>,
     context: &[&Expr],
 ) -> Result<bool, C::Error> {
     let clause = unnest(clause);
+    if columns.settles(clause)? {
+        return Ok(true);
+    }
+    let set_within = |narrower: &Expr, wider: &Expr| columns.is_set_within(narrower, wider);
     if let Some(stated) = &condition.renamed
-        && renamed(clause, |column| columns.tested(column).map(Term::Column)).as_ref()
-            == Some(stated)
+        && let Some(written) = as_written(columns, clause)
+        && (written == *stated
+            || missing_ok(&written).as_ref().unwrap_or(&written)
+                == condition.relaxed.as_ref().unwrap_or(stated)
+            || finds_within(&set_within, &written, stated)?)
+    {
+        return Ok(true);
+    }
+    if let Some(stated) = &condition.renamed
+        && references_column(stated)
+        && columns.constrained(stated, || row_conditions(columns, clause, context))?
     {
         return Ok(true);
     }
@@ -151,24 +280,19 @@ pub fn clause_implies<C: Columns>(
     {
         return Ok(true);
     }
+    if columns.draws_implied(clause, condition, context)? {
+        return Ok(true);
+    }
     let arms = disjuncts(clause);
     if arms.len() > 1 && every(&arms, |arm| clause_implies(columns, arm, condition, context))? {
         return Ok(true);
     }
-    if let Expr::In { expr, target: InTarget::List(list), negated: false, .. } = clause {
-        let arms: Vec<Expr> = list
-            .iter()
-            .map(|value| {
-                Expr::BinaryOp {
-                    left: expr.clone(),
-                    op: BinaryOperator::Eq,
-                    right: Box::new(value.clone()),
-                }
-            })
-            .collect();
-        if every(&arms, |arm| clause_implies(columns, arm, condition, context))? {
-            return Ok(true);
-        }
+    if let Some((operand, values)) = listed(clause)
+        && every(&equalities(operand, values), |arm| {
+            clause_implies(columns, arm, condition, context)
+        })?
+    {
+        return Ok(true);
     }
     if !condition.parts.is_empty()
         && every(&condition.parts, |part| clause_implies(columns, clause, part, context))?
@@ -196,7 +320,240 @@ pub fn clause_implies<C: Columns>(
             return Ok(true);
         }
     }
+    if let Some((operand, values)) = listed(condition.original) {
+        for equality in equalities(operand, values) {
+            if clause_implies(columns, clause, &Condition::new(columns, &equality), context)? {
+                return Ok(true);
+            }
+        }
+    }
     Ok(false)
+}
+
+/// `clause` with each column of the tested row named by its stored name and
+/// each enum label written bare where the other operand fixes its type, as
+/// [`clause_implies`] compares it with a stated condition.
+fn as_written<C: Columns>(columns: &C, clause: &Expr) -> Option<Expr> {
+    renamed(
+        clause,
+        |column| stored_name(column).map(|name| Term::Column(name.into_owned())),
+        |name| columns.relation(name),
+        |_| None,
+        |_| None,
+    )
+    .map(|written| untyped_labels(written, columns))
+}
+
+/// The conjuncts of `clause` and `context`, each naming the tested row's
+/// columns as [`renamed`] names them.
+fn row_conditions<C: Columns>(columns: &C, clause: &Expr, context: &[&Expr]) -> Vec<Expr> {
+    iter::once(clause)
+        .chain(context.iter().copied())
+        .flat_map(conjuncts)
+        .filter_map(|conjunct| {
+            renamed(
+                conjunct,
+                |column| stored_name(column).map(|name| Term::Column(name.into_owned())),
+                |name| columns.relation(name),
+                |_| None,
+                |_| None,
+            )
+        })
+        .collect()
+}
+
+/// `expression` with each string literal cast to an enum type and compared
+/// with a column or parameter, or tested in a row against a subquery,
+/// written as the bare literal. The comparison resolves only where the
+/// other operand, or the column of the subquery, is of that enum, whose
+/// type the bare literal then takes, so both spellings compare alike.
+fn untyped_labels<C: Columns>(mut expression: Expr, columns: &C) -> Expr {
+    let untyped = |operand: &mut Expr| {
+        let mut cast = &mut *operand;
+        while let Expr::Nested(inner) = cast {
+            cast = inner;
+        }
+        if let Expr::Cast { expr, data_type, format: None, .. } = cast
+            && matches!(expr.as_ref(), Expr::Value(value) if string_value(&value.value).is_some())
+            && columns.is_enum(data_type)
+        {
+            let label = mem::replace(expr.as_mut(), Expr::Value(Value::Null.into()));
+            *operand = label;
+        }
+    };
+    let _ = walk_expressions_mut(&mut expression, |node| {
+        match node {
+            Expr::BinaryOp {
+                left,
+                op:
+                    BinaryOperator::Eq
+                    | BinaryOperator::NotEq
+                    | BinaryOperator::Lt
+                    | BinaryOperator::LtEq
+                    | BinaryOperator::Gt
+                    | BinaryOperator::GtEq,
+                right,
+            } => {
+                if is_column_reference(unnest(left)) {
+                    untyped(right);
+                }
+                if is_column_reference(unnest(right)) {
+                    untyped(left);
+                }
+            }
+            Expr::In { expr, target: InTarget::Subquery(_), .. } => {
+                if let Expr::Tuple(values) = expr.as_mut() {
+                    for value in values {
+                        untyped(value);
+                    }
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::<Infallible>::Continue(())
+    });
+    expression
+}
+
+/// The operand `expression` tests and the values it lists, when it is
+/// `x IN (v, ...)` or `x = ANY (ARRAY[v, ...])`, the array read through
+/// [`through_kept_casts`], either of which holds, fails or is `NULL` where
+/// the `OR` of `x = v` over the values does.
+#[must_use]
+pub fn listed(expression: &Expr) -> Option<(&Expr, &[Expr])> {
+    match expression {
+        Expr::In { expr, target: InTarget::List(values), negated: false, .. } => {
+            Some((expr, values))
+        }
+        Expr::AnyOp { left, compare_op: BinaryOperator::Eq, right, .. } => {
+            match through_kept_casts(right) {
+                Expr::Array(array) => Some((left, &array.elem)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `operand = value` for each of `values`.
+#[must_use]
+pub fn equalities(operand: &Expr, values: &[Expr]) -> Vec<Expr> {
+    values
+        .iter()
+        .map(|value| {
+            Expr::BinaryOp {
+                left: Box::new(operand.clone()),
+                op: BinaryOperator::Eq,
+                right: Box::new(value.clone()),
+            }
+        })
+        .collect()
+}
+
+/// The name and the `missing_ok` argument, when passed, of a call of
+/// `current_setting`.
+fn setting_read(expression: &Expr) -> Option<(&Expr, Option<&Expr>)> {
+    let Expr::Function(call) = expression else {
+        return None;
+    };
+    let names = |part: &ObjectNamePart, expected: &str| {
+        part.as_ident().is_some_and(|ident| {
+            normalize_identifier(&ident.value, ident.quote_style.is_some()) == expected
+        })
+    };
+    if !call.name.0.split_last().is_some_and(|(function, schema)| {
+        names(function, "current_setting")
+            && schema.len() <= 1
+            && schema.iter().all(|part| names(part, "pg_catalog"))
+    }) {
+        return None;
+    }
+    let arguments = listed_arguments(call)?;
+    let setting = *arguments.first()?;
+    (arguments.len() <= 2).then(|| (setting, arguments.get(1).copied()))
+}
+
+/// The name of the setting `expression` reads through `current_setting`
+/// without `missing_ok`, raising an error where the setting is unset.
+#[must_use]
+pub fn erroring_setting(expression: &Expr) -> Option<&Expr> {
+    match setting_read(expression)? {
+        (setting, None) => Some(setting),
+        (setting, Some(Expr::Value(value))) if value.value == Value::Boolean(false) => {
+            Some(setting)
+        }
+        _ => None,
+    }
+}
+
+/// `expression` with every setting [`erroring_setting`] reads passed
+/// `missing_ok` as `true`, when it reads one.
+#[must_use]
+pub fn missing_ok(expression: &Expr) -> Option<Expr> {
+    walk_expressions(expression, |expression| {
+        if erroring_setting(expression).is_some() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
+    .then(|| {
+        let mut written = expression.clone();
+        let _ = walk_expressions_mut(&mut written, |expression| {
+            if erroring_setting(expression).is_some()
+                && let Expr::Function(Function { args: FunctionArguments::List(list), .. }) =
+                    expression
+            {
+                list.args.truncate(1);
+                list.args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(
+                    Value::Boolean(true).into(),
+                ))));
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        written
+    })
+}
+
+/// Whether `condition` is never true while a setting [`erroring_setting`]
+/// finds in it is `NULL`, since for each such setting [`rejected`] holds.
+fn rejects_unset(condition: &Expr) -> bool {
+    walk_expressions(condition, |expression| {
+        match erroring_setting(expression) {
+            Some(setting) if !rejected(condition, setting) => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        }
+    })
+    .is_continue()
+}
+
+/// Whether a conjunct of `condition` compares the setting `setting` reads
+/// with a strict comparison, alone or as a field of a row-value equality, or
+/// tests it with `IN`, so that the conjunct is not true while the setting
+/// is `NULL`.
+fn rejected(condition: &Expr, setting: &Expr) -> bool {
+    let reads =
+        |operand: &Expr| setting_read(unwrapped(operand)).is_some_and(|(read, _)| read == setting);
+    conjuncts(condition).into_iter().any(|conjunct| {
+        match unnest(conjunct) {
+            equality @ Expr::BinaryOp { op: BinaryOperator::Eq, .. } => {
+                equated(equality).into_iter().any(|(left, right)| reads(left) || reads(right))
+            }
+            Expr::BinaryOp {
+                left,
+                op:
+                    BinaryOperator::NotEq
+                    | BinaryOperator::Lt
+                    | BinaryOperator::LtEq
+                    | BinaryOperator::Gt
+                    | BinaryOperator::GtEq,
+                right,
+            } => reads(left) || reads(right),
+            Expr::In { expr, negated: false, .. } => reads(expr),
+            _ => false,
+        }
+    })
 }
 
 /// Whether `holds` accepts every one of `items`, stopping at the first it
@@ -218,18 +575,18 @@ pub fn is_column(expression: &Expr) -> bool {
 
 /// Whether `node` mentions a column, which in a policy can be one of the
 /// row's.
-fn references_column(node: &Expr) -> bool {
+fn references_column<N: Walk + ?Sized>(node: &N) -> bool {
     walk_expressions(node, |expression| {
         if is_column(expression) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
     })
     .is_break()
 }
 
-/// Whether `expression` mentions a column or reads an input parameter as
-/// `$n`, either of which may hold another value where it is read again.
+/// Whether `node` mentions a column or reads an input parameter as `$n`,
+/// either of which may hold another value where it is read again.
 #[must_use]
-pub fn reads_column_or_parameter(expression: &Expr) -> bool {
-    walk_expressions(expression, |expression| {
+pub fn reads_column_or_parameter<N: Walk + ?Sized>(node: &N) -> bool {
+    walk_expressions(node, |expression| {
         if is_column(expression) || parameter_ordinal(expression).is_some() {
             ControlFlow::Break(())
         } else {
@@ -260,88 +617,868 @@ pub fn parameter_ordinal(expression: &Expr) -> Option<usize> {
     digits.parse::<usize>().ok()?.checked_sub(1)
 }
 
-/// `expression` with every column reference named, quoted, by the column
-/// `rename` resolves it to and every parameter reference written as `$n`,
-/// and every scalar subquery that reads no relation, such as
-/// `(SELECT auth.uid())`, replaced by the value it projects. `rename` is
-/// called on the references of `expression` itself. `None` when `rename`
-/// resolves a reference to nothing or a subquery reads a column, which may
-/// resolve to another table's.
-pub fn renamed(expression: &Expr, rename: impl Fn(&Expr) -> Option<Term>) -> Option<Expr> {
-    /// Resolves each reference, in the order [`Renamer`] meets them.
-    struct Resolver<'rename> {
-        /// Resolves a column reference to its term.
-        rename: &'rename dyn Fn(&Expr) -> Option<Term>,
-        /// The number of enclosing queries.
-        depth: usize,
-        /// The references resolved in visitation order.
-        resolved: Vec<Expr>,
-    }
+/// A stored table a subquery of a condition reads, as [`renamed`] names it.
+pub struct StoredRelation {
+    /// The schema-qualified name the table resolves to.
+    pub name: ObjectName,
+    /// The stored names of the table's columns.
+    pub columns: Vec<String>,
+}
 
-    impl Visitor for Resolver<'_> {
-        type Break = ();
+/// `node` with every column reference of the row it tests named, quoted,
+/// by the column `rename` resolves it to, every parameter reference written
+/// as `$n`, every call `inline` resolves replaced by the value it returns,
+/// every scalar subquery that reads no relation, such as
+/// `(SELECT auth.uid())`, replaced by the value it projects, and every
+/// comparison with `TRUE` or `FALSE` written as its operand or `NOT` of it,
+/// whichever agrees with it on every row, `NULL` included. A subquery
+/// reading stored tables, which `relation` resolves, reads each under its
+/// resolved name and the alias `"depth.position"`, names their columns
+/// through that alias and the columns of the tested row through `"0"`, so
+/// that two spellings of one subquery rename alike and renaming the result
+/// again yields it unchanged. A subquery yielding every row of a `WITH`
+/// item, whose body `item` resolves its name to, is written as that body,
+/// renamed alike, when no query around it inside `node` declares a `WITH`
+/// of its own and the body reads no column from outside itself and only
+/// stored tables `relation` resolves or calls, which name the same
+/// relations where the subquery stands. `rename` is called on the
+/// references resolving to no relation of a subquery. `None` when `rename`
+/// resolves a reference to nothing, a reference is ambiguous, or a
+/// reference other than a parameter is read inside a subquery that reads
+/// anything but stored tables or may name its output where a column is
+/// expected.
+pub fn renamed<'q, N: Walk + WalkMut + Clone>(
+    node: &N,
+    rename: impl Fn(&Expr) -> Option<Term>,
+    relation: impl Fn(&ObjectName) -> Option<StoredRelation>,
+    item: impl Fn(&ObjectName) -> Option<&'q Query>,
+    inline: impl Fn(&Function) -> Option<Expr>,
+) -> Option<N> {
+    Resolver::new(&rename, &relation, &item, &inline, 0).renamed(node)
+}
 
-        fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
-            self.depth += 1;
-            ControlFlow::Continue(())
-        }
-
-        fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
-            self.depth -= 1;
-            ControlFlow::Continue(())
-        }
-
-        fn post_visit_expr(&mut self, expression: &Expr) -> ControlFlow<()> {
-            if !is_column_reference(expression) {
-                return ControlFlow::Continue(());
-            }
-            let resolved = match (self.rename)(expression) {
-                Some(Term::Column(name)) if self.depth == 0 => {
-                    Expr::Identifier(Ident::with_quote('"', name))
-                }
-                Some(Term::Parameter(ordinal)) => parameter(ordinal),
-                _ => return ControlFlow::Break(()),
-            };
-            self.resolved.push(resolved);
-            ControlFlow::Continue(())
-        }
-    }
-
-    /// Writes the resolved references and inlines the scalar subqueries.
-    struct Renamer {
-        /// The references to write in visitation order.
-        resolved: alloc::vec::IntoIter<Expr>,
-    }
-
-    impl VisitorMut for Renamer {
-        type Break = Infallible;
-
-        fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Infallible> {
-            if let Expr::Subquery(query) = expression
-                && sole_item(query).is_some()
-                && let SetExpr::Select(select) = query.body.as_mut()
-                && let [
-                    SelectItem::UnnamedExpr(value) | SelectItem::ExprWithAlias { expr: value, .. },
-                ] = select.projection.as_mut_slice()
-            {
-                *expression = mem::replace(value, Expr::Value(Value::Null.into()));
-            } else if is_column_reference(expression)
-                && let Some(resolved) = self.resolved.next()
-            {
-                *expression = resolved;
-            }
-            ControlFlow::Continue(())
-        }
-    }
-
-    let mut resolver = Resolver { rename: &rename, depth: 0, resolved: Vec::new() };
-    if walk(expression, &mut resolver).is_break() {
+/// The relation `query` yields every row of, unchanged and in no order,
+/// written `SELECT * FROM name`.
+#[must_use]
+pub fn every_row_of(query: &Query) -> Option<&ObjectName> {
+    let select = unfiltered(query)?;
+    if query.order_by.is_some()
+        || select.distinct.is_some()
+        || !matches!(&select.group_by, GroupByExpr::Expressions(grouped, _) if grouped.is_empty())
+        || !select.lateral_views.is_empty()
+    {
         return None;
     }
-    let mut renamed = expression.clone();
-    let ControlFlow::Continue(()) =
-        walk_mut(&mut renamed, &mut Renamer { resolved: resolver.resolved.into_iter() });
-    Some(renamed)
+    let ([SelectItem::Wildcard(options)], [from]) =
+        (select.projection.as_slice(), select.from.as_slice())
+    else {
+        return None;
+    };
+    if *options != WildcardAdditionalOptions::default() || !from.joins.is_empty() {
+        return None;
+    }
+    match &from.relation {
+        TableFactor::Table {
+            name,
+            args: None,
+            with_hints,
+            version: None,
+            with_ordinality: false,
+            partitions,
+            json_path: None,
+            sample: None,
+            index_directives,
+            ..
+        } if with_hints.is_empty() && partitions.is_empty() && index_directives.is_empty() => {
+            Some(name)
+        }
+        _ => None,
+    }
+}
+
+/// A query around a node of a renamed condition.
+struct Scope {
+    /// The stored tables the query reads, each under the name its references
+    /// qualify it by, or `None` when a column read inside does not resolve.
+    bound: Option<Vec<Bound>>,
+    /// How many of `bound` the walk has met.
+    met: usize,
+    /// Whether the query is a scalar subquery reading nothing, which renames
+    /// to the value it projects.
+    inlined: bool,
+    /// Whether the query declares a `WITH`, whose items may shadow the
+    /// names a `WITH` item around the condition reads.
+    declares_with: bool,
+}
+
+/// A stored table a subquery reads.
+struct Bound {
+    /// The alias, or the table's own name without its schema, normalized.
+    name: String,
+    relation: StoredRelation,
+    /// The alias the renamed subquery reads the table under.
+    alias: Ident,
+}
+
+/// The stored tables `query`, nested `depth` queries deep, reads in its
+/// `FROM` list, when it reads nothing else, has no `WITH`, names no output
+/// column where PostgreSQL also looks for a column, as `ORDER BY`,
+/// `GROUP BY` and `DISTINCT ON` do, and reads no table under [`KEPT`].
+fn bound(
+    query: &Query,
+    depth: usize,
+    relation: impl Fn(&ObjectName) -> Option<StoredRelation>,
+) -> Option<Vec<Bound>> {
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return None;
+    };
+    if query.with.is_some()
+        || query.order_by.is_some()
+        || !query.pipe_operators.is_empty()
+        || matches!(select.distinct, Some(Distinct::On(_)))
+        || !matches!(&select.group_by, GroupByExpr::Expressions(grouped, _) if grouped.is_empty())
+        || !select.lateral_views.is_empty()
+        || select.projection.iter().any(|item| matches!(item, SelectItem::QualifiedWildcard(..)))
+    {
+        return None;
+    }
+    let mut bound = Vec::new();
+    for from in &select.from {
+        for factor in iter::once(&from.relation).chain(from.joins.iter().map(|join| &join.relation))
+        {
+            let TableFactor::Table {
+                name,
+                alias,
+                args: None,
+                with_hints,
+                version: None,
+                with_ordinality: false,
+                partitions,
+                json_path: None,
+                sample: None,
+                index_directives,
+                ..
+            } = factor
+            else {
+                return None;
+            };
+            if !with_hints.is_empty()
+                || !partitions.is_empty()
+                || !index_directives.is_empty()
+                || alias.as_ref().is_some_and(|alias| {
+                    !alias.columns.is_empty()
+                        || (alias.name.quote_style == Some('"') && alias.name.value == KEPT)
+                })
+            {
+                return None;
+            }
+            let named = match alias {
+                Some(alias) => &alias.name,
+                None => name.0.last()?.as_ident()?,
+            };
+            bound.push(Bound {
+                name: normalize_identifier(&named.value, named.quote_style.is_some()).into_owned(),
+                relation: relation(name)?,
+                alias: Ident::with_quote('"', format!("{depth}.{}", bound.len())),
+            });
+        }
+    }
+    Some(bound)
+}
+
+/// Resolves each reference, relation, call and `WITH` item of a subquery,
+/// in the order [`Renamer`] meets them.
+struct Resolver<'r, 'q> {
+    rename: &'r dyn Fn(&Expr) -> Option<Term>,
+    relation: &'r dyn Fn(&ObjectName) -> Option<StoredRelation>,
+    item: &'r dyn Fn(&ObjectName) -> Option<&'q Query>,
+    inline: &'r dyn Fn(&Function) -> Option<Expr>,
+    /// How many queries stand around the renamed node outside it.
+    outer: usize,
+    /// Whether every relation the node reads has to be a stored table
+    /// `relation` resolves or a call, as in the body of a `WITH` item
+    /// renamed where a subquery reads it.
+    stored_only: bool,
+    /// The queries around the walked node, innermost last.
+    scopes: Vec<Scope>,
+    /// The scalar subquery about to be walked, when it reads nothing and
+    /// renames to the value it projects.
+    inlining: Option<*const Query>,
+    resolved: Vec<Expr>,
+    /// The name and alias each table factor renames to, `None` for one left
+    /// as written.
+    relations: Vec<Option<(ObjectName, Ident)>>,
+    /// The value each call returns, `None` for one left as written.
+    inlined: Vec<Option<Expr>>,
+    /// The renamed body of the `WITH` item each query yields every row of,
+    /// `None` for one left as written.
+    substituted: Vec<Option<Query>>,
+}
+
+impl<'r, 'q> Resolver<'r, 'q> {
+    fn new(
+        rename: &'r dyn Fn(&Expr) -> Option<Term>,
+        relation: &'r dyn Fn(&ObjectName) -> Option<StoredRelation>,
+        item: &'r dyn Fn(&ObjectName) -> Option<&'q Query>,
+        inline: &'r dyn Fn(&Function) -> Option<Expr>,
+        outer: usize,
+    ) -> Self {
+        Self {
+            rename,
+            relation,
+            item,
+            inline,
+            outer,
+            stored_only: false,
+            scopes: Vec::new(),
+            inlining: None,
+            resolved: Vec::new(),
+            relations: Vec::new(),
+            inlined: Vec::new(),
+            substituted: Vec::new(),
+        }
+    }
+
+    /// `node` renamed, or `None` when a reference does not resolve.
+    fn renamed<N: Walk + WalkMut + Clone>(mut self, node: &N) -> Option<N> {
+        if walk(node, &mut self).is_break() {
+            return None;
+        }
+        let mut renamed = node.clone();
+        let ControlFlow::Continue(()) = walk_mut(
+            &mut renamed,
+            &mut Renamer {
+                resolved: self.resolved.into_iter(),
+                relations: self.relations.into_iter(),
+                inlined: self.inlined.into_iter(),
+                substituted: self.substituted.into_iter(),
+                pending: Vec::new(),
+            },
+        );
+        Some(renamed)
+    }
+
+    /// The body of the `WITH` item `query` yields every row of, renamed as
+    /// it reads standing `depth` queries deep, when no query around `query`
+    /// inside the renamed node declares a `WITH` of its own.
+    fn substituted(&self, query: &Query, depth: usize) -> Option<Query> {
+        if self.stored_only || self.scopes.iter().any(|scope| scope.declares_with) {
+            return None;
+        }
+        let body = (self.item)(every_row_of(query)?)?;
+        let rename = |reference: &Expr| {
+            (self.rename)(reference).filter(|term| matches!(term, Term::Parameter(_)))
+        };
+        let mut resolver = Resolver::new(&rename, self.relation, &|_| None, self.inline, depth - 1);
+        resolver.stored_only = true;
+        resolver.renamed(body)
+    }
+
+    /// `reference`, written as `parts`, as the renamed condition writes it,
+    /// resolved first against the tables of the innermost query and last
+    /// against the tested row.
+    fn resolve(&self, reference: &Expr, parts: &[Ident]) -> Option<Expr> {
+        fn normalized(name: &Ident) -> Cow<'_, str> {
+            normalize_identifier(&name.value, name.quote_style.is_some())
+        }
+        if self.scopes.is_empty() {
+            return self.outer(reference);
+        }
+        let (qualifier, column) = match parts {
+            [column] => (None, normalized(column)),
+            [qualifier, column] => (Some(normalized(qualifier)), normalized(column)),
+            _ => return None,
+        };
+        for scope in self.scopes.iter().rev() {
+            let Some(bound) = &scope.bound else {
+                return match (self.rename)(reference)? {
+                    Term::Parameter(ordinal) => Some(parameter(ordinal)),
+                    Term::Column(_) => None,
+                };
+            };
+            let mut found = bound.iter().filter(|bound| {
+                match &qualifier {
+                    Some(qualifier) => bound.name == *qualifier,
+                    None => bound.relation.columns.iter().any(|stored| *stored == column),
+                }
+            });
+            if let Some(bound) = found.next() {
+                return (found.next().is_none()
+                    && bound.relation.columns.iter().any(|stored| *stored == column))
+                .then(|| {
+                    Expr::CompoundIdentifier(vec![
+                        bound.alias.clone(),
+                        Ident::with_quote('"', column.into_owned()),
+                    ])
+                });
+            }
+        }
+        self.outer(reference)
+    }
+
+    /// How many queries around the walked node remain once the scalar
+    /// subqueries are inlined.
+    fn depth(&self) -> usize {
+        self.outer + self.scopes.iter().filter(|scope| !scope.inlined).count()
+    }
+
+    /// `reference`, resolving to no relation of a subquery, as `rename`
+    /// resolves it, qualified by `"0"` inside a subquery.
+    fn outer(&self, reference: &Expr) -> Option<Expr> {
+        Some(match (self.rename)(reference)? {
+            Term::Column(name) if self.depth() == 0 => {
+                Expr::Identifier(Ident::with_quote('"', name))
+            }
+            Term::Column(name) => {
+                Expr::CompoundIdentifier(vec![
+                    Ident::with_quote('"', "0"),
+                    Ident::with_quote('"', name),
+                ])
+            }
+            Term::Parameter(ordinal) => parameter(ordinal),
+        })
+    }
+}
+
+impl Visitor for Resolver<'_, '_> {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<()> {
+        if let Expr::Subquery(query) = expression
+            && unfiltered(query).and_then(sole_item).is_some()
+        {
+            self.inlining = Some(ptr::from_ref(query.as_ref()));
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        let inlined = self.inlining.is_some_and(|inlining| ptr::eq(inlining, query));
+        let depth = self.depth() + usize::from(!inlined);
+        let substituted = self.substituted(query, depth);
+        self.substituted.push(substituted);
+        let bound = bound(query, depth, self.relation);
+        self.scopes.push(Scope { bound, met: 0, inlined, declares_with: query.with.is_some() });
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+        self.scopes.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        if self.stored_only
+            && let TableFactor::Table { name, args: None, .. } = factor
+            && (self.relation)(name).is_none()
+        {
+            return ControlFlow::Break(());
+        }
+        let renamed = self.scopes.last_mut().and_then(|scope| {
+            let bound = scope.bound.as_ref()?.get(scope.met)?;
+            scope.met += 1;
+            Some((bound.relation.name.clone(), bound.alias.clone()))
+        });
+        self.relations.push(renamed);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expression: &Expr) -> ControlFlow<()> {
+        let parts = match expression {
+            Expr::Identifier(column) => slice::from_ref(column),
+            Expr::CompoundIdentifier(parts) => parts.as_slice(),
+            Expr::Function(call) => {
+                self.inlined.push((self.inline)(call));
+                return ControlFlow::Continue(());
+            }
+            _ => return ControlFlow::Continue(()),
+        };
+        let Some(resolved) = self.resolve(expression, parts) else {
+            return ControlFlow::Break(());
+        };
+        self.resolved.push(resolved);
+        ControlFlow::Continue(())
+    }
+}
+
+/// Writes the resolved references, relations, calls and `WITH` item bodies
+/// and inlines the scalar subqueries.
+struct Renamer<E, T, C, S> {
+    resolved: E,
+    relations: T,
+    inlined: C,
+    substituted: S,
+    /// The item body each query around the walked node is written as, met
+    /// in the order [`Resolver`] met them and written once the walk leaves
+    /// the query, innermost last.
+    pending: Vec<Option<Query>>,
+}
+
+impl<
+    E: Iterator<Item = Expr>,
+    T: Iterator<Item = Option<(ObjectName, Ident)>>,
+    C: Iterator<Item = Option<Expr>>,
+    S: Iterator<Item = Option<Query>>,
+> VisitorMut for Renamer<E, T, C, S>
+{
+    type Break = Infallible;
+
+    fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<Infallible> {
+        self.pending.push(self.substituted.next().flatten());
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<Infallible> {
+        if let Some(Some(body)) = self.pending.pop() {
+            *query = body;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<Infallible> {
+        if let Some(Some((stored, renamed))) = self.relations.next()
+            && let TableFactor::Table { name, alias, .. } = factor
+        {
+            *name = stored;
+            *alias =
+                Some(TableAlias { explicit: true, name: renamed, columns: Vec::new(), at: None });
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Infallible> {
+        if let Expr::Subquery(query) = expression
+            && unfiltered(query).and_then(sole_item).is_some()
+            && let SetExpr::Select(select) = query.body.as_mut()
+            && let [SelectItem::UnnamedExpr(value) | SelectItem::ExprWithAlias { expr: value, .. }] =
+                select.projection.as_mut_slice()
+        {
+            *expression = mem::replace(value, Expr::Value(Value::Null.into()));
+        } else if matches!(expression, Expr::Function(_))
+            && let Some(Some(value)) = self.inlined.next()
+        {
+            *expression = value;
+        } else if is_column_reference(expression)
+            && let Some(resolved) = self.resolved.next()
+        {
+            *expression = resolved;
+        } else if let Some(compared) = compared_with_boolean(expression) {
+            *expression = compared;
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// The operand `expression` compares with `TRUE` or `FALSE` through `=` or
+/// `<>`, or `NOT` of it, whichever agrees with the comparison on every row,
+/// `NULL` included.
+fn compared_with_boolean(expression: &mut Expr) -> Option<Expr> {
+    let Expr::BinaryOp { left, op: op @ (BinaryOperator::Eq | BinaryOperator::NotEq), right } =
+        expression
+    else {
+        return None;
+    };
+    let truth = |operand: &Expr| {
+        match operand {
+            Expr::Value(value) => {
+                match value.value {
+                    Value::Boolean(truth) => Some(truth),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    };
+    let (operand, truth) = match (truth(left), truth(right)) {
+        (_, Some(truth)) => (left, truth),
+        (Some(truth), None) => (right, truth),
+        (None, None) => return None,
+    };
+    let kept = (*op == BinaryOperator::Eq) == truth;
+    let operand = mem::replace(operand.as_mut(), Expr::Value(Value::Null.into()));
+    Some(if kept {
+        operand
+    } else {
+        Expr::UnaryOp { op: UnaryOperator::Not, expr: Box::new(operand) }
+    })
+}
+
+/// The `SELECT` of `query` each row of which comes from a row of its `FROM`
+/// passing its `WHERE`, with no row when none passes, projecting columns,
+/// constants or `*`.
+#[must_use]
+pub fn witnessed(query: &Query) -> Option<&Select> {
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return None;
+    };
+    (query.order_by.is_none() && yields_per_row(select)).then_some(select)
+}
+
+/// Whether each row of `select` comes from a row of its `FROM` passing its
+/// `WHERE`, with no row when none passes, projecting columns, constants or
+/// `*`.
+#[must_use]
+pub fn yields_per_row(select: &Select) -> bool {
+    plain(select)
+        && select.projection.iter().all(|item| {
+            match item {
+                SelectItem::UnnamedExpr(projected)
+                | SelectItem::ExprWithAlias { expr: projected, .. } => {
+                    matches!(
+                        projected,
+                        Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_)
+                    )
+                }
+                _ => matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)),
+            }
+        })
+}
+
+/// Joins the alias of a renamed reference to its column in [`flattened`].
+/// No PostgreSQL identifier holds it, so a joined name never meets a
+/// written one.
+const SEPARATOR: char = '\0';
+
+/// The alias [`renamed`] refuses to resolve a subquery through, for a row
+/// only the owner of a function finds, so that no renamed condition a
+/// caller evaluates follows from it.
+pub const KEPT: &str = "0.kept";
+
+/// Bounds the maps of a condition's subquery relations onto a clause's
+/// that [`finds_within`] tries.
+const MAPS: usize = 256;
+
+/// `renamed`, written by [`renamed`], with each reference one quoted
+/// identifier, its alias and column joined by [`SEPARATOR`], a column of
+/// the tested row read outside any subquery under the alias `0` as within
+/// one, and the operands of each `=` and `<>` between two references in
+/// order, so that the conjuncts of two subqueries compare alike and
+/// [`clause_implies`] tells their references apart by name.
+fn flattened(renamed: &Expr) -> Expr {
+    let mut flattened = renamed.clone();
+    let _ = walk_expressions_mut(&mut flattened, |expression| {
+        match expression {
+            Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
+                *expression = Expr::Identifier(Ident::with_quote(
+                    '"',
+                    format!("{}{SEPARATOR}{}", parts[0].value, parts[1].value),
+                ));
+            }
+            Expr::Identifier(column) if !column.value.contains(SEPARATOR) => {
+                column.value = format!("0{SEPARATOR}{}", column.value);
+            }
+            Expr::BinaryOp { left, op: BinaryOperator::Eq | BinaryOperator::NotEq, right }
+                if matches!(
+                    (left.as_ref(), right.as_ref()),
+                    (Expr::Identifier(left), Expr::Identifier(right)) if left.value > right.value
+                ) =>
+            {
+                mem::swap(left, right);
+            }
+            _ => {}
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    flattened
+}
+
+/// The rows a non-negated `EXISTS` or `IN` of a [`flattened`] condition
+/// looks for, one combination of rows of `relations` meeting `conjuncts`.
+struct Sought<'q> {
+    /// The stored table each relation reads and the alias [`renamed`]
+    /// gave it.
+    relations: Vec<(&'q ObjectName, &'q str)>,
+    conjuncts: Vec<Cow<'q, Expr>>,
+}
+
+/// What `condition`, flattened, looks for, when it holds exactly when a
+/// combination of rows of the stored tables its subquery inner-joins meets
+/// the `ON` and `WHERE` of the subquery and, for `IN`, yields the tested
+/// value. That subquery projects columns or constants, and an `EXISTS`
+/// over it may limit it to a positive number of rows, while an `IN` limits
+/// nothing. A `NULL` and a false `IN` both reject a row, so the two agree
+/// on every row admitted.
+fn sought(condition: &Expr) -> Option<Sought<'_>> {
+    let (query, tested) = match unnest(condition) {
+        Expr::Exists { subquery, negated: false } if keeps_existence(subquery) => (subquery, None),
+        Expr::In { expr, target: InTarget::Subquery(subquery), negated: false, .. }
+            if subquery.limit_clause.is_none() =>
+        {
+            (subquery, Some(expr))
+        }
+        _ => return None,
+    };
+    let select = witnessed(query).filter(|_| {
+        query.with.is_none() && query.fetch.is_none() && query.pipe_operators.is_empty()
+    })?;
+    let mut relations = Vec::new();
+    let mut met = Vec::new();
+    for from in &select.from {
+        for factor in iter::once(&from.relation).chain(from.joins.iter().map(|join| &join.relation))
+        {
+            let TableFactor::Table { name, alias: Some(alias), args: None, .. } = factor else {
+                return None;
+            };
+            (alias.name.quote_style == Some('"') && is_renamed_alias(&alias.name.value))
+                .then_some(())?;
+            relations.push((name, alias.name.value.as_str()));
+        }
+        for join in &from.joins {
+            match &join.join_operator {
+                JoinOperator::Join(JoinConstraint::On(on))
+                | JoinOperator::Inner(JoinConstraint::On(on))
+                | JoinOperator::CrossJoin(JoinConstraint::On(on)) => {
+                    met.extend(conjuncts(on).into_iter().map(Cow::Borrowed));
+                }
+                JoinOperator::Join(JoinConstraint::None)
+                | JoinOperator::Inner(JoinConstraint::None)
+                | JoinOperator::CrossJoin(JoinConstraint::None) => {}
+                _ => return None,
+            }
+        }
+    }
+    met.extend(select.selection.iter().flat_map(conjuncts).map(Cow::Borrowed));
+    if let Some(tested) = tested {
+        let [
+            SelectItem::UnnamedExpr(projected) | SelectItem::ExprWithAlias { expr: projected, .. },
+        ] = select.projection.as_slice()
+        else {
+            return None;
+        };
+        met.push(Cow::Owned(flattened(&Expr::BinaryOp {
+            left: Box::new(projected.clone()),
+            op: BinaryOperator::Eq,
+            right: tested.clone(),
+        })));
+    }
+    Some(Sought { relations, conjuncts: met })
+}
+
+/// Whether `alias` is one [`renamed`] gives a stored table it resolved,
+/// its depth and position joined by a dot.
+fn is_renamed_alias(alias: &str) -> bool {
+    alias.split_once('.').is_some_and(|(depth, position)| {
+        [depth, position]
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    })
+}
+
+/// Whether `query` yields a row exactly when it would without its `LIMIT`,
+/// as when it has none, or one without an offset whose count folds, as
+/// PostgreSQL casts it to `bigint`, to a positive number or to `NULL`,
+/// which limits nothing.
+#[must_use]
+pub fn keeps_existence(query: &Query) -> bool {
+    query.limit_clause.as_ref().is_none_or(|clause| {
+        matches!(clause, LimitClause::LimitOffset { limit, offset: None, limit_by }
+            if limit_by.is_empty() && limit.as_ref().is_none_or(keeps_a_row))
+    })
+}
+
+/// Whether `LIMIT count` keeps a row of any it is given.
+fn keeps_a_row(count: &Expr) -> bool {
+    let folded = folded(&Expr::Cast {
+        kind: CastKind::Cast,
+        expr: Box::new(count.clone()),
+        data_type: DataType::BigInt(None),
+        format: None,
+    });
+    !folded.may_raise()
+        && (folded.is_always_null()
+            || matches!(folded.constant(), Some(PgValue::Integer(rows)) if *rows > 0))
+}
+
+/// `expression` through parentheses and each cast that folds to the same
+/// constant as its operand, as `'a'::varchar` and
+/// `ARRAY['a'::varchar]::text[]` do and `1.5::int` does not. A cast of a
+/// value that does not fold, such as a subquery, is kept.
+#[must_use]
+pub fn through_kept_casts(mut expression: &Expr) -> &Expr {
+    loop {
+        match expression {
+            Expr::Nested(inner) => expression = inner,
+            Expr::Cast { expr: operand, .. } if keeps_value(expression, operand) => {
+                expression = operand;
+            }
+            _ => return expression,
+        }
+    }
+}
+
+/// Whether `cast` folds to the constant `operand` folds to.
+fn keeps_value(cast: &Expr, operand: &Expr) -> bool {
+    if reads_column_or_parameter(operand) {
+        return false;
+    }
+    let cast = folded(cast);
+    if cast.may_raise() || cast.constant().is_none() {
+        return false;
+    }
+    let operand = folded(operand);
+    !operand.may_raise() && operand.constant().is_some() && operand.constant() == cast.constant()
+}
+
+/// What `expression` folds to with no reference or call resolved.
+fn folded(expression: &Expr) -> Evaluation {
+    let Ok(folded) = evaluate(
+        expression,
+        &PostgreSqlDialect {},
+        &PostgreSqlOptions::default(),
+        &mut Unresolved,
+        &Guarantees::new(),
+    );
+    folded
+}
+
+/// A context resolving no reference and no call, under which only
+/// constants fold.
+struct Unresolved;
+
+impl Context for Unresolved {
+    type Reference = ();
+    type Type = Infallible;
+    type Operator = Infallible;
+    type Function = Infallible;
+    type Cast = Infallible;
+    type OperatorFamily = Infallible;
+    type Error = Infallible;
+
+    fn reference(&mut self, _expression: &Expr) -> Result<Option<Resolved<()>>, Infallible> {
+        Ok(None)
+    }
+
+    fn callees(&mut self, _call: &Function) -> Result<Vec<Callee>, Infallible> {
+        Ok(Vec::new())
+    }
+}
+
+/// Whether every value one expression yields is one another yields, as
+/// [`Columns::is_set_within`] tells.
+pub type SetWithin<'s, E> = dyn Fn(&Expr, &Expr) -> Result<bool, E> + 's;
+
+/// Whether the renamed `clause` finds a row only where the renamed
+/// `condition` does, both being a non-negated `EXISTS` or `IN` over stored
+/// tables. That holds when some map sends each relation of the condition's
+/// subquery to one of the clause's on the same stored table, two possibly
+/// to one, so that the clause's conjuncts imply each of the condition's
+/// read through the map, as conjunctive queries contain each other.
+fn finds_within<E>(
+    set_within: &SetWithin<'_, E>,
+    clause: &Expr,
+    condition: &Expr,
+) -> Result<bool, E> {
+    let (clause, condition) = (flattened(clause), flattened(condition));
+    let (Some(found), Some(wanted)) = (sought(&clause), sought(&condition)) else {
+        return Ok(false);
+    };
+    let candidates: Vec<Vec<&str>> = wanted
+        .relations
+        .iter()
+        .map(|(table, _)| {
+            found
+                .relations
+                .iter()
+                .filter(|(other, _)| other == table)
+                .map(|(_, alias)| *alias)
+                .collect()
+        })
+        .collect();
+    if candidates
+        .iter()
+        .try_fold(1_usize, |maps, images| maps.checked_mul(images.len()))
+        .is_none_or(|maps| maps == 0 || maps > MAPS)
+    {
+        return Ok(false);
+    }
+    let flat = Flattened(set_within);
+    let mut choice = vec![0; candidates.len()];
+    loop {
+        let images: Vec<(&str, &str)> = wanted
+            .relations
+            .iter()
+            .zip(&candidates)
+            .zip(&choice)
+            .map(|(((_, alias), images), &chosen)| (*alias, images[chosen]))
+            .collect();
+        if every(&wanted.conjuncts, |conjunct| {
+            conjunct_implied(&flat, &found.conjuncts, &relabelled(conjunct, &images))
+        })? {
+            return Ok(true);
+        }
+        let Some(position) =
+            (0..choice.len()).find(|&position| choice[position] + 1 < candidates[position].len())
+        else {
+            return Ok(false);
+        };
+        choice[position] += 1;
+        choice[..position].fill(0);
+    }
+}
+
+/// `conjunct` with each reference through an alias of `images` read
+/// through the alias it maps to.
+fn relabelled(conjunct: &Expr, images: &[(&str, &str)]) -> Expr {
+    let mut relabelled = conjunct.clone();
+    let _ = walk_expressions_mut(&mut relabelled, |expression| {
+        if let Expr::Identifier(reference) = expression
+            && let Some((alias, column)) = reference.value.split_once(SEPARATOR)
+            && let Some((_, image)) = images.iter().find(|(from, _)| *from == alias)
+        {
+            reference.value = format!("{image}{SEPARATOR}{column}");
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    relabelled
+}
+
+/// Whether the flattened conjuncts `found` imply the flattened `conjunct`,
+/// one of them stating it, finding rows only where it does, or implying it
+/// together.
+fn conjunct_implied<E>(
+    flat: &Flattened<'_, E>,
+    found: &[Cow<'_, Expr>],
+    conjunct: &Expr,
+) -> Result<bool, E> {
+    if found.iter().any(|clause| clause.as_ref() == conjunct) {
+        return Ok(true);
+    }
+    for clause in found {
+        if finds_within(flat.0, clause, conjunct)? {
+            return Ok(true);
+        }
+    }
+    found
+        .iter()
+        .map(|clause| clause.as_ref().clone())
+        .reduce(|left, right| {
+            Expr::BinaryOp { left: Box::new(left), op: BinaryOperator::And, right: Box::new(right) }
+        })
+        .map_or(Ok(false), |together| {
+            clause_implies(flat, &together, &Condition::new(flat, conjunct), &[])
+        })
+}
+
+/// The columns of conditions [`renamed`] wrote and joined each reference of
+/// into one identifier, each named by that identifier, testing sets as the
+/// [`Columns`] the conditions came from.
+pub struct Flattened<'s, E>(pub &'s SetWithin<'s, E>);
+
+impl<E> Columns for Flattened<'_, E> {
+    type Tested = String;
+    type Error = E;
+
+    fn is_set_within(&self, narrower: &Expr, wider: &Expr) -> Result<bool, E> {
+        (self.0)(narrower, wider)
+    }
+
+    fn tested(&self, column: &Expr) -> Option<String> {
+        stored_name(column).map(Cow::into_owned)
+    }
+
+    fn tests(&self, column: &Expr, tested: &String) -> bool {
+        stored_name(column).is_some_and(|name| name == *tested)
+    }
 }
 
 /// Whether `row`, tested against a set by a clause, holds the values each
@@ -351,7 +1488,7 @@ pub fn renamed(expression: &Expr, rename: impl Fn(&Expr) -> Option<Term>) -> Opt
 fn row_meets<C: Columns>(
     columns: &C,
     row: &[Expr],
-    operands: &[Operand<'_>],
+    operands: &[Operand<'_, C::Tested>],
     context: &[&Expr],
 ) -> bool {
     row.iter().zip(operands).all(|(value, operand)| {
@@ -360,16 +1497,18 @@ fn row_meets<C: Columns>(
                 if is_column(value) {
                     columns.tests(value, tested)
                 } else {
-                    literal(value).is_some()
-                        && pinned(context, |column| columns.tests(column, tested), value)
+                    literal(value).is_some_and(|fixed| {
+                        pinned(context, |column| columns.tests(column, tested), fixed)
+                    })
                 }
             }
             Operand::Value(stated) => {
                 unnest(value) == unnest(stated)
                     || is_column(value)
                         && columns.tested(value).is_some_and(|tested| {
-                            literal(stated).is_some()
-                                && pinned(context, |column| columns.tests(column, &tested), stated)
+                            literal(stated).is_some_and(|fixed| {
+                                pinned(context, |column| columns.tests(column, &tested), fixed)
+                            })
                         })
             }
         }
@@ -377,24 +1516,27 @@ fn row_meets<C: Columns>(
 }
 
 /// Whether a conjunct of `context` fixes a column `tested` accepts to the
-/// literal `fixed` with `=`, written on either side.
-fn pinned(context: &[&Expr], tested: impl Fn(&Expr) -> bool, fixed: &Expr) -> bool {
-    context.iter().any(|conjunct| {
-        let Expr::BinaryOp { left, op: BinaryOperator::Eq, right } = unnest(conjunct) else {
-            return false;
-        };
-        [(left, right), (right, left)].into_iter().any(|(column, value)| {
-            is_column(column) && tested(column) && unnest(value) == unnest(fixed)
-        })
-    })
+/// literal `fixed` with `=`, written on either side, alone or as a field of
+/// a row value.
+fn pinned(context: &[&Expr], tested: impl Fn(&Expr) -> bool, fixed: &Value) -> bool {
+    context
+        .iter()
+        .copied()
+        .flat_map(equated)
+        .flat_map(|(left, right)| [(left, right), (right, left)])
+        .any(|(column, value)| is_column(column) && tested(column) && literal(value) == Some(fixed))
 }
 
 /// Whether every value `narrower` yields is one `wider` yields, whatever
 /// value each input parameter it reads holds. A parameter of an enum type
-/// takes each label in turn, and a `NULL` one passes only to a call returning
-/// `NULL` on `NULL` input, which yields no value. A parameter of any other
-/// type proves nothing.
-fn is_within<C: Columns>(columns: &C, narrower: &Expr, wider: &Expr) -> Result<bool, C::Error> {
+/// takes each label in turn and one of a boolean type `true` and `false`,
+/// and a `NULL` one passes only to a call returning `NULL` on `NULL` input,
+/// which yields no value. A parameter of any other type proves nothing.
+///
+/// # Errors
+///
+/// Returns the lookup error [`Columns::is_set_within`] raised.
+pub fn is_within<C: Columns>(columns: &C, narrower: &Expr, wider: &Expr) -> Result<bool, C::Error> {
     let mut ordinals = Vec::new();
     let _ = walk_expressions(narrower, |expression| {
         if let Some(ordinal) = parameter_ordinal(expression)
@@ -427,9 +1569,9 @@ fn is_within<C: Columns>(columns: &C, narrower: &Expr, wider: &Expr) -> Result<b
         let _ = walk_expressions_mut(&mut expanded, |expression| {
             if let Some(ordinal) = parameter_ordinal(expression)
                 && let Some(position) = ordinals.iter().position(|&seen| seen == ordinal)
-                && let Some(label) = values[position].labels.get(choice[position])
+                && let Some(literal) = values[position].literals.get(choice[position])
             {
-                *expression = label.clone();
+                *expression = literal.clone();
             }
             ControlFlow::<()>::Continue(())
         });
@@ -437,7 +1579,7 @@ fn is_within<C: Columns>(columns: &C, narrower: &Expr, wider: &Expr) -> Result<b
             return Ok(false);
         }
         let Some(position) = (0..choice.len())
-            .find(|&position| choice[position] + 1 < values[position].labels.len())
+            .find(|&position| choice[position] + 1 < values[position].literals.len())
         else {
             return Ok(true);
         };
@@ -467,49 +1609,74 @@ fn nothing_on_null<C: Columns>(columns: &C, narrower: &Expr, ordinal: usize) -> 
 /// The expression yielding the values `value` holds as the operand of `=`,
 /// when it reads no column.
 fn value_members(value: &Expr) -> Option<Cow<'_, Expr>> {
-    match unnest(value) {
+    match through_kept_casts(value) {
         Expr::Subquery(query) => query_members(query),
         value => (!references_column(value)).then_some(Cow::Borrowed(value)),
     }
 }
 
 /// The expression yielding the rows of `query`, when the query projects it
-/// alone, selects every column of one call or one column of one call, and
-/// filters and limits nothing.
+/// alone, selects every column of one call, one column of one call or a row
+/// of several, and filters and limits nothing.
+#[must_use]
 pub fn query_members(query: &Query) -> Option<Cow<'_, Expr>> {
-    match sole_item(query) {
-        Some(value) => value_members(value),
-        None => sole_call(query).or_else(|| sole_column(query)).map(Cow::Owned),
+    match query.body.as_ref() {
+        SetExpr::Select(select) if query.with.is_none() && limits_nothing(query) => {
+            select_members(select).or_else(|| projected_row(select).map(Cow::Owned))
+        }
+        _ => None,
     }
 }
 
-/// The `SELECT` of `query`, when it filters, limits and draws on nothing
-/// and keeps every distinct row, so it yields every row its `FROM` list
-/// does.
-fn unfiltered(query: &Query) -> Option<&Select> {
-    if let SetExpr::Select(select) = query.body.as_ref()
-        && query.with.is_none()
-        && query.limit_clause.is_none()
-        && query.fetch.is_none()
-        && query.pipe_operators.is_empty()
-        && !matches!(select.distinct, Some(Distinct::On(_)))
+/// The expression yielding the rows of `select`, when it projects it alone,
+/// selects every column of one call or one column of one call, and filters
+/// nothing.
+#[must_use]
+pub fn select_members(select: &Select) -> Option<Cow<'_, Expr>> {
+    if !filters_nothing(select) {
+        return None;
+    }
+    match sole_item(select) {
+        Some(value) => value_members(value),
+        None => sole_call(select).or_else(|| sole_column(select)).map(Cow::Owned),
+    }
+}
+
+/// Whether `query` limits none of the rows its body yields.
+#[must_use]
+pub fn limits_nothing(query: &Query) -> bool {
+    query.limit_clause.is_none() && query.fetch.is_none() && query.pipe_operators.is_empty()
+}
+
+/// Whether `select` filters and draws on nothing and keeps every distinct
+/// row, so it yields every row its `FROM` list does.
+#[must_use]
+pub fn filters_nothing(select: &Select) -> bool {
+    !matches!(select.distinct, Some(Distinct::On(_)))
         && select.top.is_none()
         && select.prewhere.is_none()
         && select.selection.is_none()
         && select.connect_by.is_empty()
         && select.having.is_none()
         && select.qualify.is_none()
-    {
-        Some(select)
-    } else {
-        None
+}
+
+/// The `SELECT` of `query`, when it declares no `WITH`, limits nothing and
+/// filters nothing.
+fn unfiltered(query: &Query) -> Option<&Select> {
+    match query.body.as_ref() {
+        SetExpr::Select(select)
+            if query.with.is_none() && limits_nothing(query) && filters_nothing(select) =>
+        {
+            Some(select)
+        }
+        _ => None,
     }
 }
 
-/// The one expression `query` projects, when it reads, filters and limits
-/// nothing, so it yields that value in one row.
-fn sole_item(query: &Query) -> Option<&Expr> {
-    let select = unfiltered(query)?;
+/// The one expression `select` projects, when it reads nothing, so it
+/// yields that value in one row.
+fn sole_item(select: &Select) -> Option<&Expr> {
     if let [SelectItem::UnnamedExpr(value) | SelectItem::ExprWithAlias { expr: value, .. }] =
         select.projection.as_slice()
         && select.from.is_empty()
@@ -520,48 +1687,80 @@ fn sole_item(query: &Query) -> Option<&Expr> {
     }
 }
 
-/// The call `query` selects every column of, written as an expression, when
-/// the query reads that call alone, without ordinality, and filters and
-/// limits nothing, so it yields every row of the call.
-fn sole_call(query: &Query) -> Option<Expr> {
-    let select = unfiltered(query)?;
+/// The call `select` selects every column of, written as an expression, when
+/// it reads that call alone, without ordinality, so it yields every row of
+/// the call.
+fn sole_call(select: &Select) -> Option<Expr> {
     let [SelectItem::Wildcard(options)] = select.projection.as_slice() else {
         return None;
     };
     if *options != WildcardAdditionalOptions::default() {
         return None;
     }
-    sole_relation_call(select).map(|(call, _)| call)
+    sole_relation_call(select).map(|(call, _)| Expr::Function(call))
 }
 
-/// The column of one call `query` projects, written `(call).column`, when
-/// the query reads that call alone under an alias renaming no column, names
-/// the column through the alias, and filters and limits nothing, so it
-/// yields every value of the column. The call reads no column or parameter,
-/// which could stand for another row's value.
-fn sole_column(query: &Query) -> Option<Expr> {
-    let select = unfiltered(query)?;
-    let [
-        SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts))
-        | SelectItem::ExprWithAlias { expr: Expr::CompoundIdentifier(parts), .. },
-    ] = select.projection.as_slice()
-    else {
+/// The column of one call `select` projects, written `(call).column`, when
+/// it reads that call alone under an alias renaming no column and names the
+/// column through the alias, so it yields every value of the column.
+fn sole_column(select: &Select) -> Option<Expr> {
+    let (call, alias, columns) = aliased_columns(select)?;
+    let [column] = columns.as_slice() else {
         return None;
     };
-    let [relation, column] = parts.as_slice() else {
+    alias.columns.is_empty().then(|| column_of(Expr::Function(call), column))
+}
+
+/// The row of the columns of one call `select` projects, written
+/// `((call).column, ...)`, when it projects several, reads that call alone
+/// under an alias renaming no column, names each column through the alias
+/// and filters nothing. It yields those columns of every row of the call,
+/// the values of one row together.
+#[must_use]
+pub fn projected_row(select: &Select) -> Option<Expr> {
+    if !filters_nothing(select) {
         return None;
-    };
+    }
+    let (call, alias, columns) = aliased_columns(select)?;
+    if columns.len() < 2 || !alias.columns.is_empty() {
+        return None;
+    }
+    let call = Expr::Function(call);
+    Some(Expr::Tuple(columns.iter().map(|column| column_of(call.clone(), column)).collect()))
+}
+
+/// The call `select` reads alone, with its alias and the stored name of
+/// each column it projects through that alias, when it projects nothing
+/// else. The call reads no column or parameter, which could stand for
+/// another row's value.
+#[must_use]
+pub fn aliased_columns(select: &Select) -> Option<(Function, &TableAlias, Vec<String>)> {
+    let mut relations = Vec::with_capacity(select.projection.len());
+    let mut columns = Vec::with_capacity(select.projection.len());
+    for item in &select.projection {
+        let (SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts))
+        | SelectItem::ExprWithAlias { expr: Expr::CompoundIdentifier(parts), .. }) = item
+        else {
+            return None;
+        };
+        let [relation, column] = parts.as_slice() else {
+            return None;
+        };
+        relations.push(relation);
+        columns
+            .push(normalize_identifier(&column.value, column.quote_style.is_some()).into_owned());
+    }
     let (call, Some(alias)) = sole_relation_call(select)? else {
         return None;
     };
-    if !alias.columns.is_empty()
-        || normalize_identifier(&alias.name.value, alias.name.quote_style.is_some())
-            != normalize_identifier(&relation.value, relation.quote_style.is_some())
-        || reads_column_or_parameter(&call)
+    let exposed = normalize_identifier(&alias.name.value, alias.name.quote_style.is_some());
+    if relations.iter().any(|relation| {
+        normalize_identifier(&relation.value, relation.quote_style.is_some()) != exposed
+    }) || reads_column_or_parameter(&call)
     {
         return None;
     }
-    Some(column_of(call, &normalize_identifier(&column.value, column.quote_style.is_some())))
+    Some((call, alias, columns))
 }
 
 /// Projects a stored column name from a call's rows.
@@ -579,9 +1778,9 @@ pub fn column_of(call: Expr, column: &str) -> Expr {
     }
 }
 
-/// The call `select` reads alone, without ordinality, written as an
-/// expression, with the alias it reads the call under.
-fn sole_relation_call(select: &Select) -> Option<(Expr, Option<&TableAlias>)> {
+/// The call `select` reads alone, without ordinality, with the alias it
+/// reads the call under.
+fn sole_relation_call(select: &Select) -> Option<(Function, Option<&TableAlias>)> {
     let [from] = select.from.as_slice() else {
         return None;
     };
@@ -602,7 +1801,7 @@ fn sole_relation_call(select: &Select) -> Option<(Expr, Option<&TableAlias>)> {
         }
         _ => return None,
     };
-    let call = Expr::Function(Function {
+    let call = Function {
         name: name.clone(),
         uses_odbc_syntax: false,
         parameters: FunctionArguments::None,
@@ -616,14 +1815,14 @@ fn sole_relation_call(select: &Select) -> Option<(Expr, Option<&TableAlias>)> {
         over: None,
         within_group: Vec::new(),
         keep: None,
-    });
+    };
     Some((call, alias.as_ref()))
 }
 
 /// The expression yielding the elements of `array` as the operand of
 /// `= ANY`, when it reads no column.
 fn array_members(array: &Expr) -> Option<Cow<'_, Expr>> {
-    let array = unnest(array);
+    let array = through_kept_casts(array);
     if let Expr::Function(function) = array
         && function.name.to_string().eq_ignore_ascii_case("array")
         && let FunctionArguments::Subquery(query) = &function.args
@@ -653,19 +1852,43 @@ pub fn membership(condition: &Expr) -> Option<(&[Expr], Cow<'_, Expr>)> {
             Some((slice::from_ref(left.as_ref()), array_members(right)?))
         }
         Expr::In { expr, target: InTarget::Subquery(query), negated: false, .. } => {
-            let row = match unwrapped(expr) {
-                Expr::Tuple(values)
-                    if values.iter().all(|value| is_column(value) || !references_column(value)) =>
-                {
-                    values.as_slice()
-                }
-                _ if is_column(expr) => slice::from_ref(expr.as_ref()),
-                _ => return None,
-            };
-            Some((row, query_members(query)?))
+            subquery_membership(expr, query)
         }
         _ => None,
     }
+}
+
+/// The row `condition` keeps out of a set, written as `NOT` of a test
+/// [`membership`] reads or as `NOT IN (SELECT ...)`, and the expression
+/// yielding the members of the set.
+#[must_use]
+pub fn exclusion(condition: &Expr) -> Option<(&[Expr], Cow<'_, Expr>)> {
+    match unwrapped(condition) {
+        Expr::UnaryOp { op: UnaryOperator::Not, expr } => membership(expr),
+        Expr::In { expr, target: InTarget::Subquery(query), negated: true, .. } => {
+            subquery_membership(expr, query)
+        }
+        _ => None,
+    }
+}
+
+/// The row `expr` tests against the rows of `query` through `IN`, one
+/// column or a row value of columns and values reading none, and the
+/// expression yielding those rows.
+fn subquery_membership<'e>(
+    expr: &'e Expr,
+    query: &'e Query,
+) -> Option<(&'e [Expr], Cow<'e, Expr>)> {
+    let row = match unwrapped(expr) {
+        Expr::Tuple(values)
+            if values.iter().all(|value| is_column(value) || !references_column(value)) =>
+        {
+            values.as_slice()
+        }
+        _ if is_column(expr) => slice::from_ref(expr),
+        _ => return None,
+    };
+    Some((row, query_members(query)?))
 }
 
 /// Removes parentheses and casts without evaluating them.
@@ -726,6 +1949,96 @@ fn chain<'expression>(
         }
     }
     operands
+}
+
+/// The operand pairs the equality `conjunct` equates, one for `left =
+/// right` and one per field for a row-value equality `(l1, ..., ln) = (r1,
+/// ..., rn)`, which holds exactly when every pair of fields is equal.
+/// Empty for any other conjunct.
+fn equated(conjunct: &Expr) -> Vec<(&Expr, &Expr)> {
+    let mut pairs = Vec::new();
+    if let Expr::BinaryOp { left, op: BinaryOperator::Eq, right } = unnest(conjunct) {
+        fields(left, right, &mut pairs);
+    }
+    pairs
+}
+
+/// Appends the pairs of fields comparing `left` with `right` compares,
+/// through rows of rows.
+fn fields<'e>(left: &'e Expr, right: &'e Expr, pairs: &mut Vec<(&'e Expr, &'e Expr)>) {
+    match (unnest(left), unnest(right)) {
+        (Expr::Tuple(lefts), Expr::Tuple(rights)) if lefts.len() == rights.len() => {
+            for (left, right) in lefts.iter().zip(rights) {
+                fields(left, right, pairs);
+            }
+        }
+        _ => pairs.push((left, right)),
+    }
+}
+
+/// The stored name of the column `expression` names under parentheses, bare
+/// or qualified.
+fn stored_name(expression: &Expr) -> Option<Cow<'_, str>> {
+    let name = match unnest(expression) {
+        Expr::Identifier(name) => name,
+        Expr::CompoundIdentifier(parts) => parts.last()?,
+        _ => return None,
+    };
+    Some(normalize_identifier(&name.value, name.quote_style.is_some()))
+}
+
+/// The text of a string literal, in any quoting PostgreSQL accepts.
+fn string_value(value: &Value) -> Option<&str> {
+    match value {
+        Value::SingleQuotedString(text)
+        | Value::EscapedStringLiteral(text)
+        | Value::UnicodeStringLiteral(text)
+        | Value::NationalStringLiteral(text) => Some(text),
+        Value::DollarQuotedString(quoted) => Some(&quoted.value),
+        _ => None,
+    }
+}
+
+/// The arguments `call` passes, when it passes each positionally, with no
+/// `DISTINCT`, `ORDER BY` or other clause among them.
+fn listed_arguments(call: &Function) -> Option<Vec<&Expr>> {
+    let FunctionArguments::List(list) = &call.args else {
+        return None;
+    };
+    if list.duplicate_treatment.is_some() || !list.clauses.is_empty() {
+        return None;
+    }
+    list.args
+        .iter()
+        .map(|argument| {
+            match argument {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) => Some(value),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Whether each row the `FROM` and filters of `select` leave yields at
+/// most one row, with no grouping or `DISTINCT ON` choosing among them.
+fn plain(select: &Select) -> bool {
+    matches!(select.distinct, None | Some(Distinct::All | Distinct::Distinct))
+        && select.select_modifiers.is_none()
+        && select.top.is_none()
+        && select.exclude.is_none()
+        && select.into.is_none()
+        && select.lateral_views.is_empty()
+        && select.prewhere.is_none()
+        && select.connect_by.is_empty()
+        && matches!(&select.group_by, GroupByExpr::Expressions(grouped, modifiers) if grouped.is_empty() && modifiers.is_empty())
+        && select.cluster_by.is_empty()
+        && select.distribute_by.is_empty()
+        && select.sort_by.is_empty()
+        && select.having.is_none()
+        && select.named_window.is_empty()
+        && select.qualify.is_none()
+        && select.value_table_mode.is_none()
+        && select.flavor == SelectFlavor::Standard
 }
 
 /// Applies PostgreSQL folding to an identifier.

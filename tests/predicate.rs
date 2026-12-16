@@ -1,12 +1,18 @@
 //! Predicate implication over resolved column names.
 
+extern crate alloc;
+
+use alloc::borrow::Cow;
+use core::cell::RefCell;
+
 use sqlparser::{
-    ast::{Expr, Function},
+    ast::{DataType, Expr, Function, Ident, ObjectName, Query},
     dialect::PostgreSqlDialect,
     parser::Parser,
 };
 use sqlparser_expr_eval::predicate::{
-    Columns, Condition, ParameterValues, Term, clause_implies, membership, renamed,
+    Columns, Condition, KEPT, ParameterValues, StoredRelation, Term, clause_implies, every_row_of,
+    exclusion, keeps_existence, membership, query_members, renamed,
 };
 
 #[derive(Default)]
@@ -14,9 +20,30 @@ struct Names {
     parameters: Vec<ParameterValues>,
     strict: bool,
     contained: Vec<(Expr, Expr)>,
+    settled: Option<Expr>,
+    drawn: bool,
+    constrained: Option<Expr>,
+    beside: RefCell<Vec<Expr>>,
+    inlined: Option<(&'static str, Expr)>,
+}
+
+/// The stored tables a condition's subquery may read, `memberships` and
+/// `grants`, under the schema `public`.
+fn stored(name: &ObjectName) -> Option<StoredRelation> {
+    let columns: &[&str] = match name.to_string().as_str() {
+        "memberships" | "public.memberships" => &["user_id", "organization_id"],
+        "grants" | "public.grants" => &["id", "user_id"],
+        _ => return None,
+    };
+    let table = name.0.last()?.as_ident()?.value.clone();
+    Some(StoredRelation {
+        name: ObjectName::from(vec![Ident::new("public"), Ident::new(table)]),
+        columns: columns.iter().map(|column| (*column).to_owned()).collect(),
+    })
 }
 
 impl Columns for Names {
+    type Tested = String;
     type Error = &'static str;
 
     fn is_set_within(&self, narrower: &Expr, wider: &Expr) -> Result<bool, Self::Error> {
@@ -37,8 +64,50 @@ impl Columns for Names {
         }
     }
 
-    fn tests(&self, column: &Expr, tested: &str) -> bool {
-        self.tested(column).as_deref() == Some(tested)
+    fn tests(&self, column: &Expr, tested: &String) -> bool {
+        self.tested(column).as_ref() == Some(tested)
+    }
+
+    fn rename(&self, column: Cow<'_, str>) -> Option<String> {
+        (column != "unresolved").then(|| column.into_owned())
+    }
+
+    fn relation(&self, name: &ObjectName) -> Option<StoredRelation> {
+        stored(name)
+    }
+
+    fn inlined(&self, call: &Function) -> Option<Expr> {
+        let (name, value) = self.inlined.as_ref()?;
+        (call.name.to_string() == *name).then(|| value.clone())
+    }
+
+    fn settles(&self, clause: &Expr) -> Result<bool, Self::Error> {
+        Ok(self.settled.as_ref() == Some(clause))
+    }
+
+    fn is_enum(&self, data_type: &DataType) -> bool {
+        matches!(data_type, DataType::Custom(name, _) if name.to_string() == "kind")
+    }
+
+    fn constrained(
+        &self,
+        condition: &Expr,
+        beside: impl FnOnce() -> Vec<Expr>,
+    ) -> Result<bool, Self::Error> {
+        if self.constrained.as_ref() != Some(condition) {
+            return Ok(false);
+        }
+        *self.beside.borrow_mut() = beside();
+        Ok(true)
+    }
+
+    fn draws_implied(
+        &self,
+        _clause: &Expr,
+        _condition: &Condition<'_, String>,
+        _context: &[&Expr],
+    ) -> Result<bool, Self::Error> {
+        Ok(self.drawn)
     }
 
     fn parameter_values(&self, ordinal: usize) -> Option<&ParameterValues> {
@@ -52,6 +121,21 @@ impl Columns for Names {
 
 fn expression(source: &str) -> Expr {
     Parser::new(&PostgreSqlDialect {}).try_with_sql(source).unwrap().parse_expr().unwrap()
+}
+
+fn query(source: &str) -> Query {
+    *Parser::new(&PostgreSqlDialect {}).try_with_sql(source).unwrap().parse_query().unwrap()
+}
+
+/// Whether `clause` implies `condition` for [`Names::default`], with no
+/// context.
+fn implies(condition: &str, clause: &str) -> Result<bool, &'static str> {
+    implies_for(&Names::default(), condition, clause)
+}
+
+fn implies_for(names: &Names, condition: &str, clause: &str) -> Result<bool, &'static str> {
+    let condition = expression(condition);
+    clause_implies(names, &expression(clause), &Condition::new(names, &condition), &[])
 }
 
 #[test]
@@ -147,11 +231,418 @@ fn renaming_resolves_columns_and_parameters_without_capture() {
         }
     };
     for (source, expected) in [
-        ("item.id = (SELECT input)", Some(expression("\"key\" = $1"))),
-        ("item.id = (SELECT other.id)", None),
+        ("item.id = (SELECT input)", Some("\"key\" = $1")),
+        ("item.id = (SELECT other.id)", Some("\"key\" = \"key\"")),
+        (
+            "item.id IN (SELECT id FROM grants)",
+            Some("\"key\" IN (SELECT \"1.0\".\"id\" FROM public.grants AS \"1.0\")"),
+        ),
+        (
+            "item.id IN (SELECT g.id FROM grants g WHERE g.user_id = other.id)",
+            Some(
+                "\"key\" IN (SELECT \"1.0\".\"id\" FROM public.grants AS \"1.0\" \
+                 WHERE \"1.0\".\"user_id\" = \"0\".\"key\")",
+            ),
+        ),
+        ("item.id IN (SELECT id FROM unknown)", None),
+        ("item.id IN (SELECT user_id FROM grants, memberships)", None),
+        ("item.id IN (SELECT missing FROM grants)", None),
         ("unresolved = 1", None),
     ] {
-        assert_eq!(renamed(&expression(source), rename), expected);
+        assert_eq!(
+            renamed(&expression(source), rename, stored, |_| None, |_| None),
+            expected.map(expression),
+            "{source}"
+        );
+    }
+    let kept = format!("item.id IN (SELECT id FROM grants \"{KEPT}\")");
+    assert_eq!(renamed(&expression(&kept), rename, stored, |_| None, |_| None), None);
+}
+
+#[test]
+fn renaming_writes_a_with_item_read_whole_as_its_body() {
+    let body = query("SELECT * FROM memberships WHERE user_id = $1");
+    let item = |name: &ObjectName| (name.to_string() == "visible").then_some(&body);
+    let rename = |column: &Expr| {
+        match column.to_string().as_str() {
+            "$1" => Some(Term::Parameter(0)),
+            _ => Some(Term::Column(column.to_string())),
+        }
+    };
+    let direct = renamed(
+        &expression("EXISTS (SELECT * FROM memberships WHERE user_id = $1)"),
+        rename,
+        stored,
+        |_| None,
+        |_| None,
+    );
+    assert!(direct.is_some());
+    assert_eq!(
+        renamed(&expression("EXISTS (SELECT * FROM visible)"), rename, stored, item, |_| None),
+        direct
+    );
+    let shadowed =
+        expression("EXISTS (WITH visible AS (SELECT 1) SELECT * FROM (SELECT * FROM visible) v)");
+    assert_eq!(
+        renamed(&shadowed, rename, stored, item, |_| None),
+        renamed(&shadowed, rename, stored, |_| None, |_| None)
+    );
+}
+
+#[test]
+fn setting_reads_with_or_without_missing_ok_compare_alike_where_null_rejects_the_row() {
+    for (condition, clause, expected) in [
+        (
+            "owner = current_setting('app.user_id')",
+            "resource.owner = current_setting('app.user_id', true)",
+            true,
+        ),
+        (
+            "owner = current_setting('app.user_id', false)",
+            "owner = current_setting('app.user_id', true)",
+            true,
+        ),
+        (
+            "owner = pg_catalog.current_setting('app.user_id')",
+            "owner = pg_catalog.current_setting('app.user_id', true)",
+            true,
+        ),
+        (
+            "owner = current_setting('app.user_id', true)",
+            "owner = current_setting('app.user_id')",
+            true,
+        ),
+        (
+            "(owner, 1) = (current_setting('app.user_id'), 1)",
+            "(owner, 1) = (current_setting('app.user_id', true), 1)",
+            true,
+        ),
+        (
+            "COALESCE(current_setting('app.user_id'), 'anonymous') = owner",
+            "COALESCE(current_setting('app.user_id', true), 'anonymous') = resource.owner",
+            false,
+        ),
+        (
+            "NOT EXISTS (SELECT 1 FROM grants g WHERE g.user_id = current_setting('app.user_id'))",
+            "NOT EXISTS (SELECT 1 FROM grants g \
+             WHERE g.user_id = current_setting('app.user_id', true))",
+            false,
+        ),
+        (
+            "owner NOT IN (SELECT g.user_id FROM grants g \
+             WHERE g.user_id = current_setting('app.user_id'))",
+            "owner NOT IN (SELECT g.user_id FROM grants g \
+             WHERE g.user_id = current_setting('app.user_id', true))",
+            false,
+        ),
+        (
+            "owner IS NOT DISTINCT FROM current_setting('app.user_id')",
+            "owner IS NOT DISTINCT FROM current_setting('app.user_id', true)",
+            false,
+        ),
+        (
+            "owner = current_setting('app.other')",
+            "owner = current_setting('app.user_id', true)",
+            false,
+        ),
+    ] {
+        assert_eq!(implies(condition, clause), Ok(expected), "{condition} / {clause}");
+    }
+}
+
+#[test]
+fn comparisons_with_a_boolean_read_as_the_operand_or_its_negation() {
+    for (condition, clause, expected) in [
+        ("archived = false", "NOT archived", true),
+        ("NOT archived", "archived = false", true),
+        ("archived = true", "archived", true),
+        ("archived", "true = archived", true),
+        ("archived <> false", "archived", true),
+        ("archived <> true", "NOT archived", true),
+        ("archived = true", "NOT archived", false),
+        ("archived IS NOT FALSE", "archived", false),
+    ] {
+        assert_eq!(implies(condition, clause), Ok(expected), "{condition} / {clause}");
+    }
+}
+
+#[test]
+fn enum_labels_cast_to_their_type_compare_as_the_bare_label() {
+    for (condition, clause, expected) in [
+        ("kind = 'note'::kind", "kind = 'note'", true),
+        ("kind = 'note'", "kind = 'note'::kind", true),
+        ("kind = ('note'::kind)", "kind = 'note'", true),
+        ("kind = 'note'::mood", "kind = 'note'", false),
+        ("kind = 'note'::kind", "kind = 'other'", false),
+        (
+            "(id, 'note'::kind) IN (SELECT * FROM allowed())",
+            "(id, 'note') IN (SELECT * FROM allowed())",
+            true,
+        ),
+    ] {
+        assert_eq!(implies(condition, clause), Ok(expected), "{condition} / {clause}");
+    }
+}
+
+#[test]
+fn a_limit_keeps_existence_when_its_count_folds_positive_or_null() {
+    for (limit, expected) in [
+        ("", true),
+        (" LIMIT 1", true),
+        (" LIMIT 1 + 1", true),
+        (" LIMIT '3'", true),
+        (" LIMIT 1.5", true),
+        (" LIMIT NULL", true),
+        (" LIMIT ALL", true),
+        (" LIMIT 0", false),
+        (" LIMIT 0.4", false),
+        (" LIMIT -1", false),
+        (" LIMIT 1 OFFSET 1", false),
+        (" LIMIT $1", false),
+        (" LIMIT 'many'", false),
+        (" LIMIT 9223372036854775808", false),
+    ] {
+        let source = format!("SELECT 1 FROM grants{limit}");
+        assert_eq!(keeps_existence(&query(&source)), expected, "{source}");
+    }
+}
+
+#[test]
+fn a_subquery_confines_when_every_row_it_finds_is_one_the_conditions_finds() {
+    for (condition, clause, expected) in [
+        (
+            "EXISTS (SELECT 1 FROM memberships m WHERE m.organization_id = \
+             resources.organization_id AND m.user_id = current_setting('app.user_id', true))",
+            "EXISTS (SELECT 1 FROM memberships m WHERE current_setting('app.user_id', true) = \
+             m.user_id AND resource.organization_id = m.organization_id)",
+            true,
+        ),
+        (
+            "EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = 'x')",
+            "EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = 'x' LIMIT 1)",
+            true,
+        ),
+        (
+            "EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = 'x')",
+            "EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = 'x' LIMIT 0)",
+            false,
+        ),
+        (
+            "EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = 'x')",
+            "EXISTS (SELECT m.user_id FROM memberships AS m JOIN grants g \
+             ON g.user_id = m.user_id WHERE 'x' = m.user_id)",
+            true,
+        ),
+        (
+            "EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = 'x' \
+             AND m.organization_id = resources.organization_id)",
+            "EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = 'x')",
+            false,
+        ),
+        (
+            "EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = 'x')",
+            "EXISTS (SELECT 1 FROM grants m WHERE m.user_id = 'x')",
+            false,
+        ),
+        (
+            "organization_id IN (SELECT m.organization_id FROM memberships m \
+             WHERE m.user_id = 'x')",
+            "organization_id IN (SELECT n.organization_id FROM memberships n \
+             WHERE 'x' = n.user_id AND n.organization_id IS NOT NULL)",
+            true,
+        ),
+        (
+            "organization_id IN (SELECT m.organization_id FROM memberships m \
+             WHERE m.user_id = 'x')",
+            "organization_id IN (SELECT m.user_id FROM memberships m WHERE m.user_id = 'x')",
+            false,
+        ),
+        (
+            "EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = 'x')",
+            "NOT EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = 'x')",
+            false,
+        ),
+        (
+            "EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = 'x')",
+            "EXISTS (SELECT count(*) FROM memberships m WHERE m.user_id = 'x')",
+            false,
+        ),
+        (
+            "EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = 'x')",
+            "EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = 'x' HAVING true)",
+            false,
+        ),
+    ] {
+        assert_eq!(implies(condition, clause), Ok(expected), "{condition} / {clause}");
+    }
+}
+
+#[test]
+fn a_subquery_reading_a_table_twice_is_met_by_one_read_of_it() {
+    let once = "EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = 'x' \
+                AND m.organization_id = resources.organization_id)";
+    let twice = "EXISTS (SELECT 1 FROM memberships a, memberships b WHERE a.user_id = 'x' \
+                 AND b.organization_id = resources.organization_id)";
+    assert_eq!(implies(twice, once), Ok(true));
+    assert_eq!(implies(once, twice), Ok(false));
+}
+
+#[test]
+fn containment_gives_up_beyond_256_maps() {
+    let clause = "EXISTS (SELECT 1 FROM memberships a, memberships b WHERE a.user_id = 'x')";
+    for (reads, expected) in [(8, true), (9, false)] {
+        let relations =
+            (0..reads).map(|index| format!("memberships c{index}")).collect::<Vec<_>>().join(", ");
+        let condition = format!("EXISTS (SELECT 1 FROM {relations} WHERE c0.user_id = 'x')");
+        assert_eq!(implies(&condition, clause), Ok(expected), "{reads}");
+    }
+}
+
+#[test]
+fn lists_and_arrays_of_values_read_as_one_equality_per_value() {
+    for (condition, clause, expected) in [
+        ("id = 1 OR id = 2", "id = ANY (ARRAY[1, 2])", true),
+        ("id = 1 OR id = 2", "id = ANY (ARRAY[1, 3])", false),
+        ("id IN (1, 2)", "id = 2", true),
+        ("id = ANY (ARRAY[1, 2])", "id = 1", true),
+        ("id IN (1, 2)", "id = 3", false),
+        ("id IN (1, 2)", "id IN (2, 1)", true),
+    ] {
+        assert_eq!(implies(condition, clause), Ok(expected), "{condition} / {clause}");
+    }
+}
+
+#[test]
+fn a_cast_keeping_its_constant_value_is_read_through_and_one_changing_it_is_kept() {
+    let listed = "role = ANY ((ARRAY['a'::character varying, 'b'::character varying])::text[])";
+    for (condition, clause, expected) in [
+        (listed, "role = 'a'", true),
+        (listed, "role IN ('a')", true),
+        (listed, "role IN ('b', 'a')", true),
+        (listed, "role = 'c'", false),
+        (listed, "role IN ('a', 'c')", false),
+        ("id = 1.5", "id = 1.5::int", false),
+        ("id = 1.5::int", "id = 1.5", false),
+        ("id = 1", "id = 1::bigint", true),
+    ] {
+        assert_eq!(implies(condition, clause), Ok(expected), "{condition} / {clause}");
+    }
+    for (source, members) in [
+        ("id = ANY ((ARRAY(SELECT allowed()))::text[])", "(ARRAY(SELECT allowed()))::text[]"),
+        ("id = (SELECT allowed())::int", "(SELECT allowed())::int"),
+        ("id = 1.5::int", "1.5::int"),
+        ("id = 'a'::character varying", "'a'"),
+    ] {
+        let source = expression(source);
+        assert_eq!(membership(&source).unwrap().1.as_ref(), &expression(members), "{source}");
+    }
+}
+
+#[test]
+fn a_policy_call_is_compared_as_the_value_it_inlines_to() {
+    let names = Names {
+        inlined: Some(("auth.uid", expression("current_setting('app.user_id', true)"))),
+        ..Names::default()
+    };
+    assert_eq!(
+        implies_for(&names, "owner = auth.uid()", "owner = current_setting('app.user_id', true)"),
+        Ok(true)
+    );
+    assert_eq!(
+        implies("owner = auth.uid()", "owner = current_setting('app.user_id', true)"),
+        Ok(false)
+    );
+}
+
+#[test]
+fn settled_drawn_and_constrained_clauses_answer_through_the_hooks() {
+    let names = Names { settled: Some(expression("trusted")), ..Names::default() };
+    assert_eq!(implies_for(&names, "id = 1", "trusted"), Ok(true));
+    assert_eq!(implies_for(&names, "id = 1", "untrusted"), Ok(false));
+    let names = Names { drawn: true, ..Names::default() };
+    assert_eq!(implies_for(&names, "id = 1", "id = 2"), Ok(true));
+    let names = Names { constrained: Some(expression("\"total\" > 0")), ..Names::default() };
+    let condition = expression("total > 0");
+    let clause = expression("item.amount = 2");
+    let context = expression("item.tax = 1");
+    assert_eq!(
+        clause_implies(&names, &clause, &Condition::new(&names, &condition), &[&context]),
+        Ok(true)
+    );
+    assert_eq!(
+        *names.beside.borrow(),
+        vec![expression("\"amount\" = 2"), expression("\"tax\" = 1")]
+    );
+    assert_eq!(implies_for(&names, "1 > 0", "id = 2"), Ok(false));
+}
+
+#[test]
+fn boolean_parameters_take_true_and_false_in_turn() {
+    for (contained, expected) in
+        [(&["allowed(true)", "allowed(false)"][..], true), (&["allowed(true)"], false)]
+    {
+        let names = Names {
+            parameters: vec![ParameterValues {
+                literals: vec![expression("true"), expression("false")],
+                null: false,
+            }],
+            contained: contained
+                .iter()
+                .map(|source| (expression(source), expression("allowed()")))
+                .collect(),
+            ..Names::default()
+        };
+        assert_eq!(
+            implies_for(&names, "id IN (SELECT allowed())", "id IN (SELECT allowed($1))"),
+            Ok(expected)
+        );
+    }
+}
+
+#[test]
+fn a_row_value_equality_or_a_cast_literal_pins_a_column_of_the_tested_row() {
+    for (context, expected) in [
+        ("(kind, owner) = ('note', 'x')", true),
+        ("kind = 'note'::text", true),
+        ("(kind, owner) = ('other', 'x')", false),
+    ] {
+        let names = Names::default();
+        let condition = expression("(id, 'note') IN (SELECT * FROM allowed())");
+        let clause = expression("(id, kind) IN (SELECT * FROM allowed())");
+        let context = expression(context);
+        assert_eq!(
+            clause_implies(&names, &clause, &Condition::new(&names, &condition), &[&context]),
+            Ok(expected),
+            "{context}"
+        );
+    }
+}
+
+#[test]
+fn exclusions_rows_of_columns_and_whole_relations_are_read() {
+    for source in ["NOT id IN (SELECT allowed())", "id NOT IN (SELECT allowed())"] {
+        let source = expression(source);
+        assert_eq!(exclusion(&source).unwrap().1.as_ref(), &expression("allowed()"));
+    }
+    assert!(exclusion(&expression("id IN (SELECT allowed())")).is_none());
+    let rows = query("SELECT s.id, s.kind FROM allowed() s");
+    assert_eq!(
+        query_members(&rows).unwrap().as_ref(),
+        &expression("((allowed()).id, (allowed()).kind)")
+    );
+    assert_eq!(
+        every_row_of(&query("SELECT * FROM grants")).map(ToString::to_string),
+        Some("grants".into())
+    );
+    for source in [
+        "SELECT * FROM grants WHERE true",
+        "SELECT DISTINCT * FROM grants",
+        "SELECT * FROM grants ORDER BY id",
+        "SELECT id FROM grants",
+        "SELECT * FROM grants, memberships",
+        "SELECT * FROM grants LIMIT 1",
+    ] {
+        assert!(every_row_of(&query(source)).is_none(), "{source}");
     }
 }
 
@@ -178,11 +669,11 @@ fn finite_parameters_require_every_combination_and_null_case() {
         let names = Names {
             parameters: vec![
                 ParameterValues {
-                    labels: vec![expression("'reader'"), expression("'writer'")],
+                    literals: vec![expression("'reader'"), expression("'writer'")],
                     null: nullable,
                 },
                 ParameterValues {
-                    labels: vec![expression("'first'"), expression("'second'")],
+                    literals: vec![expression("'first'"), expression("'second'")],
                     null: false,
                 },
             ],
@@ -196,6 +687,7 @@ fn finite_parameters_require_every_combination_and_null_case() {
             .into_iter()
             .map(|source| (expression(source), expression("allowed()")))
             .collect(),
+            ..Names::default()
         };
         let target = expression("id IN (SELECT allowed())");
         assert_eq!(
@@ -210,11 +702,12 @@ fn finite_parameters_require_every_combination_and_null_case() {
     }
     let names = Names {
         parameters: vec![ParameterValues {
-            labels: vec![expression("'reader'"), expression("'guest'")],
+            literals: vec![expression("'reader'"), expression("'guest'")],
             null: false,
         }],
         strict: true,
         contained: vec![(expression("allowed('reader')"), expression("allowed()"))],
+        ..Names::default()
     };
     let target = expression("id IN (SELECT allowed())");
     for source in ["id IN (SELECT allowed($1))", "id IN (SELECT allowed($2))"] {
@@ -224,7 +717,7 @@ fn finite_parameters_require_every_combination_and_null_case() {
         );
     }
     let names = Names {
-        parameters: vec![ParameterValues { labels: vec![expression("1")], null: true }],
+        parameters: vec![ParameterValues { literals: vec![expression("1")], null: true }],
         ..Names::default()
     };
     let target = expression("id = 1");
@@ -341,7 +834,7 @@ fn unresolved_columns_and_unrelated_facts_supply_no_witness() {
 #[test]
 fn set_resolution_errors_survive_parameter_expansion() {
     let names = Names {
-        parameters: vec![ParameterValues { labels: vec![expression("1")], null: false }],
+        parameters: vec![ParameterValues { literals: vec![expression("1")], null: false }],
         ..Names::default()
     };
     let target = expression("id IN (SELECT allowed())");
