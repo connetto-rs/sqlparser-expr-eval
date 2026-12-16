@@ -128,7 +128,8 @@ impl<'expression, Reference: Clone + Ord, Handle: Clone + Ord + Debug>
             return Ok(None);
         }
         let terms = fold::record_chain(&mut state, [left, right], and)?;
-        let volatility = state.volatility.max(super::effects::node(state.context, root)?);
+        let volatility =
+            state.volatility.max(super::effects::node(dialect, options, state.context, root)?);
         let facts = facts.finish_occurrences(expression);
         let mut readings = Self::new(&terms, and, guarantees, &facts, settings);
         readings.cache = cache;

@@ -11,11 +11,19 @@ use crate::{
     syntax,
 };
 
-pub(super) fn node<C: Context>(context: &mut C, expression: &Expr) -> Result<Volatility, C::Error> {
+pub(super) fn node<D: EvalDialect, C: Context>(
+    dialect: &D,
+    options: &D::Options,
+    context: &mut C,
+    expression: &Expr,
+) -> Result<Volatility, C::Error> {
     if syntax::is_reference(expression) {
         return Ok(Volatility::Volatile);
     }
     match expression {
+        Expr::Function(_) if support::row_fields(dialect, options, expression).is_some() => {
+            Ok(Volatility::Immutable)
+        }
         Expr::Interval(interval) if !matches!(interval.value.as_ref(), Expr::Value(_)) => {
             Ok(Volatility::Volatile)
         }
@@ -54,7 +62,9 @@ pub(super) fn node<C: Context>(context: &mut C, expression: &Expr) -> Result<Vol
     }
 }
 
-pub(super) fn skipped<C: Context>(
+pub(super) fn skipped<D: EvalDialect, C: Context>(
+    dialect: &D,
+    options: &D::Options,
     context: &mut C,
     expression: &Expr,
     depth: u32,
@@ -72,7 +82,7 @@ pub(super) fn skipped<C: Context>(
         if context.has_catalog() && matches!(expression, Expr::Cast { .. }) {
             return Ok(Volatility::Volatile);
         }
-        result = result.max(node(context, expression)?);
+        result = result.max(node(dialect, options, context, expression)?);
         if result == Volatility::Volatile {
             return Ok(result);
         }
@@ -122,8 +132,9 @@ impl<'expression> Extend<&'expression Expr> for DepthChildren<'_, 'expression> {
 
 /// The most volatile function evaluating `expression` may run, through a
 /// call, an operator, a written cast or a conversion the catalog inserts,
-/// its nested queries included. A column reference runs none, and a written
-/// cast whose operand's type does not resolve counts as `Volatile`.
+/// its nested queries included. A column reference or a row constructor runs
+/// none, and a written cast whose operand's type does not resolve counts as
+/// `Volatile`.
 ///
 /// # Errors
 ///
@@ -174,6 +185,9 @@ fn runs<D: EvalDialect, C: Context>(
     node: &Expr,
 ) -> Result<Volatility, C::Error> {
     match node {
+        Expr::Function(_) if support::row_fields(dialect, options, node).is_some() => {
+            Ok(Volatility::Immutable)
+        }
         Expr::Cast { expr, data_type, .. } if context.has_catalog() => {
             if let Some(volatility) =
                 super::pushed_cast_volatility(node, expr, data_type, dialect, options, context)?
@@ -230,7 +244,7 @@ fn callee_volatility<C: Context>(context: &mut C, call: &Function) -> Result<Vol
 
 #[cfg(test)]
 mod tests {
-    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
 
     use super::*;
     use crate::{
@@ -244,6 +258,24 @@ mod tests {
             &PostgreSqlDialect {},
             &PostgreSqlOptions::default(),
             context,
+        )
+    }
+
+    fn postgres_node(context: &mut Catalog, expression: &str) -> Result<Volatility, &'static str> {
+        node(&PostgreSqlDialect {}, &PostgreSqlOptions::default(), context, &parse(expression))
+    }
+
+    fn postgres_skipped(
+        context: &mut Catalog,
+        expression: &str,
+        depth: u32,
+    ) -> Result<Volatility, &'static str> {
+        skipped(
+            &PostgreSqlDialect {},
+            &PostgreSqlOptions::default(),
+            context,
+            &parse(expression),
+            depth,
         )
     }
 
@@ -323,6 +355,35 @@ mod tests {
         assert_eq!(functions(&mut context, "ARRAY['1']::INTEGER[]"), Ok(Volatility::Volatile));
     }
 
+    /// A `ROW(...)` call PostgreSQL reads as a row constructor runs no
+    /// function, so only its fields and the comparisons over it count.
+    #[test]
+    fn a_row_constructor_call_runs_no_function() {
+        let stable = OperatorCoercions { operator: 3, left: None, right: None };
+        let mut context = Catalog { row: Some(vec![Some(stable); 2]), ..Catalog::default() };
+        assert_eq!(functions(&mut context, "ROW(1)"), Ok(Volatility::Immutable));
+        assert_eq!(functions(&mut context, "ROW(1, 2) <> ROW(3, 4)"), Ok(Volatility::Stable));
+        assert_eq!(functions(&mut context, "ROW(random())"), Ok(Volatility::Volatile));
+        assert_eq!(postgres_node(&mut context, "ROW(1)"), Ok(Volatility::Immutable));
+        assert_eq!(postgres_skipped(&mut context, "ROW(random())", 0), Ok(Volatility::Volatile));
+        context.legacy = true;
+        assert_eq!(functions(&mut context, "ROW(1)"), Ok(Volatility::Immutable));
+        assert_eq!(postgres_node(&mut context, "ROW(1)"), Ok(Volatility::Immutable));
+    }
+
+    /// A dialect that does not read `ROW(...)` as a row resolves it as a
+    /// call.
+    #[test]
+    fn a_row_call_outside_postgres_resolves_as_a_call() {
+        let mut context = Catalog::default();
+        let call = parse("ROW(1)");
+        assert_eq!(
+            function_volatility(&call, &SQLiteDialect {}, &(), &mut context),
+            Ok(Volatility::Volatile)
+        );
+        assert_eq!(node(&SQLiteDialect {}, &(), &mut context, &call), Ok(Volatility::Volatile));
+    }
+
     #[test]
     fn unsupported_and_set_returning_nodes_are_volatile() {
         let mut context = Catalog {
@@ -330,14 +391,11 @@ mod tests {
             callees: vec![callee(Volatility::Immutable, true)],
             ..Catalog::default()
         };
-        assert_eq!(node(&mut context, &parse("custom(1)")).expect("catalog"), Volatility::Volatile);
+        assert_eq!(postgres_node(&mut context, "custom(1)"), Ok(Volatility::Volatile));
+        assert_eq!(postgres_node(&mut context, "EXISTS(SELECT 1)"), Ok(Volatility::Volatile));
         assert_eq!(
-            node(&mut context, &parse("EXISTS(SELECT 1)")).expect("catalog"),
-            Volatility::Volatile
-        );
-        assert_eq!(
-            skipped(&mut context, &parse("custom(DISTINCT 1)"), 0).expect("catalog"),
-            Volatility::Volatile
+            postgres_skipped(&mut context, "custom(DISTINCT 1)", 0),
+            Ok(Volatility::Volatile)
         );
     }
 
@@ -353,23 +411,23 @@ mod tests {
             "1 = ALL(ARRAY[custom(2)])",
         ] {
             assert_eq!(
-                skipped(&mut context, &parse(expression), 0).expect("catalog"),
-                Volatility::Volatile,
+                postgres_skipped(&mut context, expression, 0),
+                Ok(Volatility::Volatile),
                 "{expression}"
             );
         }
         assert_eq!(
-            skipped(&mut context, &parse("INTERVAL '1 day'"), 0).expect("catalog"),
-            Volatility::Immutable
+            postgres_skipped(&mut context, "INTERVAL '1 day'", 0),
+            Ok(Volatility::Immutable)
         );
         assert_eq!(
-            skipped(&mut context, &parse("TRUE"), super::super::DEPTH_LIMIT).expect("catalog"),
-            Volatility::Volatile
+            postgres_skipped(&mut context, "TRUE", super::super::DEPTH_LIMIT),
+            Ok(Volatility::Volatile)
         );
         context.legacy = false;
         assert_eq!(
-            skipped(&mut context, &parse("CAST(1 AS INTEGER)"), 0).expect("catalog"),
-            Volatility::Volatile
+            postgres_skipped(&mut context, "CAST(1 AS INTEGER)", 0),
+            Ok(Volatility::Volatile)
         );
     }
 }

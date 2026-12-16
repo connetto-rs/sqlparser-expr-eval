@@ -1301,6 +1301,8 @@ pub(super) fn folded_chain<D: EvalDialect, C: Context>(
         for (term, visited) in &flat {
             if !visited {
                 state.volatility = state.volatility.max(super::effects::skipped(
+                    state.dialect,
+                    state.options,
                     state.context,
                     term,
                     state.depth,

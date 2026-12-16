@@ -392,7 +392,13 @@ fn read_expression<D: EvalDialect, C: Context>(
     let answer = state.context.expression(expression)?;
     let mut evaluation = if let Some(answer) = answer {
         if state.facts.is_some() {
-            state.volatility = effects::skipped(state.context, expression, state.depth)?;
+            state.volatility = effects::skipped(
+                state.dialect,
+                state.options,
+                state.context,
+                expression,
+                state.depth,
+            )?;
         }
         answer
     } else {
@@ -402,7 +408,12 @@ fn read_expression<D: EvalDialect, C: Context>(
         let evaluation = evaluate_node(state, expression)?;
         state.depth -= 1;
         if state.facts.is_some() {
-            state.volatility = state.volatility.max(effects::node(state.context, expression)?);
+            state.volatility = state.volatility.max(effects::node(
+                state.dialect,
+                state.options,
+                state.context,
+                expression,
+            )?);
         }
         evaluation
     };
