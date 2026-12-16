@@ -7,12 +7,13 @@ use core::cell::RefCell;
 
 use sqlparser::{
     ast::{DataType, Expr, Function, Ident, ObjectName, Query},
-    dialect::PostgreSqlDialect,
+    dialect::{PostgreSqlDialect, SnowflakeDialect},
     parser::Parser,
 };
 use sqlparser_expr_eval::predicate::{
-    Columns, Condition, KEPT, ParameterValues, StoredRelation, Term, clause_implies, every_row_of,
-    exclusion, keeps_existence, membership, query_members, renamed,
+    Columns, Condition, KEPT, ParameterValues, StoredRelation, Term, clause_implies,
+    erroring_setting, every_row_of, exclusion, keeps_existence, membership, query_members, renamed,
+    witnessed,
 };
 
 #[derive(Default)]
@@ -245,6 +246,10 @@ fn renaming_resolves_columns_and_parameters_without_capture() {
             ),
         ),
         ("item.id IN (SELECT id FROM unknown)", None),
+        ("item.id IN (SELECT other.id FROM unknown)", None),
+        ("item.id IN (SELECT input FROM unknown)", Some("\"key\" IN (SELECT $1 FROM unknown)")),
+        ("item.id IN (SELECT public.grants.id FROM grants)", None),
+        ("item.id IN (SELECT id FROM grants UNION SELECT id FROM grants)", None),
         ("item.id IN (SELECT user_id FROM grants, memberships)", None),
         ("item.id IN (SELECT missing FROM grants)", None),
         ("unresolved = 1", None),
@@ -261,11 +266,17 @@ fn renaming_resolves_columns_and_parameters_without_capture() {
 
 #[test]
 fn renaming_writes_a_with_item_read_whole_as_its_body() {
-    let body = query("SELECT * FROM memberships WHERE user_id = $1");
-    let item = |name: &ObjectName| (name.to_string() == "visible").then_some(&body);
+    let bodies = [
+        ("visible", query("SELECT * FROM memberships WHERE user_id = input")),
+        ("outer", query("SELECT * FROM memberships WHERE user_id = owner")),
+        ("foreign", query("SELECT * FROM unknown")),
+    ];
+    let item = |name: &ObjectName| {
+        bodies.iter().find(|(item, _)| name.to_string() == *item).map(|(_, body)| body)
+    };
     let rename = |column: &Expr| {
         match column.to_string().as_str() {
-            "$1" => Some(Term::Parameter(0)),
+            "input" => Some(Term::Parameter(0)),
             _ => Some(Term::Column(column.to_string())),
         }
     };
@@ -281,12 +292,18 @@ fn renaming_writes_a_with_item_read_whole_as_its_body() {
         renamed(&expression("EXISTS (SELECT * FROM visible)"), rename, stored, item, |_| None),
         direct
     );
-    let shadowed =
-        expression("EXISTS (WITH visible AS (SELECT 1) SELECT * FROM (SELECT * FROM visible) v)");
-    assert_eq!(
-        renamed(&shadowed, rename, stored, item, |_| None),
-        renamed(&shadowed, rename, stored, |_| None, |_| None)
-    );
+    for kept in [
+        "EXISTS (WITH visible AS (SELECT 1) SELECT * FROM (SELECT * FROM visible) v)",
+        "EXISTS (SELECT * FROM outer)",
+        "EXISTS (SELECT * FROM foreign)",
+    ] {
+        let kept = expression(kept);
+        assert_eq!(
+            renamed(&kept, rename, stored, item, |_| None),
+            renamed(&kept, rename, stored, |_| None, |_| None),
+            "{kept}"
+        );
+    }
 }
 
 #[test]
@@ -336,6 +353,26 @@ fn setting_reads_with_or_without_missing_ok_compare_alike_where_null_rejects_the
             false,
         ),
         (
+            "owner <> current_setting('app.user_id')",
+            "owner <> current_setting('app.user_id', true)",
+            true,
+        ),
+        (
+            "current_setting('app.role') IN ('admin', 'owner')",
+            "current_setting('app.role', true) IN ('admin', 'owner')",
+            true,
+        ),
+        (
+            "owner = current_setting(DISTINCT 'app.user_id')",
+            "owner = current_setting(DISTINCT 'app.user_id', true)",
+            false,
+        ),
+        (
+            "owner = current_setting(setting_name => 'app.user_id')",
+            "owner = current_setting(setting_name => 'app.user_id', missing_ok => true)",
+            false,
+        ),
+        (
             "owner IS NOT DISTINCT FROM current_setting('app.user_id')",
             "owner IS NOT DISTINCT FROM current_setting('app.user_id', true)",
             false,
@@ -373,6 +410,7 @@ fn enum_labels_cast_to_their_type_compare_as_the_bare_label() {
         ("kind = 'note'", "kind = 'note'::kind", true),
         ("kind = ('note'::kind)", "kind = 'note'", true),
         ("kind = 'note'::mood", "kind = 'note'", false),
+        ("kind = $$note$$::kind", "kind = $$note$$", true),
         ("kind = 'note'::kind", "kind = 'other'", false),
         (
             "(id, 'note'::kind) IN (SELECT * FROM allowed())",
@@ -478,6 +516,134 @@ fn a_subquery_confines_when_every_row_it_finds_is_one_the_conditions_finds() {
 }
 
 #[test]
+fn a_setting_read_passing_a_subquery_names_no_setting() {
+    let read = expression("current_setting('app.user_id')");
+    assert_eq!(erroring_setting(&read), Some(&expression("'app.user_id'")));
+    let passing_subquery = Parser::new(&SnowflakeDialect {})
+        .try_with_sql("current_setting(SELECT 'app.user_id')")
+        .unwrap()
+        .parse_expr()
+        .unwrap();
+    assert_eq!(erroring_setting(&passing_subquery), None);
+}
+
+#[test]
+fn containment_reads_joins_nested_subqueries_and_cast_columns() {
+    let once = "EXISTS (SELECT 1 FROM memberships a, memberships b WHERE a.user_id = 'x' \
+                AND b.organization_id = resources.organization_id)";
+    for (condition, clause, expected) in [
+        (
+            once,
+            "EXISTS (SELECT 1 FROM memberships a CROSS JOIN memberships b WHERE a.user_id = 'x' \
+             AND b.organization_id = resources.organization_id)",
+            true,
+        ),
+        (
+            once,
+            "EXISTS (SELECT 1 FROM memberships a LEFT JOIN memberships b ON true \
+             WHERE a.user_id = 'x' AND b.organization_id = resources.organization_id)",
+            false,
+        ),
+        (
+            "EXISTS (SELECT 1 FROM memberships m WHERE EXISTS \
+             (SELECT 1 FROM grants g WHERE g.id = 1 AND g.user_id = m.user_id))",
+            "EXISTS (SELECT 1 FROM memberships m WHERE EXISTS \
+             (SELECT 1 FROM grants g WHERE g.user_id = m.user_id AND g.id = 1))",
+            true,
+        ),
+        (
+            "EXISTS (SELECT 1 FROM memberships m WHERE m.user_id::text = 'x')",
+            "EXISTS (SELECT 1 FROM memberships m WHERE m.user_id::text IN ('x'))",
+            true,
+        ),
+        (
+            "organization_id IN (SELECT m.organization_id, m.user_id FROM memberships m)",
+            "organization_id IN (SELECT m.organization_id, m.user_id FROM memberships m)",
+            true,
+        ),
+        (
+            "organization_id IN (SELECT m.organization_id, m.user_id FROM memberships m)",
+            "organization_id IN (SELECT m.user_id, m.organization_id FROM memberships m)",
+            false,
+        ),
+    ] {
+        assert_eq!(implies(condition, clause), Ok(expected), "{condition} / {clause}");
+    }
+    assert!(witnessed(&query("SELECT 1 UNION SELECT 2")).is_none());
+}
+
+#[test]
+fn a_columns_answering_only_its_required_methods_proves_only_what_it_reads() {
+    struct Bare;
+
+    impl Columns for Bare {
+        type Tested = String;
+        type Error = ();
+
+        fn is_set_within(&self, narrower: &Expr, wider: &Expr) -> Result<bool, ()> {
+            Ok(narrower == wider)
+        }
+
+        fn tested(&self, column: &Expr) -> Option<String> {
+            Some(column.to_string())
+        }
+
+        fn tests(&self, column: &Expr, tested: &String) -> bool {
+            column.to_string() == *tested
+        }
+    }
+
+    struct Nullable(ParameterValues);
+
+    impl Columns for Nullable {
+        type Tested = String;
+        type Error = ();
+
+        fn is_set_within(&self, narrower: &Expr, wider: &Expr) -> Result<bool, ()> {
+            Ok(narrower == wider)
+        }
+
+        fn tested(&self, column: &Expr) -> Option<String> {
+            Some(column.to_string())
+        }
+
+        fn tests(&self, column: &Expr, tested: &String) -> bool {
+            column.to_string() == *tested
+        }
+
+        fn parameter_values(&self, _ordinal: usize) -> Option<&ParameterValues> {
+            Some(&self.0)
+        }
+    }
+
+    fn holds<C: Columns<Tested = String, Error = ()>>(
+        columns: &C,
+        condition: &str,
+        clause: &str,
+    ) -> bool {
+        let condition = expression(condition);
+        clause_implies(columns, &expression(clause), &Condition::new(columns, &condition), &[])
+            == Ok(true)
+    }
+
+    assert!(holds(&Bare, "id = 1", "id = 1"));
+    assert!(!holds(
+        &Bare,
+        "EXISTS (SELECT 1 FROM grants g WHERE g.user_id = 'x')",
+        "EXISTS (SELECT 1 FROM grants g WHERE g.user_id = 'x')"
+    ));
+    assert!(!holds(&Bare, "id IN (SELECT allowed(1))", "id IN (SELECT allowed($1))"));
+    assert!(!holds(&Bare, "kind = 'note'::kind", "kind = 'note'"));
+    for (null, expected) in [(false, true), (true, false)] {
+        let nullable = Nullable(ParameterValues { literals: vec![expression("1")], null });
+        assert_eq!(
+            holds(&nullable, "id IN (SELECT allowed(1))", "id IN (SELECT allowed($1))"),
+            expected
+        );
+    }
+}
+
+#[test]
 fn a_subquery_reading_a_table_twice_is_met_by_one_read_of_it() {
     let once = "EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = 'x' \
                 AND m.organization_id = resources.organization_id)";
@@ -507,6 +673,7 @@ fn lists_and_arrays_of_values_read_as_one_equality_per_value() {
         ("id = ANY (ARRAY[1, 2])", "id = 1", true),
         ("id IN (1, 2)", "id = 3", false),
         ("id IN (1, 2)", "id IN (2, 1)", true),
+        ("id = 1", "id = ANY (allowed())", false),
     ] {
         assert_eq!(implies(condition, clause), Ok(expected), "{condition} / {clause}");
     }
@@ -536,6 +703,7 @@ fn a_cast_keeping_its_constant_value_is_read_through_and_one_changing_it_is_kept
         let source = expression(source);
         assert_eq!(membership(&source).unwrap().1.as_ref(), &expression(members), "{source}");
     }
+    assert!(membership(&expression("id = other::text")).is_none());
 }
 
 #[test]
@@ -564,14 +732,21 @@ fn settled_drawn_and_constrained_clauses_answer_through_the_hooks() {
     let names = Names { constrained: Some(expression("\"total\" > 0")), ..Names::default() };
     let condition = expression("total > 0");
     let clause = expression("item.amount = 2");
-    let context = expression("item.tax = 1");
+    let context =
+        expression("item.tax = 1 AND EXISTS (SELECT 1 FROM grants g WHERE g.id = item.id)");
     assert_eq!(
         clause_implies(&names, &clause, &Condition::new(&names, &condition), &[&context]),
         Ok(true)
     );
     assert_eq!(
         *names.beside.borrow(),
-        vec![expression("\"amount\" = 2"), expression("\"tax\" = 1")]
+        vec![
+            expression("\"amount\" = 2"),
+            expression("\"tax\" = 1"),
+            expression(
+                "EXISTS (SELECT 1 FROM public.grants AS \"1.0\" WHERE \"1.0\".\"id\" = \"0\".\"id\")"
+            ),
+        ]
     );
     assert_eq!(implies_for(&names, "1 > 0", "id = 2"), Ok(false));
 }
@@ -640,6 +815,7 @@ fn exclusions_rows_of_columns_and_whole_relations_are_read() {
         "SELECT * FROM grants ORDER BY id",
         "SELECT id FROM grants",
         "SELECT * FROM grants, memberships",
+        "SELECT * FROM grants JOIN memberships ON true",
         "SELECT * FROM grants LIMIT 1",
     ] {
         assert!(every_row_of(&query(source)).is_none(), "{source}");
