@@ -5,7 +5,9 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser_expr_eval::{
     Collation, ComparisonOperator, Evaluation, Guarantees, PostgreSqlOptions, PreparedComparison,
     PreparedMembership, Quantifier, TextRules, Truth, Type, evaluate,
-    sql_values::postgres::{BuiltinType, PgBpchar, PgValue, PgValueRef},
+    sql_values::postgres::{
+        BuiltinType, IntervalTypmod, PgBpchar, PgInterval, PgTime, PgValue, PgValueRef,
+    },
     sqlstate::pg,
 };
 
@@ -230,6 +232,7 @@ fn a_prepared_comparison_says_whether_it_decides_every_pair() {
     let builtin = |ty| (Type::Builtin(ty), TextRules::DEFAULT);
     let text = |rules| (Type::Builtin(BuiltinType::Text), rules);
     let texts = |rules| (Type::Builtin(BuiltinType::TextArray), rules);
+    let name = (Type::Builtin(BuiltinType::Name), TextRules::C);
     let case_insensitive = TextRules { identity_equality: false, ..named(7) };
     let (eq, lt) = (ComparisonOperator::Eq, ComparisonOperator::Lt);
     for (left, operator, right, decides) in [
@@ -259,6 +262,21 @@ fn a_prepared_comparison_says_whether_it_decides_every_pair() {
         (builtin(BuiltinType::Varchar(None)), eq, builtin(BuiltinType::Bpchar(None)), true),
         ((Type::Builtin(BuiltinType::Bpchar(None)), TextRules::C), lt, text(TextRules::C), true),
         (builtin(BuiltinType::Bpchar(None)), lt, builtin(BuiltinType::Varchar(None)), false),
+        // A `name` brings its `"C"` collation to a `char(n)`, and a `time`
+        // compares with an `interval` as one.
+        (builtin(BuiltinType::Bpchar(None)), lt, name, true),
+        (
+            builtin(BuiltinType::Time(None)),
+            lt,
+            builtin(BuiltinType::Interval(IntervalTypmod::UNMODIFIED)),
+            true,
+        ),
+        (
+            builtin(BuiltinType::Interval(IntervalTypmod::UNMODIFIED)),
+            eq,
+            builtin(BuiltinType::Time(None)),
+            true,
+        ),
     ] {
         let comparison = prepared((&left.0, left.1), operator, (&right.0, right.1));
         assert_eq!(comparison.always_decides(), decides, "{left:?} {operator:?} {right:?}");
@@ -327,6 +345,80 @@ fn char_values_compare_without_trailing_spaces() {
         matches!(truth, Truth::Raises(error) if error.sqlstate() == pg::INDETERMINATE_COLLATION)
     );
     assert_eq!(conflicting.apply(None, Some(&padded("a"))), Truth::Null);
+}
+
+/// The answers PostgreSQL 18.7 gives. A `char(n)` meets a `name` as it meets
+/// a `text`, its trailing spaces dropped, under the `"C"` collation the
+/// `name` brings.
+#[test]
+fn a_char_value_compares_with_a_name_as_postgresql_does() {
+    let bpchar = Type::Builtin(BuiltinType::Bpchar(None));
+    let name = Type::Builtin(BuiltinType::Name);
+    let padded = |value| PgValueRef::Bpchar(PgBpchar::new(value));
+    let plain = PgValueRef::Text;
+    let (default, bytes) = (TextRules::DEFAULT, TextRules::C);
+    let (eq, lt) = (ComparisonOperator::Eq, ComparisonOperator::Lt);
+    for (left, operator, right, expected) in [
+        ((&bpchar, default, padded("ab  ")), eq, (&name, bytes, plain("ab")), true),
+        ((&bpchar, default, padded("ab  ")), eq, (&name, bytes, plain("ab ")), false),
+        ((&name, bytes, plain("ab ")), eq, (&bpchar, default, padded("ab")), false),
+        ((&name, bytes, plain("a")), lt, (&bpchar, default, padded("B ")), false),
+        ((&bpchar, default, padded("B ")), lt, (&name, bytes, plain("a")), true),
+    ] {
+        let ((left_type, left_rules, left_value), (right_type, right_rules, right_value)) =
+            (left, right);
+        let comparison = prepared((left_type, left_rules), operator, (right_type, right_rules));
+        let expected = if expected { Truth::True } else { Truth::False };
+        assert_eq!(
+            comparison.apply(Some(&left_value), Some(&right_value)),
+            expected,
+            "{left_value:?} {operator:?} {right_value:?}"
+        );
+        assert!(comparison.always_decides(), "{left_type:?} {operator:?} {right_type:?}");
+    }
+}
+
+/// The answers PostgreSQL 18.7 gives, the `time` cast to an `interval` and
+/// the two spans compared with a month as 30 days and a day as 24 hours.
+#[test]
+fn a_time_compares_with_an_interval_as_postgresql_does() {
+    let time = Type::Builtin(BuiltinType::Time(None));
+    let interval = Type::Builtin(BuiltinType::Interval(IntervalTypmod::UNMODIFIED));
+    let clock = |hour, minute, second, microsecond| {
+        PgValueRef::Time(PgTime::from_hms_micro(hour, minute, second, microsecond).expect("a time"))
+    };
+    let span = |months, days, microseconds| {
+        PgValueRef::Interval(PgInterval { months, days, microseconds })
+    };
+    let hour = 3_600_000_000;
+    let (infinity, negative_infinity) = (
+        PgValueRef::Interval(PgInterval::INFINITY),
+        PgValueRef::Interval(PgInterval::NEG_INFINITY),
+    );
+    let (eq, lt, gt) = (ComparisonOperator::Eq, ComparisonOperator::Lt, ComparisonOperator::Gt);
+    for (left, operator, right, expected) in [
+        ((&time, clock(1, 0, 0, 0)), eq, (&interval, span(0, 0, hour)), true),
+        ((&time, clock(1, 0, 0, 0)), eq, (&interval, span(0, 0, 25 * hour)), false),
+        ((&time, clock(1, 0, 0, 0)), lt, (&interval, span(0, 1, 0)), true),
+        ((&time, clock(24, 0, 0, 0)), eq, (&interval, span(0, 1, 0)), true),
+        ((&time, clock(12, 0, 0, 0)), eq, (&interval, span(1, -29, -12 * hour)), true),
+        ((&time, clock(1, 0, 0, 0)), gt, (&interval, span(0, -1, 0)), true),
+        ((&time, clock(0, 0, 0, 500_000)), lt, (&interval, span(0, 0, 1_000_000)), true),
+        ((&time, clock(23, 59, 0, 0)), lt, (&interval, infinity), true),
+        ((&time, clock(0, 0, 0, 0)), gt, (&interval, negative_infinity), true),
+        ((&interval, span(0, 0, hour)), eq, (&time, clock(1, 0, 0, 0)), true),
+    ] {
+        let ((left_type, left_value), (right_type, right_value)) = (left, right);
+        let comparison =
+            prepared((left_type, TextRules::DEFAULT), operator, (right_type, TextRules::DEFAULT));
+        let expected = if expected { Truth::True } else { Truth::False };
+        assert_eq!(
+            comparison.apply(Some(&left_value), Some(&right_value)),
+            expected,
+            "{left_value:?} {operator:?} {right_value:?}"
+        );
+        assert!(comparison.always_decides(), "{left_type:?} {operator:?} {right_type:?}");
+    }
 }
 
 /// The answers PostgreSQL 18.7 gives. The cast of a `char(n)` to `text`
