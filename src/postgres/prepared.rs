@@ -6,7 +6,7 @@ mod column;
 use alloc::{string::String, vec::Vec};
 use core::cmp::Ordering;
 
-use sql_values::postgres::{PgFloat8, PgValue, PgValueRef};
+use sql_values::postgres::{PgFloat8, PgInterval, PgValue, PgValueRef};
 use sqlparser::ast::BinaryOperator;
 use sqlstate::{SqlState, pg};
 
@@ -207,6 +207,8 @@ enum Rule {
     /// Texts compare as `char(n)` values under the resolved collation, each
     /// without its trailing spaces, identical texts as equal.
     Bpchar(Differing),
+    /// Times and intervals compare as intervals, a `time` cast to one.
+    Intervals,
     /// Numbers compare as `double precision`, a `real` widened exactly.
     Float8,
     /// The collations conflict, so every pair raises.
@@ -264,6 +266,7 @@ impl PreparedComparison {
                 Rule::Values
             }
             PairRule::Float8 => Rule::Float8,
+            PairRule::TimeInterval => Rule::Intervals,
             PairRule::Bpchar => Rule::Bpchar(differing()),
             PairRule::BpcharText | PairRule::Category(Category::Text(..)) => {
                 Rule::Text(differing())
@@ -323,7 +326,9 @@ impl PreparedComparison {
     #[must_use]
     pub fn always_decides(&self) -> bool {
         match &self.rule {
-            Rule::Values | Rule::Labels(_) | Rule::Float8 | Rule::Raises(_) => true,
+            Rule::Values | Rule::Labels(_) | Rule::Intervals | Rule::Float8 | Rule::Raises(_) => {
+                true
+            }
             Rule::Text(differing) | Rule::Bpchar(differing) => *differing != Differing::Open,
             Rule::Undecided => false,
         }
@@ -339,6 +344,12 @@ impl PreparedComparison {
             Rule::Text(differing) => texts(holds, *differing, text(left), text(right)),
             Rule::Bpchar(differing) => {
                 texts(holds, *differing, text(left).map(blankless), text(right).map(blankless))
+            }
+            Rule::Intervals => {
+                match (interval(left), interval(right)) {
+                    (Some(left), Some(right)) => holds.truth(left.cmp(&right)),
+                    _ => Truth::Undecided,
+                }
             }
             Rule::Float8 => {
                 match (float8(left), float8(right)) {
@@ -380,6 +391,19 @@ fn texts(holds: Holds, differing: Differing, left: Option<&str>, right: Option<&
         (Some(left), Some(right), _) if left == right => holds.truth(Ordering::Equal),
         (Some(_), Some(_), Differing::Unequal) => holds.truth(Ordering::Less),
         _ => Truth::Undecided,
+    }
+}
+
+/// An interval or a `time` read as one, as the cast `time::interval` reads
+/// it, `None` for another value.
+#[inline]
+fn interval(value: &PgValueRef<'_>) -> Option<PgInterval> {
+    match value {
+        PgValueRef::Interval(interval) => Some(*interval),
+        PgValueRef::Time(time) => {
+            Some(PgInterval { months: 0, days: 0, microseconds: time.micros() })
+        }
+        _ => None,
     }
 }
 
@@ -478,7 +502,7 @@ impl PreparedMembership {
 
 #[cfg(test)]
 mod tests {
-    use sql_values::postgres::{BuiltinType, PgNumeric};
+    use sql_values::postgres::{BuiltinType, IntervalTypmod, PgNumeric};
 
     use super::*;
     use crate::test_context::ColumnContext;
@@ -610,6 +634,16 @@ mod tests {
         let float = prepared(BuiltinType::DoublePrecision, ComparisonOperator::Eq);
         let word = PgValueRef::Text("one");
         assert_eq!(float.apply(Some(&word), Some(&word)), Truth::Undecided);
+        let span = PreparedComparison::new(
+            &Type::Builtin(BuiltinType::Time(None)),
+            TextRules::DEFAULT,
+            ComparisonOperator::Eq,
+            &Type::Builtin(BuiltinType::Interval(IntervalTypmod::UNMODIFIED)),
+            TextRules::DEFAULT,
+            &ColumnContext::new(),
+        )
+        .expect("time compares with interval");
+        assert_eq!(span.apply(Some(&word), Some(&word)), Truth::Undecided);
     }
 
     #[test]

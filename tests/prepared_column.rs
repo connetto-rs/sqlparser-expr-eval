@@ -417,7 +417,7 @@ fn dates_and_times_answer_as_apply() {
             "interval",
             Side::new(
                 BuiltinType::Interval(IntervalTypmod::UNMODIFIED),
-                ["1 day", "24 hours", "1 mon", "30 days", "-1 hour"]
+                ["1 day", "24 hours", "1 mon", "30 days", "-1 hour", "01:00"]
                     .map(|text| PgValue::Interval(parse_interval(text).expect("an interval"))),
             ),
         ),
@@ -425,6 +425,13 @@ fn dates_and_times_answer_as_apply() {
     for (name, side) in &cases {
         check(name, side, side, &context);
         check_membership(name, side, side, &context);
+    }
+    let (time, interval) = (&cases[3].1, &cases[5].1);
+    for (name, left, right) in
+        [("time against interval", time, interval), ("interval against time", interval, time)]
+    {
+        check(name, left, right, &context);
+        check_membership(name, left, right, &context);
     }
 }
 
@@ -552,6 +559,7 @@ fn texts_answer_as_apply_under_every_rule() {
         words.map(|word| PgValue::Bpchar(PgBpchar::new(String::from(word)))),
     );
     let varchar = Side::new(BuiltinType::Varchar(None), texts(&words));
+    let name = Side::new(BuiltinType::Name, texts(&words)).collated(TextRules::C);
     let cases = [
         ("text under C", text(TextRules::C), text(TextRules::C)),
         ("text under the default collation", text(TextRules::DEFAULT), text(TextRules::DEFAULT)),
@@ -565,6 +573,8 @@ fn texts_answer_as_apply_under_every_rule() {
             varchar.collated(TextRules::C),
             bpchar.clone().collated(TextRules::C),
         ),
+        ("char against name", bpchar.clone(), name.clone()),
+        ("name against char", name, bpchar.clone()),
         ("text against char", text(TextRules::C), bpchar.collated(TextRules::C)),
     ];
     for (name, left, right) in &cases {
