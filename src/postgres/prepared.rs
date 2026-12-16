@@ -502,7 +502,7 @@ impl PreparedMembership {
 
 #[cfg(test)]
 mod tests {
-    use sql_values::postgres::{BuiltinType, PgNumeric};
+    use sql_values::postgres::{BuiltinType, IntervalTypmod, PgNumeric};
 
     use super::*;
     use crate::test_context::ColumnContext;
@@ -634,6 +634,16 @@ mod tests {
         let float = prepared(BuiltinType::DoublePrecision, ComparisonOperator::Eq);
         let word = PgValueRef::Text("one");
         assert_eq!(float.apply(Some(&word), Some(&word)), Truth::Undecided);
+        let span = PreparedComparison::new(
+            &Type::Builtin(BuiltinType::Time(None)),
+            TextRules::DEFAULT,
+            ComparisonOperator::Eq,
+            &Type::Builtin(BuiltinType::Interval(IntervalTypmod::UNMODIFIED)),
+            TextRules::DEFAULT,
+            &ColumnContext::new(),
+        )
+        .expect("time compares with interval");
+        assert_eq!(span.apply(Some(&word), Some(&word)), Truth::Undecided);
     }
 
     #[test]
