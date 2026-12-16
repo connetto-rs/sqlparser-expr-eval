@@ -3,11 +3,11 @@
 
 use core::{borrow::Borrow, cmp::Ordering};
 
-use sql_values::postgres::{PgBpchar, PgColumnRef, PgFloat4, PgFloat8, PgValueRef};
+use sql_values::postgres::{PgColumnRef, PgFloat4, PgFloat8, PgValueRef};
 
 use super::{
     ComparisonOperator, Differing, Holds, PreparedComparison, PreparedMembership, Quantifier, Rule,
-    Truth, float8, text,
+    Truth, blankless, float8, text,
 };
 
 impl PreparedComparison {
@@ -140,8 +140,20 @@ impl PreparedComparison {
             }
             (Rule::Text(differing), PgColumnRef::Bpchar(values), constant) => {
                 if let Some(constant) = text(constant) {
-                    let values = values.iter().map(Blankless::of);
+                    let values = values.iter().map(blankless);
                     texts(holds, primitive, *differing, values, constant, out, sink);
+                } else {
+                    every(out, Truth::Undecided, sink);
+                }
+            }
+            (
+                Rule::Bpchar(differing),
+                PgColumnRef::Text(values) | PgColumnRef::Bpchar(values),
+                constant,
+            ) => {
+                if let Some(constant) = text(constant) {
+                    let values = values.iter().map(blankless);
+                    texts(holds, primitive, *differing, values, blankless(constant), out, sink);
                 } else {
                     every(out, Truth::Undecided, sink);
                 }
@@ -229,6 +241,14 @@ impl PreparedComparison {
             (Rule::Text(differing), PgColumnRef::Text(left), PgColumnRef::Text(right)) => {
                 text_pairs(holds, primitive, *differing, left.iter(), right.iter(), out);
             }
+            (
+                Rule::Bpchar(differing),
+                PgColumnRef::Text(left) | PgColumnRef::Bpchar(left),
+                PgColumnRef::Text(right) | PgColumnRef::Bpchar(right),
+            ) => {
+                let (left, right) = (left.iter().map(blankless), right.iter().map(blankless));
+                text_pairs(holds, primitive, *differing, left, right, out);
+            }
             (Rule::Raises(error), ..) => out.fill(Truth::Raises(*error)),
             (Rule::Undecided, ..) => out.fill(Truth::Undecided),
             _ => {
@@ -298,24 +318,6 @@ impl PreparedMembership {
         if let Some(nulls) = nulls {
             blend(out, nulls, self.apply(None));
         }
-    }
-}
-
-/// A `char(n)` read as the text it compares by, without its trailing
-/// blanks.
-struct Blankless<'a>(PgBpchar<'a>);
-
-impl<'a> Blankless<'a> {
-    #[inline]
-    fn of(text: &'a str) -> Self {
-        Self(PgBpchar::new(text))
-    }
-}
-
-impl Borrow<str> for Blankless<'_> {
-    #[inline]
-    fn borrow(&self) -> &str {
-        self.0.as_text()
     }
 }
 
