@@ -831,8 +831,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        CalleeKind, Evaluation, NullInput, PostgreSqlOptions, TextRules, Type, Values, Volatility,
-        forward::evaluate, guarantees::Guarantees, test_context::parse,
+        CalleeKind, Evaluation, NullInput, Outcomes, PostgreSqlOptions, TextRules, Type, Values,
+        Volatility, forward::evaluate, guarantees::Guarantees, test_context::parse,
     };
 
     /// A context that answers only `reference` and `callees`, so the default
@@ -898,6 +898,57 @@ mod tests {
         assert!(evaluation.may_be_null());
         assert!(!evaluation.may_raise());
         assert!(matches!(evaluation.values(), Values::Unlisted(_)));
+    }
+
+    /// [`Minimal`] answering `CAST($1 AS TEXT)` as the text `alice`, with
+    /// no planning stated for it.
+    struct Answering;
+
+    impl Context for Answering {
+        type Reference = &'static str;
+        type Type = Infallible;
+        type Operator = Infallible;
+        type Function = Infallible;
+        type Cast = Infallible;
+        type OperatorFamily = Infallible;
+        type Error = Infallible;
+
+        fn reference(
+            &mut self,
+            expression: &Expr,
+        ) -> Result<Option<Resolved<&'static str>>, Infallible> {
+            Minimal.reference(expression)
+        }
+
+        fn callees(&mut self, call: &Function) -> Result<Vec<Callee>, Infallible> {
+            Minimal.callees(call)
+        }
+
+        fn expression(&mut self, expression: &Expr) -> Result<Option<Evaluation>, Infallible> {
+            Ok((*expression == parse("CAST($1 AS TEXT)")).then(|| {
+                Evaluation::new(
+                    Type::Builtin(BuiltinType::Text),
+                    false,
+                    Raises::Never,
+                    Values::Listed([sql_values::postgres::PgValue::Text("alice".into())].into()),
+                )
+            }))
+        }
+    }
+
+    /// An answered node may fold either way by default, so it never decides
+    /// a chain ahead of a term that may raise.
+    #[test]
+    fn an_answered_node_may_fold_either_way_by_default() {
+        let evaluation = evaluate(
+            &parse("CAST(x AS INT) = 1 AND CAST($1 AS TEXT) = 'bob'"),
+            &PostgreSqlDialect {},
+            &PostgreSqlOptions::default(),
+            &mut Answering,
+            &Guarantees::new(),
+        )
+        .unwrap();
+        assert_eq!((evaluation.outcomes(), evaluation.may_raise()), (Outcomes::FALSE, true));
     }
 
     /// A reference plans at run time by default, so it never folds a strict

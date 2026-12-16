@@ -2770,6 +2770,10 @@ fn an_answered_node_before_a_deciding_constant_keeps_its_raise() {
         vec![("CAST($1 AS TEXT)".into(), text_constant("alice").with_raises(Raises::Any))];
     let evaluation = read(answering, "CAST($1 AS TEXT) = 'a' OR true");
     assert_eq!((evaluation.outcomes(), evaluation.may_raise()), (Outcomes::TRUE, true));
+    let mut quiet = context();
+    quiet.answers = vec![("CAST($1 AS TEXT)".into(), text_constant("alice"))];
+    let evaluation = read(quiet, "CAST($1 AS TEXT) = 'a' OR true");
+    assert_eq!((evaluation.outcomes(), evaluation.may_raise()), (Outcomes::TRUE, false));
 }
 
 #[test]
