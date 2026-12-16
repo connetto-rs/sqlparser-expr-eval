@@ -91,6 +91,11 @@ pub enum Builtin {
     Concat,
     /// `concat_ws(text, "any", ...)`.
     ConcatWs,
+    /// `num_nonnulls(VARIADIC "any")` counts the arguments that are not
+    /// `NULL`.
+    NumNonnulls,
+    /// `num_nulls(VARIADIC "any")` counts the `NULL` arguments.
+    NumNulls,
     /// `string_to_array(text, text[, text])`.
     StringToArray,
     /// `ceil` and `ceiling` over `numeric` and `double precision`.
@@ -168,6 +173,8 @@ impl Builtin {
             "abs" => Self::Abs,
             "concat" => Self::Concat,
             "concat_ws" => Self::ConcatWs,
+            "num_nonnulls" => Self::NumNonnulls,
+            "num_nulls" => Self::NumNulls,
             "string_to_array" => Self::StringToArray,
             "ceil" | "ceiling" => Self::Ceil,
             "floor" => Self::Floor,

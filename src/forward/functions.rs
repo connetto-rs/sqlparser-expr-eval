@@ -316,6 +316,9 @@ pub(crate) fn fold_builtin<C: Context>(
         Builtin::Abs => fold_abs(arguments, returns, context),
         Builtin::Concat => fold_concat(arguments).map(|folded| folded.with_type(returns)),
         Builtin::ConcatWs => fold_concat_ws(arguments, returns),
+        Builtin::NumNonnulls | Builtin::NumNulls => {
+            Some(fold_null_count(builtin == Builtin::NumNulls, arguments, returns))
+        }
         Builtin::StringToArray => fold_string_to_array(arguments, returns),
         Builtin::Mod => fold_mod(arguments, returns, context),
         Builtin::Sign if scalar::is_double_precision(returns.as_ref(), context) => {
@@ -409,7 +412,14 @@ pub(crate) fn builtin_settles<C: Context>(
     let identity = TextRules::derived(arguments.iter().map(Evaluation::collation))
         .is_none_or(|rules| rules.identity_equality);
     // Only these folds read a `NULL` argument a strict callee never runs on.
-    let null_read = matches!(builtin, Builtin::Concat | Builtin::ConcatWs | Builtin::StringToArray);
+    let null_read = matches!(
+        builtin,
+        Builtin::Concat
+            | Builtin::ConcatWs
+            | Builtin::StringToArray
+            | Builtin::NumNonnulls
+            | Builtin::NumNulls
+    );
     if reads_null && !null_read {
         return false;
     }
@@ -452,6 +462,7 @@ pub(crate) fn builtin_settles<C: Context>(
             (builtin == Builtin::Btrim || identity) && arguments.iter().all(text)
         }
         (Builtin::Concat, _) | (Builtin::ConcatWs, [_, ..]) => arguments.iter().all(printed),
+        (Builtin::NumNonnulls | Builtin::NumNulls, _) => true,
         (Builtin::Left | Builtin::Right | Builtin::Substring, [string, start]) => {
             text(string) && count(start)
         }
@@ -1454,6 +1465,25 @@ fn argument_type<C: Context>(arguments: &[Evaluation<C::Type>], context: &C) -> 
         return None;
     };
     Some(argument.scalar(context))
+}
+
+/// The `num_nulls` fold when `nulls` and the `num_nonnulls` one otherwise,
+/// listing every count the arguments' nullness admits. Neither is ever
+/// `NULL` nor raises of its own.
+fn fold_null_count<Handle: Clone + Ord + Debug>(
+    nulls: bool,
+    arguments: &[Evaluation<Handle>],
+    returns: Option<Type<Handle>>,
+) -> Evaluation<Handle> {
+    let (counted, open) = arguments.iter().fold((0_i64, 0_i64), |(counted, open), argument| {
+        match support::null_counted(nulls, argument) {
+            Some(true) => (counted + 1, open),
+            Some(false) => (counted, open),
+            None => (counted, open + 1),
+        }
+    });
+    let counts = (counted..=counted + open).map(PgValue::Integer).collect();
+    Evaluation::new(returns, false, Raises::Never, Values::Listed(counts))
 }
 
 /// The integer value of a character count, `i64::MAX` past the range.
