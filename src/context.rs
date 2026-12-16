@@ -941,7 +941,7 @@ mod tests {
     #[test]
     fn an_answered_node_may_fold_either_way_by_default() {
         let evaluation = evaluate(
-            &parse("CAST(x AS INT) = 1 AND CAST($1 AS TEXT) = 'bob'"),
+            &parse("CAST(x AS INT) = f('a') AND CAST($1 AS TEXT) = 'bob'"),
             &PostgreSqlDialect {},
             &PostgreSqlOptions::default(),
             &mut Answering,
