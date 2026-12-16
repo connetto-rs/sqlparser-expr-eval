@@ -10,8 +10,9 @@ use sqlparser::{
     parser::{Parser, ParserError},
 };
 use sqlparser_expr_eval::{
-    Builtin, Callee, CalleeKind, Context, Evaluation, Guarantees, NullInput, NullResult,
+    Builtin, Callee, CalleeKind, Context, Evaluation, Guarantees, NullInput, NullResult, Planning,
     QueryEvaluation, Raises, Resolved, TextRules, Type, Unlisted, Values, Volatility, builtin_type,
+    syntax::is_reference,
 };
 
 /// What a checking type's checks make of a value converted to it.
@@ -30,8 +31,12 @@ pub struct Ctx {
     /// checks make of one, read the same over an array of the type.
     pub checks: Vec<(String, Check)>,
     pub query: Option<QueryEvaluation<String>>,
-    /// The references the engine may plan as constants.
-    pub plan_constants: Vec<String>,
+    /// How the engine plans the references and answered nodes named by
+    /// their SQL text, each other one planned as the default plans it.
+    pub plannings: Vec<(String, Planning)>,
+    /// The nodes the context answers through `expression`, keyed by their
+    /// SQL text.
+    pub answers: Vec<(String, Evaluation<String>)>,
     /// The scope the columns are read in, which names each reference it
     /// resolves, as a nested query's column is another one than an outer
     /// column spelled alike.
@@ -50,7 +55,8 @@ impl Ctx {
             domains: Vec::new(),
             checks: Vec::new(),
             query: None,
-            plan_constants: Vec::new(),
+            plannings: Vec::new(),
+            answers: Vec::new(),
             scope: None,
         }
     }
@@ -111,6 +117,14 @@ impl Context for Ctx {
             .filter(|(callee_name, _)| *callee_name == name)
             .map(|(_, callee)| callee.clone())
             .collect())
+    }
+
+    fn expression(&mut self, expression: &Expr) -> Result<Option<Evaluation<String>>, Self::Error> {
+        if self.answers.is_empty() {
+            return Ok(None);
+        }
+        let sql = expression.to_string();
+        Ok(self.answers.iter().find(|(known, _)| *known == sql).map(|(_, answer)| answer.clone()))
     }
 
     fn query(
@@ -184,8 +198,14 @@ impl Context for Ctx {
         })
     }
 
-    fn may_plan_as_constant(&self, reference: &Self::Reference) -> bool {
-        self.plan_constants.contains(reference)
+    fn planning(&mut self, expression: &Expr) -> Result<Planning, Self::Error> {
+        let sql = if self.plannings.is_empty() { None } else { Some(expression.to_string()) };
+        let named = self.plannings.iter().find(|(known, _)| Some(known) == sql.as_ref());
+        Ok(match named {
+            Some((_, planning)) => *planning,
+            None if is_reference(expression) => Planning::RunTime,
+            None => Planning::MaybeConstant,
+        })
     }
 }
 

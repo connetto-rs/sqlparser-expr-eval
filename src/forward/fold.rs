@@ -757,7 +757,8 @@ impl Planned {
 
 /// Whether the planner folds `expression` to a constant before it runs, as
 /// it does a [`support::fixed`] expression over immutable functions with no
-/// cast whose checks run at run time.
+/// cast whose checks run at run time and no reference or answered node the
+/// context leaves to run time.
 fn planner_constant<C: Context>(context: &mut C, expression: &Expr) -> Result<bool, C::Error> {
     support::fixed(context, expression, Volatility::Immutable, super::literals::checks_at_run_time)
 }
@@ -1329,7 +1330,16 @@ fn folding_may_raise<D: EvalDialect, C: Context>(
 ) -> Result<bool, C::Error> {
     let mut stack = vec![expression];
     while let Some(node) = stack.pop() {
+        let node = syntax::unnest(node);
         if syntax::is_reference(node) {
+            continue;
+        }
+        // An answer stands for the node and its operands, which hides the
+        // parts the planner folds.
+        if let Some(answer) = state.context.expression(node)? {
+            if answer.may_raise() {
+                return Ok(true);
+            }
             continue;
         }
         match node {

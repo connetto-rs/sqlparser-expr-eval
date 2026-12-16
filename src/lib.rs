@@ -36,8 +36,8 @@ pub use backward::{implied, implied_comparison, implied_match, may_raise_match};
 pub use clock::{ClockReading, DateTimeText};
 pub use coercion::coerce;
 pub use context::{
-    Builtin, Callee, CalleeKind, Context, NullInput, NullResult, QueryEvaluation, Resolved, Rows,
-    Volatility,
+    Builtin, Callee, CalleeKind, Context, NullInput, NullResult, Planning, QueryEvaluation,
+    Resolved, Rows, Volatility,
 };
 pub use data_type::{builtin_type, interval_literal_type};
 pub use dialect::{EvalDialect, LengthUnit};

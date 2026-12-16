@@ -9,8 +9,8 @@ use sqlparser::{
 };
 use sqlparser_expr_eval::{
     Builtin, Callee, CalleeKind, Collation, Evaluation, Guarantees, Interval, NullInput,
-    NullResult, Order, Outcomes, PostgreSqlOptions, QueryEvaluation, Raises, Relation, Rows,
-    Subject, TextRules, Type, Values, Volatility, evaluate, implied,
+    NullResult, Order, Outcomes, Planning, PostgreSqlOptions, QueryEvaluation, Raises, Relation,
+    Rows, Subject, TextRules, Type, Values, Volatility, evaluate, implied,
     sql_values::postgres::{
         BuiltinType, CharLength, IntervalTypmod, PgArray, PgFloat4, PgFloat8, PgNumeric, PgValue,
         TimePrecision,
@@ -2710,6 +2710,85 @@ fn the_planner_folds_the_arguments_of_a_call_it_does_not_evaluate() {
     assert!(read(context(), "x = current_setting('app.user_id', true) OR true").may_raise());
 }
 
+/// A non-raising text that is `value`.
+fn text_constant(value: &str) -> Evaluation<String> {
+    Evaluation::new(
+        Type::Builtin(BuiltinType::Text),
+        false,
+        Raises::Never,
+        Values::Listed([PgValue::Text(value.into())].into()),
+    )
+}
+
+#[test]
+fn a_node_the_context_answers_decides_a_chain_only_when_planned_as_a_constant() {
+    // An inlined helper's argument stands where its parameter was, and the
+    // planner folds it only when the argument is immutable, so a stable one
+    // leaves the left operand to run first.
+    let sql = "current_setting('app.missing') = 'a' AND CAST($1 AS TEXT) = 'bob'";
+    let answering = |planning: Option<Planning>| {
+        let mut context = context().with_callee("current_setting", setting_callee(false));
+        context.answers = vec![("CAST($1 AS TEXT)".into(), text_constant("alice"))];
+        context.plannings =
+            planning.map(|stated| ("CAST($1 AS TEXT)".into(), stated)).into_iter().collect();
+        context
+    };
+    for (planning, raises) in [
+        (None, true),
+        (Some(Planning::RunTime), true),
+        (Some(Planning::MaybeConstant), true),
+        (Some(Planning::Constant), false),
+    ] {
+        let evaluation = read(answering(planning), sql);
+        assert_eq!((evaluation.outcomes(), evaluation.may_raise()), (Outcomes::FALSE, raises));
+    }
+}
+
+#[test]
+fn a_positional_parameter_decides_a_chain_only_when_planned_as_a_constant() {
+    let sql = "current_setting('app.missing') = 'a' AND $1 = 'bob'";
+    let parameters = |planning: Option<Planning>| {
+        let mut context = context().with_callee("current_setting", setting_callee(false));
+        context.columns.push(("$1".into(), text_constant("alice")));
+        context.plannings = planning.map(|stated| ("$1".into(), stated)).into_iter().collect();
+        context
+    };
+    for (planning, raises) in
+        [(None, true), (Some(Planning::MaybeConstant), true), (Some(Planning::Constant), false)]
+    {
+        let evaluation = read(parameters(planning), sql);
+        assert_eq!((evaluation.outcomes(), evaluation.may_raise()), (Outcomes::FALSE, raises));
+    }
+}
+
+#[test]
+fn an_answered_node_before_a_deciding_constant_keeps_its_raise() {
+    // The answer hides which of the node's parts the planner folds, so a
+    // node that may raise may raise as the planner folds the chain.
+    let mut answering = context();
+    answering.answers =
+        vec![("CAST($1 AS TEXT)".into(), text_constant("alice").with_raises(Raises::Any))];
+    let evaluation = read(answering, "CAST($1 AS TEXT) = 'a' OR true");
+    assert_eq!((evaluation.outcomes(), evaluation.may_raise()), (Outcomes::TRUE, true));
+}
+
+#[test]
+fn an_answered_node_planned_at_run_time_never_folds_to_null() {
+    // A strict operator over an operand that always raises and one the
+    // planner leaves to run time runs the raising one.
+    let answering = |planning: Planning| {
+        let mut context = context();
+        context.answers =
+            vec![("CAST($1 AS INT)".into(), column(Type::Builtin(BuiltinType::Integer), true))];
+        context.plannings = vec![("CAST($1 AS INT)".into(), planning)];
+        context
+    };
+    let sql = "id / 0 > CAST($1 AS INT)";
+    assert!(read(answering(Planning::RunTime), sql).always_raises());
+    let folded = read(answering(Planning::MaybeConstant), sql);
+    assert!(folded.may_be_null() && !folded.always_raises());
+}
+
 /// An enum type `name` declaring `project`, `note` and `folder` in that
 /// order.
 fn kind_type(name: &str) -> Type<String> {
@@ -3039,7 +3118,7 @@ fn an_operator_beside_a_null_constant_folds_to_null() {
 fn an_operator_beside_a_parameter_planned_as_a_constant_folds_to_null() {
     let parameters = || {
         let mut context = integers();
-        context.plan_constants = vec!["n".into()];
+        context.plannings = vec![("n".into(), Planning::MaybeConstant)];
         context
     };
     for sql in ["x / 0 > n", "x / 0 + n * 2"] {

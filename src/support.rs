@@ -12,7 +12,7 @@ use sqlparser::ast::{
 use sqlstate::pg;
 
 use super::{
-    context::{Callee, CalleeKind, Context, Resolved, Volatility},
+    context::{Callee, CalleeKind, Context, Planning, Resolved, Volatility},
     dialect::EvalDialect,
     domain::{Evaluation, Interval, Outcomes, Values},
     forward::DEPTH_LIMIT,
@@ -298,10 +298,24 @@ impl<T> Extend<T> for Discard {
     fn extend<I: IntoIterator<Item = T>>(&mut self, _items: I) {}
 }
 
+/// How the context plans `node` when the evaluator does not read it from
+/// its parts, as a reference or a node the context answers, `None` for any
+/// other node.
+pub(crate) fn opaque_planning<C: Context>(
+    context: &mut C,
+    node: &Expr,
+) -> Result<Option<Planning>, C::Error> {
+    if is_reference(node) || context.expression(node)?.is_some() {
+        context.planning(node).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
 /// Whether `expression` is built from literals, operators, casts,
-/// collations, `CASE`, lists and calls of ordinary functions no more volatile
-/// than `most_volatile` alone, so it reads no column and holds no subquery,
-/// with no node `excluded` answers `true` for.
+/// collations, `CASE`, lists, calls of ordinary functions no more volatile
+/// than `most_volatile` and references and answered nodes the context plans
+/// as constants alone, with no node `excluded` answers `true` for.
 pub(crate) fn fixed<C: Context>(
     context: &mut C,
     expression: &Expr,
@@ -312,6 +326,13 @@ pub(crate) fn fixed<C: Context>(
     // recursion.
     let mut stack = vec![expression];
     while let Some(node) = stack.pop() {
+        let node = unnest(node);
+        if let Some(planning) = opaque_planning(context, node)? {
+            if planning != Planning::Constant {
+                return Ok(false);
+            }
+            continue;
+        }
         if crate::resolution_effects::volatility(context, node)? > most_volatile {
             return Ok(false);
         }
@@ -412,8 +433,9 @@ fn push_call_arguments<'a, C: Context>(
 }
 
 /// Whether the planner may fold `expression` to a `NULL` constant, which a
-/// tree of run-time references, non-`NULL` literals, casts, unary operators
-/// and comparison, arithmetic and `||` operators never does.
+/// tree of resolved run-time references, answered run-time nodes,
+/// non-`NULL` literals, casts, unary operators and comparison, arithmetic
+/// and `||` operators never does.
 pub(crate) fn may_fold_to_null<C: Context>(
     context: &mut C,
     expression: &Expr,
@@ -421,11 +443,12 @@ pub(crate) fn may_fold_to_null<C: Context>(
     let mut stack = vec![expression];
     while let Some(node) = stack.pop() {
         let node = unnest(node);
-        if is_reference(node) {
-            match context.reference(node)? {
-                Some(resolved) if !context.may_plan_as_constant(&resolved.reference) => continue,
-                _ => return Ok(true),
+        if let Some(planning) = opaque_planning(context, node)? {
+            let resolved = !is_reference(node) || context.reference(node)?.is_some();
+            if planning == Planning::RunTime && resolved {
+                continue;
             }
+            return Ok(true);
         }
         match node {
             Expr::Value(value) if matches!(value.value, Value::Null) => return Ok(true),

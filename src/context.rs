@@ -59,6 +59,17 @@ pub enum Volatility {
     Volatile,
 }
 
+/// How the engine plans a node whose parts the evaluator does not read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Planning {
+    /// Computed as the expression runs.
+    RunTime,
+    /// Folded to a constant by some plans and computed at run time by others.
+    MaybeConstant,
+    /// Folded to a constant before the expression runs.
+    Constant,
+}
+
 /// The kind of routine a call reaches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CalleeKind {
@@ -788,14 +799,23 @@ pub trait Context {
         Ok(TextRules::UNKNOWN)
     }
 
-    /// Whether the engine may plan `reference` as a constant, which a strict
-    /// operator over a `NULL` one folds to `NULL` before its other operands
-    /// run. A PostgreSQL context answers `true` for a function parameter and
-    /// a PL/pgSQL variable, which a custom plan or an inlined SQL function
-    /// binds as a constant.
-    fn may_plan_as_constant(&self, reference: &Self::Reference) -> bool {
-        let _ = reference;
-        false
+    /// How the engine plans `expression`, a reference or a node the context
+    /// answers through [`expression`](Self::expression). The default plans a
+    /// reference at run time and an answered node either way. A PostgreSQL
+    /// context answers [`Planning::MaybeConstant`] for a function parameter
+    /// and a PL/pgSQL variable, which a custom plan binds as a constant, and
+    /// [`Planning::Constant`] for the parameter of an inlined SQL function
+    /// bound to an argument the planner folds.
+    ///
+    /// # Errors
+    ///
+    /// Returns the context's error when resolution fails.
+    fn planning(&mut self, expression: &Expr) -> Result<Planning, Self::Error> {
+        Ok(if crate::syntax::is_reference(expression) {
+            Planning::RunTime
+        } else {
+            Planning::MaybeConstant
+        })
     }
 }
 
