@@ -1064,6 +1064,7 @@ fn null_counts_read_every_count_the_nullness_admits() {
 fn a_null_count_comparison_reads_the_counts_the_nullness_admits() {
     assert_eq!(truth_under("a IS NULL", "num_nonnulls(a, b) <= 1"), Outcomes::TRUE);
     assert_eq!(truth_under("a IS NULL", "num_nulls(a, b) >= 1"), Outcomes::TRUE);
+    assert_eq!(truth_under("num_nonnulls(id, NULL) = 1", "id IS NULL"), Outcomes::FALSE);
     let unbounded = read(null_counting(), "num_nonnulls(a, b) <= 2");
     assert_eq!(unbounded.outcomes(), Outcomes::TRUE);
     assert!(!unbounded.may_raise());
