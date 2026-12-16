@@ -59,6 +59,17 @@ pub enum Volatility {
     Volatile,
 }
 
+/// How the engine plans a node whose parts the evaluator does not read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Planning {
+    /// Computed as the expression runs.
+    RunTime,
+    /// Folded to a constant by some plans and computed at run time by others.
+    MaybeConstant,
+    /// Folded to a constant before the expression runs.
+    Constant,
+}
+
 /// The kind of routine a call reaches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CalleeKind {
@@ -792,14 +803,23 @@ pub trait Context {
         Ok(TextRules::UNKNOWN)
     }
 
-    /// Whether the engine may plan `reference` as a constant, which a strict
-    /// operator over a `NULL` one folds to `NULL` before its other operands
-    /// run. A PostgreSQL context answers `true` for a function parameter and
-    /// a PL/pgSQL variable, which a custom plan or an inlined SQL function
-    /// binds as a constant.
-    fn may_plan_as_constant(&self, reference: &Self::Reference) -> bool {
-        let _ = reference;
-        false
+    /// How the engine plans `expression`, a reference or a node the context
+    /// answers through [`expression`](Self::expression). The default plans a
+    /// reference at run time and an answered node either way. A PostgreSQL
+    /// context answers [`Planning::MaybeConstant`] for a function parameter
+    /// and a PL/pgSQL variable, which a custom plan binds as a constant, and
+    /// [`Planning::Constant`] for the parameter of an inlined SQL function
+    /// bound to an argument the planner folds.
+    ///
+    /// # Errors
+    ///
+    /// Returns the context's error when resolution fails.
+    fn planning(&mut self, expression: &Expr) -> Result<Planning, Self::Error> {
+        Ok(if crate::syntax::is_reference(expression) {
+            Planning::RunTime
+        } else {
+            Planning::MaybeConstant
+        })
     }
 }
 
@@ -815,8 +835,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        CalleeKind, Evaluation, NullInput, PostgreSqlOptions, TextRules, Type, Values, Volatility,
-        forward::evaluate, guarantees::Guarantees, test_context::parse,
+        CalleeKind, Evaluation, NullInput, Outcomes, PostgreSqlOptions, TextRules, Type, Values,
+        Volatility, forward::evaluate, guarantees::Guarantees, test_context::parse,
     };
 
     /// A context that answers only `reference` and `callees`, so the default
@@ -882,6 +902,57 @@ mod tests {
         assert!(evaluation.may_be_null());
         assert!(!evaluation.may_raise());
         assert!(matches!(evaluation.values(), Values::Unlisted(_)));
+    }
+
+    /// [`Minimal`] answering `CAST($1 AS TEXT)` as the text `alice`, with
+    /// no planning stated for it.
+    struct Answering;
+
+    impl Context for Answering {
+        type Reference = &'static str;
+        type Type = Infallible;
+        type Operator = Infallible;
+        type Function = Infallible;
+        type Cast = Infallible;
+        type OperatorFamily = Infallible;
+        type Error = Infallible;
+
+        fn reference(
+            &mut self,
+            expression: &Expr,
+        ) -> Result<Option<Resolved<&'static str>>, Infallible> {
+            Minimal.reference(expression)
+        }
+
+        fn callees(&mut self, call: &Function) -> Result<Vec<Callee>, Infallible> {
+            Minimal.callees(call)
+        }
+
+        fn expression(&mut self, expression: &Expr) -> Result<Option<Evaluation>, Infallible> {
+            Ok((*expression == parse("CAST($1 AS TEXT)")).then(|| {
+                Evaluation::new(
+                    Type::Builtin(BuiltinType::Text),
+                    false,
+                    Raises::Never,
+                    Values::Listed([sql_values::postgres::PgValue::Text("alice".into())].into()),
+                )
+            }))
+        }
+    }
+
+    /// An answered node may fold either way by default, so it never decides
+    /// a chain ahead of a term that may raise.
+    #[test]
+    fn an_answered_node_may_fold_either_way_by_default() {
+        let evaluation = evaluate(
+            &parse("CAST(x AS INT) = f('a') AND CAST($1 AS TEXT) = 'bob'"),
+            &PostgreSqlDialect {},
+            &PostgreSqlOptions::default(),
+            &mut Answering,
+            &Guarantees::new(),
+        )
+        .unwrap();
+        assert_eq!((evaluation.outcomes(), evaluation.may_raise()), (Outcomes::FALSE, true));
     }
 
     /// A reference plans at run time by default, so it never folds a strict
