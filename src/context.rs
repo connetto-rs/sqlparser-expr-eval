@@ -431,31 +431,28 @@ pub trait Context {
     ///
     /// # Errors
     /// Returns the catalog's resolution error.
-    #[expect(clippy::type_complexity, reason = "conversions preserve catalog handle kinds")]
     fn explicit_cast(
         &mut self,
         cast: &Expr,
         source: &Type<Self::Type>,
-    ) -> Result<Option<crate::Coercion<Self::Cast, Self::Type>>, Self::Error> {
+    ) -> Result<crate::CastResolution<Self::Cast, Self::Type>, Self::Error> {
         let _ = (cast, source);
-        Ok(None)
+        Ok(crate::CastResolution::Unresolved)
     }
 
     /// Resolves an explicit cast from `source` to `target`, applying the type
     /// modifier a built-in `target` carries, as PostgreSQL casts each element
-    /// of an `ARRAY[...]` constructor a written cast is pushed into. `None`
-    /// when no cast exists.
+    /// of an `ARRAY[...]` constructor a written cast is pushed into.
     ///
     /// # Errors
     /// Returns the catalog's resolution error.
-    #[expect(clippy::type_complexity, reason = "conversions preserve catalog handle kinds")]
     fn explicit_coercion(
         &mut self,
         source: &Type<Self::Type>,
         target: &Type<Self::Type>,
-    ) -> Result<Option<crate::Coercion<Self::Cast, Self::Type>>, Self::Error> {
+    ) -> Result<crate::CastResolution<Self::Cast, Self::Type>, Self::Error> {
         let _ = (source, target);
-        Ok(None)
+        Ok(crate::CastResolution::Unresolved)
     }
 
     /// Resolves an operator at its original occurrence, including the equality

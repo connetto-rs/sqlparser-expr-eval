@@ -10,15 +10,16 @@ use sqlparser::{
     parser::Parser,
 };
 use sqlparser_expr_eval::{
-    Callee, CalleeKind, CastDescription, CastFunctionArity, Coercion, CoercionStep, Context,
-    Evaluation, Guarantees, NullInput, NullResult, PostgreSqlOptions, Raises, Resolved, Type,
-    Volatility, evaluate, sqlstate::pg,
+    Callee, CalleeKind, CastDescription, CastFunctionArity, CastResolution, Coercion, CoercionStep,
+    Context, Evaluation, Guarantees, NullInput, NullResult, PostgreSqlOptions, Raises, Resolved,
+    Type, Volatility, evaluate, sqlstate::pg,
 };
 
 #[derive(Clone, Copy)]
 enum Mode {
     NoCatalog,
     Unresolved,
+    Missing,
     Opaque,
     Volatile,
     Length,
@@ -98,30 +99,31 @@ impl Context for Catalog {
         &mut self,
         expression: &Expr,
         _: &Type<u32>,
-    ) -> Result<Option<Coercion<u32, u32>>, Self::Error> {
+    ) -> Result<CastResolution<u32, u32>, Self::Error> {
         assert!(matches!(expression, Expr::Cast { .. }));
-        match self.0 {
+        Ok(match self.0 {
             Mode::NoCatalog => panic!("catalog-free evaluation does not resolve casts"),
-            Mode::Unresolved => Ok(None),
+            Mode::Unresolved => CastResolution::Unresolved,
+            Mode::Missing => CastResolution::Missing,
             Mode::Opaque | Mode::Volatile => {
-                Ok(Some(Coercion {
+                CastResolution::Coercion(Coercion {
                     target: Type::Builtin(BuiltinType::Uuid),
                     steps: vec![CoercionStep::Function(1)],
-                }))
+                })
             }
             Mode::Length => {
-                Ok(Some(Coercion {
+                CastResolution::Coercion(Coercion {
                     target: Type::Builtin(BuiltinType::Varchar(CharLength::new(3))),
                     steps: vec![CoercionStep::LengthCoercion { cast: 1, typmod: 7 }],
-                }))
+                })
             }
             Mode::Boolean => {
-                Ok(Some(Coercion {
+                CastResolution::Coercion(Coercion {
                     target: Type::Builtin(BuiltinType::Boolean),
                     steps: vec![CoercionStep::Function(1)],
-                }))
+                })
             }
-        }
+        })
     }
     fn cast(
         &mut self,
@@ -231,7 +233,7 @@ fn read(text: &str, mode: Mode) -> Evaluation<u32> {
     .expect("infallible catalog");
     assert_eq!(facts.evaluation(), &evaluation);
     assert_eq!(facts.get(&expression).expect("cast facts").base(), &evaluation);
-    if matches!(mode, Mode::Unresolved | Mode::Volatile) {
+    if matches!(mode, Mode::Unresolved | Mode::Missing | Mode::Volatile) {
         assert_eq!(facts.get(&expression).expect("cast facts").volatility(), Volatility::Volatile);
     }
     evaluation
@@ -257,9 +259,22 @@ fn a_cast_of_a_raising_source_keeps_its_sqlstate_only_where_the_cast_exists() {
     let cast = read("raising::uuid", Mode::Opaque);
     assert!(cast.always_raises());
     assert_eq!(cast.raises(), Raises::Only(pg::DIVISION_BY_ZERO));
-    let missing = read("raising::uuid", Mode::Unresolved);
+    let unresolved = read("raising::uuid", Mode::Unresolved);
+    assert!(unresolved.always_raises());
+    assert_eq!(unresolved.raises().sqlstate(), None);
+    let missing = read("raising::uuid", Mode::Missing);
     assert!(missing.always_raises());
-    assert_eq!(missing.raises().sqlstate(), None);
+    assert_eq!(missing.raises(), Raises::Only(pg::CANNOT_COERCE));
+}
+
+#[test]
+fn a_missing_catalog_cast_always_raises_cannot_coerce() {
+    for text in ["CAST(true AS bigint)", "x::bigint"] {
+        let value = read(text, Mode::Missing);
+        assert!(value.always_raises(), "{text}");
+        assert_eq!(value.raises(), Raises::Only(pg::CANNOT_COERCE), "{text}");
+        assert_eq!(value.ty(), Some(&Type::Builtin(BuiltinType::Bigint)), "{text}");
+    }
 }
 
 #[test]

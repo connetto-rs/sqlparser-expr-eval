@@ -9,9 +9,10 @@ use sqlparser::{
     parser::Parser,
 };
 use sqlparser_expr_eval::{
-    Callee, Coercion, CoercionStep, CommonType, CommonTypeKind, Context, Evaluation,
-    EvaluationSettings, ExpressionFacts, Guarantees, PostgreSqlOptions, Raises, Resolved, Type,
-    Volatility, builtin_type, evaluate_with_facts, sql_values::postgres::BuiltinType, sqlstate::pg,
+    Callee, CastResolution, Coercion, CoercionStep, CommonType, CommonTypeKind, Context,
+    Evaluation, EvaluationSettings, ExpressionFacts, Guarantees, PostgreSqlOptions, Raises,
+    Resolved, Type, Volatility, builtin_type, evaluate_with_facts,
+    sql_values::postgres::BuiltinType, sqlstate::pg,
 };
 
 /// The domain `d` over `text[]`.
@@ -50,6 +51,15 @@ impl Context for Catalog {
                     reference: 2,
                     evaluation: Evaluation::raising(
                         Type::Builtin(BuiltinType::Integer),
+                        Some(pg::DIVISION_BY_ZERO),
+                    ),
+                })
+            }
+            "raising_flag" => {
+                Some(Resolved {
+                    reference: 3,
+                    evaluation: Evaluation::raising(
+                        Type::Builtin(BuiltinType::Boolean),
                         Some(pg::DIVISION_BY_ZERO),
                     ),
                 })
@@ -93,11 +103,13 @@ impl Context for Catalog {
         }))
     }
 
+    /// `boolean` has no cast to `bigint`, and every other unlisted pair is
+    /// unresolved.
     fn explicit_coercion(
         &mut self,
         source: &Type<u32>,
         target: &Type<u32>,
-    ) -> Result<Option<Coercion<Infallible, u32>>, Infallible> {
+    ) -> Result<CastResolution<Infallible, u32>, Infallible> {
         self.lookups.push((source.clone(), target.clone()));
         let text = Type::Builtin(BuiltinType::Text);
         let steps = match (source, target) {
@@ -111,9 +123,12 @@ impl Context for Catalog {
             (Type::Builtin(BuiltinType::TextArray), Type::Catalog(DOMAIN)) => {
                 vec![CoercionStep::DomainCheck { domain: DOMAIN }]
             }
-            _ => return Ok(None),
+            (Type::Builtin(BuiltinType::Boolean), Type::Builtin(BuiltinType::Bigint)) => {
+                return Ok(CastResolution::Missing);
+            }
+            _ => return Ok(CastResolution::Unresolved),
         };
-        Ok(Some(Coercion { target: target.clone(), steps }))
+        Ok(CastResolution::Coercion(Coercion { target: target.clone(), steps }))
     }
 }
 
@@ -281,6 +296,33 @@ fn an_element_without_a_cast_leaves_the_cast_unknown() {
     assert!(!cast.identity_cast());
     assert_eq!(cast.volatility(), Volatility::Volatile);
     assert_eq!(cast.base().ty(), Some(&Type::Builtin(BuiltinType::TextArray)));
+}
+
+#[test]
+fn an_element_without_a_cast_raises_cannot_coerce_before_any_element_runs() {
+    for text in [
+        "ARRAY[TRUE]::bigint[]",
+        "ARRAY[raising, TRUE]::bigint[]",
+        "ARRAY[raising_flag]::bigint[]",
+        "ARRAY[ARRAY['a'], ARRAY[TRUE]]::bigint[]",
+    ] {
+        let expression = parse(text);
+        let facts = facts(&expression, &mut Catalog::default());
+        assert_eq!(facts.occurrences().pushed_cast(constructor(operand(&expression))), None);
+        let cast = facts.get(&expression).expect("cast facts");
+        assert!(cast.base().always_raises(), "{text}");
+        assert_eq!(cast.base().raises(), Raises::Only(pg::CANNOT_COERCE), "{text}");
+        assert_eq!(cast.base().ty(), Some(&Type::Builtin(BuiltinType::BigintArray)), "{text}");
+        assert_eq!(cast.volatility(), Volatility::Volatile, "{text}");
+    }
+}
+
+#[test]
+fn a_raising_element_whose_cast_is_unresolved_raises_without_a_sqlstate() {
+    let expression = parse("ARRAY[raising_flag]::text[]");
+    let facts = facts(&expression, &mut Catalog::default());
+    assert!(facts.evaluation().always_raises());
+    assert_eq!(facts.evaluation().raises().sqlstate(), None);
 }
 
 #[test]
