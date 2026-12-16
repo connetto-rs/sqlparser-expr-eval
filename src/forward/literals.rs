@@ -3,6 +3,7 @@
 
 use sql_values::postgres::{BuiltinType, PgValue};
 use sqlparser::ast::{CastKind, DataType, Expr, ObjectName, TypedString, Value, ValueWithSpan};
+use sqlstate::pg;
 
 use super::{
     super::{
@@ -13,7 +14,7 @@ use super::{
     },
     State, forward,
 };
-use crate::Raises;
+use crate::{CastResolution, Raises};
 
 /// The forward evaluation of a literal, typed the way PostgreSQL types it.
 pub(super) fn value<H: Clone + Ord + core::fmt::Debug>(value: &ValueWithSpan) -> Evaluation<H> {
@@ -131,13 +132,16 @@ pub(super) fn cast<D: EvalDialect, C: Context>(
             state.volatility = crate::Volatility::Volatile;
             let ty = state.context.data_type(data_type);
             // PostgreSQL refuses a missing cast before it runs the source.
-            let castable = match source.ty() {
+            let sqlstate = match source.ty() {
                 Some(source_type) => {
-                    state.context.explicit_cast(occurrence, source_type)?.is_some()
+                    match state.context.explicit_cast(occurrence, source_type)? {
+                        CastResolution::Coercion(_) => source.raises().sqlstate(),
+                        CastResolution::Missing => Some(pg::CANNOT_COERCE),
+                        CastResolution::Unresolved => None,
+                    }
                 }
-                None => false,
+                None => None,
             };
-            let sqlstate = source.raises().sqlstate().filter(|_| castable);
             return Ok(Evaluation::raising(ty, sqlstate));
         }
         let unknown = Type::Builtin(BuiltinType::Unknown);
@@ -149,15 +153,22 @@ pub(super) fn cast<D: EvalDialect, C: Context>(
                 return Ok(Evaluation::unknown(state.context.data_type(data_type)));
             }
         };
-        return if let Some(plan) = state.context.explicit_cast(occurrence, source_type)? {
-            if state.facts.is_some() {
-                state.volatility =
-                    state.volatility.max(crate::coercion_volatility(state.context, &plan)?);
+        return match state.context.explicit_cast(occurrence, source_type)? {
+            CastResolution::Coercion(plan) => {
+                if state.facts.is_some() {
+                    state.volatility =
+                        state.volatility.max(crate::coercion_volatility(state.context, &plan)?);
+                }
+                crate::coercion::apply(state.context, source, &plan, true)
             }
-            crate::coercion::apply(state.context, source, &plan, true)
-        } else {
-            state.volatility = crate::Volatility::Volatile;
-            Ok(Evaluation::unknown(state.context.data_type(data_type)))
+            CastResolution::Missing => {
+                state.volatility = crate::Volatility::Volatile;
+                Ok(Evaluation::raising(state.context.data_type(data_type), Some(pg::CANNOT_COERCE)))
+            }
+            CastResolution::Unresolved => {
+                state.volatility = crate::Volatility::Volatile;
+                Ok(Evaluation::unknown(state.context.data_type(data_type)))
+            }
         };
     }
     // PostgreSQL casts each element of a cast `ARRAY[...]` to the element

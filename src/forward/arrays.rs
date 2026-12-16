@@ -17,7 +17,7 @@ use super::{
     State, forward,
     functions::{coerce_to, joined_type},
 };
-use crate::Raises;
+use crate::{CastResolution, Raises};
 
 /// How many arrays an operation over listed operands lists before its
 /// result reads as unlisted.
@@ -127,9 +127,10 @@ pub(super) fn pushed_cast<D: EvalDialect, C: Context>(
         base = underlying;
     }
     let Some(element) = base.element(state.context) else { return Ok(None) };
-    let Some(evaluation) = pushed(state, operand, array, &base, &element)? else {
-        state.volatility = crate::Volatility::Volatile;
-        return Ok(Some(Evaluation::unknown(Some(target))));
+    let evaluation = match pushed(state, operand, array, &base, &element)? {
+        Pushed::Cast(evaluation) => evaluation,
+        Pushed::Missing => return Ok(Some(missing(state, target))),
+        Pushed::Unresolved => return Ok(Some(unresolved(state, target))),
     };
     if base == target {
         if let Some(facts) = state.facts.as_mut() {
@@ -137,9 +138,10 @@ pub(super) fn pushed_cast<D: EvalDialect, C: Context>(
         }
         return Ok(Some(evaluation));
     }
-    let Some(plan) = state.context.explicit_coercion(&base, &target)? else {
-        state.volatility = crate::Volatility::Volatile;
-        return Ok(Some(Evaluation::unknown(Some(target))));
+    let plan = match state.context.explicit_coercion(&base, &target)? {
+        CastResolution::Coercion(plan) => plan,
+        CastResolution::Missing => return Ok(Some(missing(state, target))),
+        CastResolution::Unresolved => return Ok(Some(unresolved(state, target))),
     };
     if state.facts.is_some() {
         state.volatility = state.volatility.max(crate::coercion_volatility(state.context, &plan)?);
@@ -147,69 +149,122 @@ pub(super) fn pushed_cast<D: EvalDialect, C: Context>(
     crate::coercion::apply(state.context, evaluation, &plan, true).map(Some)
 }
 
+/// A pushed cast PostgreSQL refuses for a missing cast before it runs.
+fn missing<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    target: Type<C::Type>,
+) -> Evaluation<C::Type> {
+    state.volatility = crate::Volatility::Volatile;
+    Evaluation::raising(Some(target), Some(pg::CANNOT_COERCE))
+}
+
+/// A pushed cast whose casts the context leaves unresolved.
+fn unresolved<D: EvalDialect, C: Context>(
+    state: &mut State<'_, D, C>,
+    target: Type<C::Type>,
+) -> Evaluation<C::Type> {
+    state.volatility = crate::Volatility::Volatile;
+    Evaluation::unknown(Some(target))
+}
+
+/// A constructor read with the cast pushed into it.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "each constructor returns one, matched at once, so boxing would only allocate"
+)]
+enum Pushed<Handle> {
+    /// The constructor with each element cast.
+    Cast(Evaluation<Handle>),
+    /// An element has no cast to its target, which PostgreSQL refuses.
+    Missing,
+    /// An element's type or cast is unresolved.
+    Unresolved,
+}
+
 /// The constructor `array`, written as `written` under any parentheses, with
 /// each element cast to `element`, or each to `base` when one is a sub-array,
-/// as PostgreSQL's `transformArrayExpr` casts them. `None` when an element's
-/// type or cast is unresolved.
+/// as PostgreSQL's `transformArrayExpr` casts them.
 fn pushed<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     written: &Expr,
     array: &Array,
     base: &Type<C::Type>,
     element: &Type<C::Type>,
-) -> Result<Option<Evaluation<C::Type>>, C::Error> {
+) -> Result<Pushed<C::Type>, C::Error> {
     let inherited = core::mem::replace(&mut state.volatility, crate::Volatility::Immutable);
-    let evaluation = pushed_elements(state, written, array, base, element)?;
-    if let (Some(evaluation), Some(facts)) = (&evaluation, state.facts.as_mut()) {
+    let pushed = pushed_elements(state, written, array, base, element)?;
+    if let (Pushed::Cast(evaluation), Some(facts)) = (&pushed, state.facts.as_mut()) {
         facts.record_nested(written, evaluation, state.volatility);
     }
     state.volatility = inherited.max(state.volatility);
-    Ok(evaluation)
+    Ok(pushed)
 }
 
+/// [`pushed`] before its facts, `Missing` when any element's cast is missing,
+/// since PostgreSQL resolves every element's cast before it runs one.
 fn pushed_elements<D: EvalDialect, C: Context>(
     state: &mut State<'_, D, C>,
     written: &Expr,
     array: &Array,
     base: &Type<C::Type>,
     element: &Type<C::Type>,
-) -> Result<Option<Evaluation<C::Type>>, C::Error> {
+) -> Result<Pushed<C::Type>, C::Error> {
     let mut readings = Vec::with_capacity(array.elem.len());
     let mut multidimensional = false;
+    let mut resolved = true;
     for item in &array.elem {
-        readings.push(if let Expr::Array(inner) = syntax::unnest(item) {
+        if let Expr::Array(inner) = syntax::unnest(item) {
             multidimensional = true;
-            let Some(reading) = pushed(state, item, inner, base, element)? else {
-                return Ok(None);
-            };
-            (true, reading)
+            match pushed(state, item, inner, base, element)? {
+                Pushed::Cast(reading) => readings.push((true, reading)),
+                Pushed::Missing => return Ok(Pushed::Missing),
+                Pushed::Unresolved => resolved = false,
+            }
         } else {
             let reading = forward(state, item)?;
             multidimensional |= reading.scalar(state.context).is_array();
-            (false, reading)
-        });
+            readings.push((false, reading));
+        }
     }
     let target = if multidimensional { base } else { element };
     let unknown = Type::Builtin(BuiltinType::Unknown);
     let mut plans = Vec::with_capacity(readings.len());
     let mut elements = Vec::with_capacity(readings.len());
     for (nested, reading) in readings {
-        if nested || reading.always_raises() {
+        if nested {
             plans.push(None);
-            elements.push(if nested {
-                reading
-            } else {
-                Evaluation::raising(Some(target.clone()), reading.raises().sqlstate())
-            });
+            elements.push(reading);
             continue;
         }
         let source = match reading.ty() {
-            Some(source) => source,
-            None if reading.is_always_null() => &unknown,
-            None => return Ok(None),
+            Some(source) => Some(source),
+            None if reading.is_always_null() => Some(&unknown),
+            None => None,
         };
-        let Some(plan) = state.context.explicit_coercion(source, target)? else {
-            return Ok(None);
+        let resolution = match source {
+            Some(source) => state.context.explicit_coercion(source, target)?,
+            None => CastResolution::Unresolved,
+        };
+        let plan = match resolution {
+            CastResolution::Missing => return Ok(Pushed::Missing),
+            // Only a later missing cast can still decide the reading.
+            _ if !resolved => continue,
+            resolution if reading.always_raises() => {
+                // A raising element keeps its SQLSTATE only where its cast
+                // exists.
+                let sqlstate = reading
+                    .raises()
+                    .sqlstate()
+                    .filter(|_| matches!(resolution, CastResolution::Coercion(_)));
+                plans.push(None);
+                elements.push(Evaluation::raising(Some(target.clone()), sqlstate));
+                continue;
+            }
+            CastResolution::Coercion(plan) => plan,
+            CastResolution::Unresolved => {
+                resolved = false;
+                continue;
+            }
         };
         if state.facts.is_some() {
             state.volatility =
@@ -218,10 +273,13 @@ fn pushed_elements<D: EvalDialect, C: Context>(
         elements.push(crate::coercion::apply(state.context, reading, &plan, true)?);
         plans.push((!plan.steps.is_empty()).then_some(plan));
     }
+    if !resolved {
+        return Ok(Pushed::Unresolved);
+    }
     if let Some(facts) = state.facts.as_mut() {
         facts.pushed_casts.push((super::facts::address(syntax::unnest(written)), plans));
     }
-    Ok(Some(finish(&elements, Some(base.clone()), Raises::Never, state.context)))
+    Ok(Pushed::Cast(finish(&elements, Some(base.clone()), Raises::Never, state.context)))
 }
 
 /// The finished evaluation of the listed `elements` of `array_type`,

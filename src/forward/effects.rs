@@ -7,8 +7,8 @@ use sqlparser::ast::{
 };
 
 use crate::{
-    CalleeKind, Context, EvalDialect, Guarantees, Type, Volatility, resolution_effects, support,
-    syntax,
+    CalleeKind, CastResolution, Context, EvalDialect, Guarantees, Type, Volatility,
+    resolution_effects, support, syntax,
 };
 
 pub(super) fn node<D: EvalDialect, C: Context>(
@@ -202,8 +202,8 @@ fn runs<D: EvalDialect, C: Context>(
                 None => return Ok(Volatility::Volatile),
             };
             match context.explicit_cast(node, source_type)? {
-                Some(plan) => crate::coercion_volatility(context, &plan),
-                None => Ok(Volatility::Volatile),
+                CastResolution::Coercion(plan) => crate::coercion_volatility(context, &plan),
+                CastResolution::Missing | CastResolution::Unresolved => Ok(Volatility::Volatile),
             }
         }
         Expr::Function(call) if !context.has_catalog() => callee_volatility(context, call),
@@ -313,7 +313,7 @@ mod tests {
         };
         let mut context = Catalog {
             operator: Some(OperatorCoercions { operator: 1, left: None, right: None }),
-            explicit: Some(stable),
+            explicit: CastResolution::Coercion(stable),
             ..Catalog::default()
         };
         for expression in ["CAST('1' AS INTEGER) = 1", "CAST(NULL AS INTEGER)"] {
@@ -321,7 +321,7 @@ mod tests {
         }
         assert_eq!(functions(&mut context, "a = 1"), Ok(Volatility::Immutable));
         assert_eq!(functions(&mut context, "CAST(a AS INTEGER)"), Ok(Volatility::Volatile));
-        context.explicit = None;
+        context.explicit = CastResolution::Unresolved;
         assert_eq!(functions(&mut context, "CAST(1 AS INTEGER)"), Ok(Volatility::Volatile));
         context.operator = Some(OperatorCoercions { operator: 5, left: None, right: None });
         assert_eq!(functions(&mut context, "1 = 1"), Err("operator metadata unavailable"));
@@ -333,8 +333,8 @@ mod tests {
     fn a_cast_pushed_into_an_array_runs_its_element_casts() {
         let text = Type::Builtin(BuiltinType::Text);
         let mut context = Catalog {
-            explicit: Some(Coercion { target: text.clone(), steps: vec![] }),
-            coercion: Some(Coercion {
+            explicit: CastResolution::Coercion(Coercion { target: text.clone(), steps: vec![] }),
+            coercion: CastResolution::Coercion(Coercion {
                 target: Type::Builtin(BuiltinType::Integer),
                 steps: vec![CoercionStep::Function(3)],
             }),
@@ -351,7 +351,7 @@ mod tests {
             functions(&mut context, "TRY_CAST(ARRAY['1'] AS INTEGER[])"),
             Ok(Volatility::Immutable)
         );
-        context.coercion = None;
+        context.coercion = CastResolution::Unresolved;
         assert_eq!(functions(&mut context, "ARRAY['1']::INTEGER[]"), Ok(Volatility::Volatile));
     }
 

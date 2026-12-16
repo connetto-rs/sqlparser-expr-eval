@@ -59,9 +59,9 @@ pub use raises::Raises;
 pub use relation::{Order, Relation};
 pub use resolution::{
     ArrayCoercions, CallArgument, CallCoercions, CallResolution, CastDescription,
-    CastFunctionArity, Coercion, CoercionStep, CommonType, CommonTypeKind, MembershipCoercions,
-    MembershipElement, OperatorCoercions, OperatorDescription, PatternCoercions,
-    QuantifiedCoercions, QuantifiedElements, RangeCoercions,
+    CastFunctionArity, CastResolution, Coercion, CoercionStep, CommonType, CommonTypeKind,
+    MembershipCoercions, MembershipElement, OperatorCoercions, OperatorDescription,
+    PatternCoercions, QuantifiedCoercions, QuantifiedElements, RangeCoercions,
 };
 pub use resolution_effects::coercion_volatility;
 pub use scalar::{Collation, ScalarType, TextRules, Type};

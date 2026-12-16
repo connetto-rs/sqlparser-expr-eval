@@ -10,8 +10,8 @@ use sqlparser::{
     parser::Parser,
 };
 use sqlparser_expr_eval::{
-    Callee, CastDescription, Coercion, CoercionStep, Context, Guarantees, OperatorCoercions,
-    OperatorDescription, Raises, Resolved, Type, evaluate,
+    Callee, CastDescription, CastResolution, Coercion, CoercionStep, Context, Guarantees,
+    OperatorCoercions, OperatorDescription, Raises, Resolved, Type, evaluate,
 };
 
 struct Catalog;
@@ -63,13 +63,15 @@ impl Context for Catalog {
         &mut self,
         expression: &Expr,
         _: &Type<Self::Type>,
-    ) -> Result<Option<Coercion<Self::Cast, Self::Type>>, Self::Error> {
-        let Expr::Cast { data_type, .. } = expression else { return Ok(None) };
-        Ok(self.data_type(data_type).map(|target| {
-            Coercion {
+    ) -> Result<CastResolution<Self::Cast, Self::Type>, Self::Error> {
+        let Expr::Cast { data_type, .. } = expression else {
+            return Ok(CastResolution::Unresolved);
+        };
+        Ok(self.data_type(data_type).map_or(CastResolution::Unresolved, |target| {
+            CastResolution::Coercion(Coercion {
                 steps: vec![CoercionStep::LiteralInput { type_name: target.clone() }],
                 target,
-            }
+            })
         }))
     }
 

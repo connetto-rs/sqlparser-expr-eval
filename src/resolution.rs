@@ -66,6 +66,19 @@ pub enum CoercionStep<Cast, Handle> {
     },
 }
 
+/// The context's resolution of an explicit cast between two types.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum CastResolution<Cast, Handle> {
+    /// The conversion the cast applies.
+    Coercion(Coercion<Cast, Handle>),
+    /// Both types resolve and no explicit cast joins them, so PostgreSQL
+    /// refuses the cast with `42846` before it runs the operand.
+    Missing,
+    /// The context does not resolve the cast.
+    #[default]
+    Unresolved,
+}
+
 /// The implementation of a catalog cast.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CastDescription<Function> {
@@ -576,8 +589,8 @@ pub(crate) mod tests {
         pub(crate) common: Option<CommonType<u32, u32>>,
         pub(crate) legacy: bool,
         pub(crate) callees: Vec<Callee<u32>>,
-        pub(crate) explicit: Option<Coercion<u32, u32>>,
-        pub(crate) coercion: Option<Coercion<u32, u32>>,
+        pub(crate) explicit: CastResolution<u32, u32>,
+        pub(crate) coercion: CastResolution<u32, u32>,
     }
 
     impl Context for Catalog {
@@ -717,7 +730,7 @@ pub(crate) mod tests {
             &mut self,
             _: &Expr,
             _: &Type<u32>,
-        ) -> Result<Option<Coercion<u32, u32>>, Self::Error> {
+        ) -> Result<CastResolution<u32, u32>, Self::Error> {
             Ok(self.explicit.clone())
         }
 
@@ -725,7 +738,7 @@ pub(crate) mod tests {
             &mut self,
             _: &Type<u32>,
             _: &Type<u32>,
-        ) -> Result<Option<Coercion<u32, u32>>, Self::Error> {
+        ) -> Result<CastResolution<u32, u32>, Self::Error> {
             Ok(self.coercion.clone())
         }
     }

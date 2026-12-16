@@ -8,9 +8,9 @@ use sqlparser::{
     parser::Parser,
 };
 use sqlparser_expr_eval::{
-    Callee, CalleeKind, CastDescription, CastFunctionArity, Coercion, CoercionStep, Context,
-    Evaluation, Guarantees, NullInput, NullResult, PostgreSqlOptions, Raises, Resolved, Type,
-    Values, Volatility, coerce, evaluate,
+    Callee, CalleeKind, CastDescription, CastFunctionArity, CastResolution, Coercion, CoercionStep,
+    Context, Evaluation, Guarantees, NullInput, NullResult, PostgreSqlOptions, Raises, Resolved,
+    Type, Values, Volatility, coerce, evaluate,
 };
 
 #[derive(Default)]
@@ -100,21 +100,27 @@ impl Context for Catalog {
         &mut self,
         _: &Type<u32>,
         target: &Type<u32>,
-    ) -> Result<Option<Coercion<u32, u32>>, Infallible> {
-        Ok((!self.refuse).then(|| {
-            Coercion {
+    ) -> Result<CastResolution<u32, u32>, Infallible> {
+        Ok(if self.refuse {
+            CastResolution::Unresolved
+        } else {
+            CastResolution::Coercion(Coercion {
                 target: target.clone(),
                 steps: vec![CoercionStep::LiteralInput { type_name: target.clone() }],
-            }
-        }))
+            })
+        })
     }
     fn explicit_cast(
         &mut self,
         expression: &Expr,
         source: &Type<u32>,
-    ) -> Result<Option<Coercion<u32, u32>>, Infallible> {
-        let Expr::Cast { data_type, .. } = expression else { return Ok(None) };
-        let Some(target) = self.data_type(data_type) else { return Ok(None) };
+    ) -> Result<CastResolution<u32, u32>, Infallible> {
+        let Expr::Cast { data_type, .. } = expression else {
+            return Ok(CastResolution::Unresolved);
+        };
+        let Some(target) = self.data_type(data_type) else {
+            return Ok(CastResolution::Unresolved);
+        };
         self.explicit_coercion(source, &target)
     }
 }
