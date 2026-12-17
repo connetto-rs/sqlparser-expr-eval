@@ -69,11 +69,10 @@ pub(super) fn call<C: Context>(
         return Ok(evaluation);
     }
     // A row constructor keeps the collation of each field apart.
-    let collation = state.derived_collation(&argument_evaluations);
     let collation = if support::row_call(state.dialect, function).is_some() {
-        collation.admitted()
+        state.row_collation(&argument_evaluations).admitted()
     } else {
-        collation
+        state.derived_collation(&argument_evaluations)
     };
     if function.over.is_none()
         && expressions.len() == argument_evaluations.len()
@@ -1679,7 +1678,7 @@ pub(super) fn in_target<C: Context>(
                     .map(|kind| *kind == Member::Constant || (nested && *kind == Member::Nested))
                     .collect()
             };
-            let read =
+            let mut read =
                 |constant: &[bool]| list_reading(state, &value, &members, constant, ty.as_ref());
             // A nested query may or may not read a column of the outer row,
             // so one such member is read both ways and several leave the
@@ -1780,14 +1779,13 @@ impl sqlparser::ast::Visitor for MemberWalk {
 /// compare one by one with the untyped literals read as `joined`, the type
 /// of the whole list.
 fn list_reading<C: Context>(
-    state: &State<'_, C>,
+    state: &mut State<'_, C>,
     value: &Evaluation<C::Type>,
     members: &[Evaluation<C::Type>],
     constant: &[bool],
     joined: Option<&Type<C::Type>>,
 ) -> (Outcomes, Raises) {
-    let context = &*state.context;
-    let untyped = |evaluation: &Evaluation<C::Type>, ty: Option<&Type<C::Type>>| {
+    let untyped = |evaluation: &Evaluation<C::Type>, ty: Option<&Type<C::Type>>, context: &C| {
         if evaluation.scalar(context) == ScalarType::UnknownLiteral {
             coerce_to(evaluation.clone(), ty, context)
         } else {
@@ -1798,7 +1796,7 @@ fn list_reading<C: Context>(
         members.iter().zip(constant).filter_map(|(member, constant)| constant.then_some(member));
     let common = if constant.iter().filter(|constant| **constant).count() > 1 {
         constants.try_fold(value.ty().cloned(), |ty, member| {
-            match joined_type(ty.as_ref(), member.ty(), context) {
+            match joined_type(ty.as_ref(), member.ty(), state.context) {
                 (_, true) => None,
                 (joined, false) => Some(joined),
             }
@@ -1817,16 +1815,16 @@ fn list_reading<C: Context>(
     } else {
         CollationMismatch::Never
     };
-    let pairwise = untyped(value, joined);
-    let cast = common.as_ref().map(|common| untyped(value, common.as_ref()));
+    let pairwise = untyped(value, joined, state.context);
+    let cast = common.as_ref().map(|common| untyped(value, common.as_ref(), state.context));
     let mut outcomes = Outcomes::FALSE;
     let mut raises = pairwise.raises();
     for (member, constant) in members.iter().zip(constant) {
         let (value, member) = match (&common, &cast) {
             (Some(common), Some(cast)) if *constant => {
-                (cast, coerce_to(member.clone(), common.as_ref(), context))
+                (cast, coerce_to(member.clone(), common.as_ref(), state.context))
             }
-            _ => (&pairwise, untyped(member, joined)),
+            _ => (&pairwise, untyped(member, joined, state.context)),
         };
         raises |= value.raises() | member.raises();
         let compared = comparison_evals(state, value.clone(), &BinaryOperator::Eq, member);
@@ -2101,7 +2099,7 @@ fn unknown_outcome<Handle: Clone + Ord + Debug>(raises: Raises) -> Evaluation<Ha
 /// an untyped literal read as an array of the value's type. PostgreSQL
 /// refuses an operand of another type.
 fn array_operand<C: Context>(
-    state: &State<'_, C>,
+    state: &mut State<'_, C>,
     value: &Evaluation<C::Type>,
     op: &BinaryOperator,
     operand: Evaluation<C::Type>,
@@ -2155,7 +2153,7 @@ fn array_operand<C: Context>(
 /// The outcomes of `value op ANY/ALL (array)` against one array value of
 /// `element` type, and whether the comparison may raise.
 fn array_outcomes<C: Context>(
-    state: &State<'_, C>,
+    state: &mut State<'_, C>,
     value: &Evaluation<C::Type>,
     op: &BinaryOperator,
     array: &PgArray,

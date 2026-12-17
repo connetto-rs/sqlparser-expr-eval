@@ -13,7 +13,7 @@ use super::{
     },
     State, forward,
 };
-use crate::{CastResolution, Raises};
+use crate::{CastResolution, Raises, raises::Parsing};
 
 /// The forward evaluation of a literal, typed the way PostgreSQL types it.
 pub(super) fn value<H: Clone + Ord + core::fmt::Debug>(value: &ValueWithSpan) -> Evaluation<H> {
@@ -306,9 +306,9 @@ pub(super) fn collate<C: Context>(
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let operand = forward(state, expr)?;
     let rules = TextRules { explicit: true, ..state.context.collation(collation)? };
-    let unidentified = rules.collation == Collation::Unknown;
-    let raises = operand.raises() | Raises::Only(pg::UNDEFINED_OBJECT).when(unidentified);
-    let operand = operand.with_raises(raises);
+    if rules.collation == Collation::Unknown {
+        state.parse(Parsing::may(Raises::Only(pg::UNDEFINED_OBJECT)));
+    }
     if operand.is_untyped() {
         return Ok(operand.with_type(Type::Builtin(BuiltinType::Text)).with_collation(rules));
     }

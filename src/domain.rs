@@ -9,6 +9,7 @@ use sql_values::postgres::{
 
 use super::{
     Context, Raises, ScalarType, TextRules, Type,
+    raises::Parsing,
     scalar::{CollationMismatch, Derived},
 };
 
@@ -498,6 +499,7 @@ pub struct Evaluation<Handle = Infallible> {
     raises: Raises,
     values: Values,
     numeric_scale: Interval<u32>,
+    parsing: Parsing,
 }
 
 impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
@@ -515,8 +517,15 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
         } else {
             TextRules::DEFAULT
         };
-        let mut evaluation =
-            Self { ty, collation, null, raises, values, numeric_scale: Interval::unbounded() };
+        let mut evaluation = Self {
+            ty,
+            collation,
+            null,
+            raises,
+            values,
+            numeric_scale: Interval::unbounded(),
+            parsing: Parsing::default(),
+        };
         evaluation.normalise_builtin();
         evaluation
     }
@@ -645,18 +654,11 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
         evaluation.with_collation_mismatch(derived.mismatch)
     }
 
-    /// The same facts where two explicit collations may clash, raising on
-    /// every row where they do.
+    /// The same facts where two explicit collations may clash, which
+    /// PostgreSQL refuses while it parses the expression.
     #[must_use]
     pub(crate) fn with_collation_mismatch(self, mismatch: CollationMismatch) -> Self {
-        let raises = self.raises | mismatch.raises();
-        match mismatch {
-            CollationMismatch::Never => self,
-            CollationMismatch::Possible => self.with_raises(raises),
-            CollationMismatch::Certain => {
-                self.with_null(false).with_values(Values::none()).with_raises(raises)
-            }
-        }
+        self.with_parsing(mismatch.parsing())
     }
 
     /// The non-`NULL` values it may take.
@@ -873,6 +875,27 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
     #[must_use]
     pub fn with_raises(mut self, raises: Raises) -> Self {
         self.raises = raises;
+        self
+    }
+
+    /// What PostgreSQL may raise while it parses the expression.
+    pub(crate) const fn parsing(&self) -> Parsing {
+        self.parsing
+    }
+
+    /// The same facts where PostgreSQL may raise `parsing` while it parses
+    /// the expression, before anything in it runs, so that an expression it
+    /// refuses raises those errors alone.
+    #[must_use]
+    pub(crate) fn with_parsing(mut self, parsing: Parsing) -> Self {
+        self.parsing |= parsing;
+        if self.parsing.refused {
+            self.null = false;
+            self.values = Values::none();
+            self.raises = self.parsing.raises;
+        } else {
+            self.raises |= self.parsing.raises;
+        }
         self
     }
 
