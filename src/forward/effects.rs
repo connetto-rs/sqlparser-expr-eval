@@ -11,9 +11,8 @@ use crate::{
     resolution_effects, support, syntax,
 };
 
-pub(super) fn node<D: EvalDialect, C: Context>(
-    dialect: &D,
-    options: &D::Options,
+pub(super) fn node<C: Context>(
+    dialect: &dyn EvalDialect<C>,
     context: &mut C,
     expression: &Expr,
 ) -> Result<Volatility, C::Error> {
@@ -21,7 +20,7 @@ pub(super) fn node<D: EvalDialect, C: Context>(
         return Ok(Volatility::Volatile);
     }
     match expression {
-        Expr::Function(_) if support::row_fields(dialect, options, expression).is_some() => {
+        Expr::Function(_) if support::row_fields(dialect, expression).is_some() => {
             Ok(Volatility::Immutable)
         }
         Expr::Interval(interval) if !matches!(interval.value.as_ref(), Expr::Value(_)) => {
@@ -62,9 +61,8 @@ pub(super) fn node<D: EvalDialect, C: Context>(
     }
 }
 
-pub(super) fn skipped<D: EvalDialect, C: Context>(
-    dialect: &D,
-    options: &D::Options,
+pub(super) fn skipped<C: Context>(
+    dialect: &dyn EvalDialect<C>,
     context: &mut C,
     expression: &Expr,
     depth: u32,
@@ -82,7 +80,7 @@ pub(super) fn skipped<D: EvalDialect, C: Context>(
         if context.has_catalog() && matches!(expression, Expr::Cast { .. }) {
             return Ok(Volatility::Volatile);
         }
-        result = result.max(node(dialect, options, context, expression)?);
+        result = result.max(node(dialect, context, expression)?);
         if result == Volatility::Volatile {
             return Ok(result);
         }
@@ -139,13 +137,12 @@ impl<'expression> Extend<&'expression Expr> for DepthChildren<'_, 'expression> {
 /// # Errors
 ///
 /// Returns the context's resolution error.
-pub fn function_volatility<D: EvalDialect, C: Context>(
+pub fn function_volatility<C: Context>(
     expression: &Expr,
-    dialect: &D,
-    options: &D::Options,
+    dialect: &dyn EvalDialect<C>,
     context: &mut C,
 ) -> Result<Volatility, C::Error> {
-    let mut walk = FunctionWalk { dialect, options, context, most: Volatility::Immutable };
+    let mut walk = FunctionWalk { dialect, context, most: Volatility::Immutable };
     match sqlparser_walk::walk(expression, &mut walk) {
         ControlFlow::Continue(()) => Ok(walk.most),
         ControlFlow::Break(None) => Ok(Volatility::Volatile),
@@ -155,18 +152,17 @@ pub fn function_volatility<D: EvalDialect, C: Context>(
 
 /// Visits each node [`function_volatility`] reads, keeping the most volatile
 /// function seen, and stops at a `Volatile` one or a resolution error.
-struct FunctionWalk<'a, D: EvalDialect, C: Context> {
-    dialect: &'a D,
-    options: &'a D::Options,
+struct FunctionWalk<'a, C: Context> {
+    dialect: &'a dyn EvalDialect<C>,
     context: &'a mut C,
     most: Volatility,
 }
 
-impl<D: EvalDialect, C: Context> Visitor for FunctionWalk<'_, D, C> {
+impl<C: Context> Visitor for FunctionWalk<'_, C> {
     type Break = Option<C::Error>;
 
     fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<Self::Break> {
-        match runs(self.dialect, self.options, self.context, expression) {
+        match runs(self.dialect, self.context, expression) {
             Ok(Volatility::Volatile) => ControlFlow::Break(None),
             Ok(volatility) => {
                 self.most = self.most.max(volatility);
@@ -178,23 +174,22 @@ impl<D: EvalDialect, C: Context> Visitor for FunctionWalk<'_, D, C> {
 }
 
 /// The most volatile function `node` itself runs, apart from its operands.
-fn runs<D: EvalDialect, C: Context>(
-    dialect: &D,
-    options: &D::Options,
+fn runs<C: Context>(
+    dialect: &dyn EvalDialect<C>,
     context: &mut C,
     node: &Expr,
 ) -> Result<Volatility, C::Error> {
     match node {
-        Expr::Function(_) if support::row_fields(dialect, options, node).is_some() => {
+        Expr::Function(_) if support::row_fields(dialect, node).is_some() => {
             Ok(Volatility::Immutable)
         }
         Expr::Cast { expr, data_type, .. } if context.has_catalog() => {
             if let Some(volatility) =
-                super::pushed_cast_volatility(node, expr, data_type, dialect, options, context)?
+                super::pushed_cast_volatility(node, expr, data_type, dialect, context)?
             {
                 return Ok(volatility);
             }
-            let source = super::evaluate(expr, dialect, options, context, &Guarantees::new())?;
+            let source = super::evaluate(expr, dialect, context, &Guarantees::new())?;
             let unknown = Type::Builtin(BuiltinType::Unknown);
             let source_type = match source.ty() {
                 Some(source_type) => source_type,
@@ -248,21 +243,16 @@ mod tests {
 
     use super::*;
     use crate::{
-        Coercion, CoercionStep, CommonType, OperatorCoercions, PostgreSqlOptions,
+        Coercion, CoercionStep, CommonType, OperatorCoercions,
         resolution::tests::{Catalog, callee, parse},
     };
 
     fn functions(context: &mut Catalog, expression: &str) -> Result<Volatility, &'static str> {
-        function_volatility(
-            &parse(expression),
-            &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
-            context,
-        )
+        function_volatility(&parse(expression), &PostgreSqlDialect {}, context)
     }
 
     fn postgres_node(context: &mut Catalog, expression: &str) -> Result<Volatility, &'static str> {
-        node(&PostgreSqlDialect {}, &PostgreSqlOptions::default(), context, &parse(expression))
+        node(&PostgreSqlDialect {}, context, &parse(expression))
     }
 
     fn postgres_skipped(
@@ -270,13 +260,7 @@ mod tests {
         expression: &str,
         depth: u32,
     ) -> Result<Volatility, &'static str> {
-        skipped(
-            &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
-            context,
-            &parse(expression),
-            depth,
-        )
+        skipped(&PostgreSqlDialect {}, context, &parse(expression), depth)
     }
 
     /// Without a catalog a call reads through its listed callees, and only an
@@ -378,10 +362,10 @@ mod tests {
         let mut context = Catalog::default();
         let call = parse("ROW(1)");
         assert_eq!(
-            function_volatility(&call, &SQLiteDialect {}, &(), &mut context),
+            function_volatility(&call, &SQLiteDialect {}, &mut context),
             Ok(Volatility::Volatile)
         );
-        assert_eq!(node(&SQLiteDialect {}, &(), &mut context, &call), Ok(Volatility::Volatile));
+        assert_eq!(node(&SQLiteDialect {}, &mut context, &call), Ok(Volatility::Volatile));
     }
 
     #[test]

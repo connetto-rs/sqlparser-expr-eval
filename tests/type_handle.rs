@@ -10,8 +10,7 @@ use sqlparser::{
     parser::Parser,
 };
 use sqlparser_expr_eval::{
-    Callee, Context, Evaluation, Guarantees, PostgreSqlOptions, Raises, Resolved, Type, evaluate,
-    sqlstate::pg,
+    Callee, Context, Evaluation, Guarantees, Raises, Resolved, Type, evaluate, sqlstate::pg,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -87,14 +86,8 @@ fn read(sql: &str) -> Result<Evaluation<Handle>, sqlparser::parser::ParserError>
     let expression = Parser::new(&PostgreSqlDialect {}).try_with_sql(sql)?.parse_expr()?;
     let mut catalog =
         Catalog { labels: vec!["urgent".into(), "routine".into(), "deferred".into()] };
-    Ok(evaluate(
-        &expression,
-        &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
-        &mut catalog,
-        &Guarantees::new(),
-    )
-    .unwrap_or_else(|never| match never {}))
+    Ok(evaluate(&expression, &PostgreSqlDialect {}, &mut catalog, &Guarantees::new())
+        .unwrap_or_else(|never| match never {}))
 }
 
 #[test]

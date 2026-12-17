@@ -11,7 +11,6 @@ use super::{
     super::{
         backward::CmpOp,
         context::{Context, Volatility},
-        dialect::EvalDialect,
         domain::{Evaluation, Interval, Outcomes, Unlisted, Values},
         guarantees::Guarantees,
         scalar::{self, Ordered, ScalarType, TextRules, Type, ValueOrder},
@@ -178,8 +177,8 @@ impl Compared {
 }
 
 /// The comparison of two already-evaluated operands under the dialect.
-pub(super) fn comparison_evals<D: EvalDialect, C: Context>(
-    state: &State<'_, D, C>,
+pub(super) fn comparison_evals<C: Context>(
+    state: &State<'_, C>,
     left: Evaluation<C::Type>,
     op: &BinaryOperator,
     right: Evaluation<C::Type>,
@@ -189,8 +188,7 @@ pub(super) fn comparison_evals<D: EvalDialect, C: Context>(
         return Compared { rows: RowKinds::NONE, null: false, raises };
     }
     let null = left.may_be_null() || right.may_be_null();
-    let Comparison { rows, raises } =
-        state.dialect.comparison(left, op, right, state.options, state.context);
+    let Comparison { rows, raises } = state.dialect.comparison(left, op, right, state.context);
     Compared { rows, null, raises }
 }
 
@@ -696,8 +694,8 @@ fn ordered_pairs<T: Ord>(
 }
 
 /// The comparison of two expressions, forward.
-pub(super) fn comparison<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn comparison<C: Context>(
+    state: &mut State<'_, C>,
     left: &Expr,
     op: &BinaryOperator,
     right: &Expr,
@@ -707,8 +705,8 @@ pub(super) fn comparison<D: EvalDialect, C: Context>(
     comparison_values(state, (left, left_evaluation), op, (right, right_evaluation), true)
 }
 
-pub(super) fn comparison_values<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn comparison_values<C: Context>(
+    state: &mut State<'_, C>,
     (left, left_evaluation): (&Expr, Evaluation<C::Type>),
     op: &BinaryOperator,
     (right, right_evaluation): (&Expr, Evaluation<C::Type>),
@@ -794,13 +792,13 @@ pub(super) fn raise_settles<C: Context>(
 
 /// [`raises_through`] under the dialect, reading the operands' plans only
 /// when one always raises.
-fn strict_raises<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn strict_raises<C: Context>(
+    state: &mut State<'_, C>,
     (left, left_evaluation): (&Expr, &Evaluation<C::Type>),
     (right, right_evaluation): (&Expr, &Evaluation<C::Type>),
 ) -> Result<bool, C::Error> {
     if !(left_evaluation.always_raises() || right_evaluation.always_raises())
-        || !state.dialect.strict_operators_raise_with_operands(state.options)
+        || !state.dialect.strict_operators_raise_with_operands()
     {
         return Ok(false);
     }
@@ -812,18 +810,13 @@ fn strict_raises<D: EvalDialect, C: Context>(
 /// The comparison of the operands `left` and `right` read as their
 /// evaluations, kept to the orders the guarantees relate the two operands
 /// in.
-fn related<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn related<C: Context>(
+    state: &mut State<'_, C>,
     (left, left_evaluation): (&Expr, Evaluation<C::Type>),
     op: &BinaryOperator,
     (right, right_evaluation): (&Expr, Evaluation<C::Type>),
 ) -> Result<Compared, C::Error> {
-    let order = state.dialect.comparison_order(
-        &left_evaluation,
-        &right_evaluation,
-        state.options,
-        state.context,
-    );
+    let order = state.dialect.comparison_order(&left_evaluation, &right_evaluation, state.context);
     let mut compared = comparison_evals(state, left_evaluation, op, right_evaluation);
     let (left, right) = (syntax::unnest(left), syntax::unnest(right));
     let (Some(order), Some(operator)) = (order, CmpOp::of(op).map(CmpOp::relation)) else {
@@ -834,8 +827,8 @@ fn related<D: EvalDialect, C: Context>(
         return Ok(compared);
     }
     let (Some(left), Some(right)) = (
-        crate::support::subject(state.dialect, state.options, state.context, left)?,
-        crate::support::subject(state.dialect, state.options, state.context, right)?,
+        crate::support::subject(state.dialect, state.context, left)?,
+        crate::support::subject(state.dialect, state.context, right)?,
     ) else {
         return Ok(compared);
     };
@@ -849,8 +842,8 @@ fn related<D: EvalDialect, C: Context>(
 }
 
 /// `[ NOT ] BETWEEN`, forward.
-pub(super) fn between<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn between<C: Context>(
+    state: &mut State<'_, C>,
     expr: &Expr,
     low: &Expr,
     high: &Expr,
@@ -867,25 +860,20 @@ pub(super) fn between<D: EvalDialect, C: Context>(
 }
 
 /// The operator of a binary expression, forward.
-pub(super) fn binary<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn binary<C: Context>(
+    state: &mut State<'_, C>,
     left: &Expr,
     op: &BinaryOperator,
     right: &Expr,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     if let Some((left_fields, right_fields)) =
-        support::row_equality_operands(state.dialect, state.options, left, op, right)
+        support::row_equality_operands(state.dialect, left, op, right)
     {
         return super::rows::comparison(state, &left_fields, op, &right_fields);
     }
     match op {
-        BinaryOperator::Eq => {
-            if let Some(operand) = state.dialect.null_equals_operand(left, right, state.options) {
-                return super::functions::is_null(state, operand, false);
-            }
-            comparison(state, left, op, right)
-        }
-        BinaryOperator::NotEq
+        BinaryOperator::Eq
+        | BinaryOperator::NotEq
         | BinaryOperator::Lt
         | BinaryOperator::LtEq
         | BinaryOperator::Gt
@@ -907,7 +895,7 @@ pub(super) fn binary<D: EvalDialect, C: Context>(
             let negated = *op == BinaryOperator::PGRegexNotMatch;
             Ok(state
                 .dialect
-                .regex_match(&subject, negated, &pattern, state.options, state.context)
+                .regex_match(&subject, negated, &pattern, state.context)
                 .unwrap_or_else(|| {
                     Evaluation::new(None, true, Raises::Any, Values::Unlisted(Unlisted::any()))
                 }))
@@ -915,7 +903,7 @@ pub(super) fn binary<D: EvalDialect, C: Context>(
         BinaryOperator::Glob => {
             let subject = forward(state, left)?;
             let pattern = forward(state, right)?;
-            Ok(state.dialect.glob_match(&subject, &pattern, state.options).unwrap_or_else(|| {
+            Ok(state.dialect.glob_match(&subject, &pattern).unwrap_or_else(|| {
                 Evaluation::new(None, true, Raises::Any, Values::Unlisted(Unlisted::any()))
             }))
         }
@@ -938,8 +926,8 @@ pub(super) fn binary<D: EvalDialect, C: Context>(
 /// iteratively. While the path budget holds, a term is read under what each
 /// outcome of the prefix seen so far implies, so the terms stay correlated;
 /// past the budget, the terms read independently under the base guarantees.
-pub(super) fn and_or<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn and_or<C: Context>(
+    state: &mut State<'_, C>,
     terms: &[&Expr],
     operands: [&Expr; 2],
     and: bool,
@@ -948,7 +936,7 @@ pub(super) fn and_or<D: EvalDialect, C: Context>(
         state.scope.chain = true;
     }
     let combine = if and { support::and_outcomes_set } else { support::or_outcomes_set };
-    if state.dialect.folds_deciding_constants(state.options)
+    if state.dialect.folds_deciding_constants()
         && let Some(error) = folded_chain(state, terms, and)?
     {
         if let Some(facts) = state.facts.as_mut() {
@@ -989,7 +977,6 @@ pub(super) fn and_or<D: EvalDialect, C: Context>(
                     super::evaluate_within(
                         term,
                         state.dialect,
-                        state.options,
                         state.context,
                         guarantee,
                         state.budget,
@@ -1014,7 +1001,6 @@ pub(super) fn and_or<D: EvalDialect, C: Context>(
                 super::evaluate_within(
                     term,
                     state.dialect,
-                    state.options,
                     state.context,
                     state.guarantees,
                     state.budget,
@@ -1064,8 +1050,8 @@ fn record_chain_aliases<Handle, Cast>(
     }
 }
 
-pub(super) fn record_chain<'expression, D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn record_chain<'expression, C: Context>(
+    state: &mut State<'_, C>,
     operands: [&'expression Expr; 2],
     and: bool,
 ) -> Result<Vec<&'expression Expr>, C::Error> {
@@ -1119,8 +1105,8 @@ pub(super) fn record_chain<'expression, D: EvalDialect, C: Context>(
     Ok(terms)
 }
 
-fn record_chain_readings<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn record_chain_readings<C: Context>(
+    state: &mut State<'_, C>,
     terms: &[&Expr],
     and: bool,
 ) -> Result<(), C::Error> {
@@ -1136,7 +1122,6 @@ fn record_chain_readings<D: EvalDialect, C: Context>(
             term,
             &restrictions,
             state.dialect,
-            state.options,
             state.context,
             state.guarantees,
             state.budget,
@@ -1156,7 +1141,6 @@ fn record_chain_readings<D: EvalDialect, C: Context>(
         let decisive = super::evaluate_within(
             terms[position],
             state.dialect,
-            state.options,
             state.context,
             &decisive,
             state.budget,
@@ -1165,7 +1149,6 @@ fn record_chain_readings<D: EvalDialect, C: Context>(
         let non_deciding = super::evaluate_within(
             terms[position],
             state.dialect,
-            state.options,
             state.context,
             &non_deciding,
             state.budget,
@@ -1205,9 +1188,9 @@ impl<R: Ord + Clone, Handle: Clone + Ord + Debug> Prefix<R, Handle> {
     }
 
     /// The prefix extended by `term`, the chain being read under `base`.
-    fn advanced<D: EvalDialect, C: Context<Reference = R, Type = Handle>>(
+    fn advanced<C: Context<Reference = R, Type = Handle>>(
         self,
-        state: &mut State<'_, D, C>,
+        state: &mut State<'_, C>,
         term: &Expr,
         base: &Guarantees<R, Handle>,
         and: bool,
@@ -1258,8 +1241,8 @@ impl<R: Ord + Clone, Handle: Clone + Ord + Debug> Prefix<R, Handle> {
 /// `true` under `OR`, `None` when no term folds to that constant. Nested
 /// chains of the same operator flatten into the chain, and the planner
 /// folds the constants of every term before the deciding one.
-pub(super) fn folded_chain<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn folded_chain<C: Context>(
+    state: &mut State<'_, C>,
     terms: &[&Expr],
     and: bool,
 ) -> Result<Option<bool>, C::Error> {
@@ -1303,7 +1286,6 @@ pub(super) fn folded_chain<D: EvalDialect, C: Context>(
             if !visited {
                 state.volatility = state.volatility.max(super::effects::skipped(
                     state.dialect,
-                    state.options,
                     state.context,
                     term,
                     state.depth,
@@ -1326,8 +1308,8 @@ pub(super) fn folded_chain<D: EvalDialect, C: Context>(
 /// time. A call that may reach an inlinable callee or one the context does
 /// not know, or a node without operands to walk, such as a subquery, may
 /// raise wherever it raises.
-fn folding_may_raise<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn folding_may_raise<C: Context>(
+    state: &mut State<'_, C>,
     expression: &Expr,
 ) -> Result<bool, C::Error> {
     let mut stack = vec![expression];
@@ -1386,13 +1368,12 @@ fn folding_may_raise<D: EvalDialect, C: Context>(
 /// on one term for each `(base, outcomes)` request, drawing on the pass's
 /// budget. Requests on equal bases share one backward pass, and an
 /// impossible base implies impossible guarantees without one.
-fn narrow_each<D, C, Reference, Handle, Error, const N: usize>(
-    state: &mut State<'_, D, C>,
+fn narrow_each<C, Reference, Handle, Error, const N: usize>(
+    state: &mut State<'_, C>,
     term: &Expr,
     requests: [(&Guarantees<Reference, Handle>, Outcomes); N],
 ) -> Result<[Guarantees<Reference, Handle>; N], Error>
 where
-    D: EvalDialect,
     C: Context<Reference = Reference, Type = Handle, Error = Error>,
     Reference: Clone + Ord,
     Handle: Clone + Ord + Debug,
@@ -1415,7 +1396,6 @@ where
             term,
             &outcomes,
             state.dialect,
-            state.options,
             state.context,
             base,
             state.budget,
@@ -1430,8 +1410,8 @@ where
 }
 
 /// The unary operator of an expression, forward.
-pub(super) fn unary<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn unary<C: Context>(
+    state: &mut State<'_, C>,
     op: UnaryOperator,
     expr: &Expr,
 ) -> Result<Evaluation<C::Type>, C::Error> {
@@ -1450,7 +1430,7 @@ pub(super) fn unary<D: EvalDialect, C: Context>(
         UnaryOperator::Minus => negate(state, expr),
         UnaryOperator::Plus => {
             let inner = forward(state, expr)?;
-            if state.dialect.unary_plus_preserves(&inner, state.options, state.context) {
+            if state.dialect.unary_plus_preserves(&inner, state.context) {
                 let ty = inner.ty().cloned().map(without_numeric_typmod);
                 return Ok(inner.with_type(ty));
             }
@@ -1464,9 +1444,7 @@ pub(super) fn unary<D: EvalDialect, C: Context>(
         }
         _ => {
             let inner = forward(state, expr)?;
-            if let Some(result) =
-                state.dialect.prefix_operator(op, &inner, state.options, state.context)
-            {
+            if let Some(result) = state.dialect.prefix_operator(op, &inner, state.context) {
                 return Ok(result);
             }
             // An operator the reading does not model may raise or answer
@@ -1501,8 +1479,8 @@ fn chain_class(op: &BinaryOperator) -> Option<Class> {
 /// precedence class, walked iteratively so a long spine keeps the stack flat:
 /// the leftmost operand is read once, then the (operator, right operand)
 /// pairs fold upward.
-fn left_deep<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn left_deep<C: Context>(
+    state: &mut State<'_, C>,
     left: &Expr,
     op: &BinaryOperator,
     right: &Expr,
@@ -1525,7 +1503,7 @@ fn left_deep<D: EvalDialect, C: Context>(
         spine = l;
         triples.push((o, spine, r));
     }
-    let strict = state.dialect.strict_operators_raise_with_operands(state.options);
+    let strict = state.dialect.strict_operators_raise_with_operands();
     // The folded prefix's plan, read once an operand always raises and then
     // carried up so a long spine is walked once.
     let mut planned: Option<Planned> = None;
@@ -1576,8 +1554,8 @@ fn left_deep<D: EvalDialect, C: Context>(
 }
 
 /// The combination of two already-evaluated operands of `left || right`.
-fn concat_combine<D: EvalDialect, C: Context>(
-    state: &State<'_, D, C>,
+fn concat_combine<C: Context>(
+    state: &State<'_, C>,
     left: &Evaluation<C::Type>,
     right: &Evaluation<C::Type>,
 ) -> Evaluation<C::Type> {
@@ -1611,7 +1589,7 @@ fn concat_combine<D: EvalDialect, C: Context>(
     if left.is_always_null() || right.is_always_null() {
         return Evaluation::null(Type::Builtin(BuiltinType::Text)).with_raises(raises);
     }
-    if let Some(folded) = state.dialect.concat(left, right, state.options, state.context) {
+    if let Some(folded) = state.dialect.concat(left, right, state.context) {
         return folded;
     }
     Evaluation::new(
@@ -1624,8 +1602,8 @@ fn concat_combine<D: EvalDialect, C: Context>(
 
 /// The combination of two already-evaluated operands of a numeric operator,
 /// deferring the fold and the bounds to the dialect.
-fn arithmetic_combine<D: EvalDialect, C: Context>(
-    state: &State<'_, D, C>,
+fn arithmetic_combine<C: Context>(
+    state: &State<'_, C>,
     left: Evaluation<C::Type>,
     op: &BinaryOperator,
     right: Evaluation<C::Type>,
@@ -1637,7 +1615,7 @@ fn arithmetic_combine<D: EvalDialect, C: Context>(
     if left.is_impossible() || right.is_impossible() {
         return Evaluation::impossible(None);
     }
-    state.dialect.arithmetic(&left, op, &right, state.options, state.context)
+    state.dialect.arithmetic(&left, op, &right, state.context)
 }
 
 /// The type a numeric binary operator resolves to.
@@ -1815,8 +1793,8 @@ pub(crate) fn interval_contains_zero(interval: &Interval<PgNumeric>) -> bool {
     low_ok && high_ok
 }
 
-pub(super) fn signed_literal<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn signed_literal<C: Context>(
+    state: &mut State<'_, C>,
     expr: &Expr,
 ) -> Option<Evaluation<C::Type>> {
     // A minus chain over a number literal folds into the literal, typed the
@@ -1855,8 +1833,8 @@ pub(super) fn signed_literal<D: EvalDialect, C: Context>(
 }
 
 /// The forward evaluation of `-expr`.
-fn negate<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn negate<C: Context>(
+    state: &mut State<'_, C>,
     expr: &Expr,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let inner = forward(state, expr)?;
@@ -2021,7 +1999,6 @@ mod tests {
             let result = evaluate(
                 &parse(expression),
                 &PostgreSqlDialect {},
-                &PostgreSqlOptions::default(),
                 &mut context,
                 &Guarantees::new(),
             )
@@ -2049,7 +2026,6 @@ mod tests {
         domain::{Evaluation, Interval, Unlisted, Values},
         forward::{evaluate, evaluate_within},
         guarantees::{Guarantees, Subject},
-        postgres::PostgreSqlOptions,
         scalar::{TextRules, Type},
         test_context::{ColumnContext, parse, read, read_default},
     };
@@ -2077,14 +2053,7 @@ mod tests {
         guarantees: &Guarantees<String>,
         sql: &str,
     ) -> Evaluation {
-        evaluate(
-            &parse(sql),
-            &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
-            &mut context,
-            guarantees,
-        )
-        .expect("resolves")
+        evaluate(&parse(sql), &PostgreSqlDialect {}, &mut context, guarantees).expect("resolves")
     }
 
     fn int4(values: Values) -> Evaluation {
@@ -2475,7 +2444,6 @@ mod tests {
         let result = evaluate_within(
             &expression,
             &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
             &mut ColumnContext::new().with_column("x", int4_unlisted()),
             &Guarantees::new(),
             &budget,
@@ -2504,7 +2472,6 @@ mod tests {
         let result = evaluate(
             &expression,
             &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
             &mut ColumnContext::new(),
             &Guarantees::new(),
         )
@@ -2576,7 +2543,6 @@ mod tests {
         let result = evaluate(
             &expression,
             &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
             &mut ColumnContext::new(),
             &Guarantees::new(),
         )
@@ -2728,7 +2694,6 @@ mod tests {
             evaluate(
                 &parse(sql),
                 &sqlparser::dialect::GenericDialect,
-                &(),
                 &mut ColumnContext::new().with_column(
                     "f",
                     Evaluation::<core::convert::Infallible>::new(
@@ -3151,7 +3116,6 @@ mod tests {
         let negated = super::super::evaluate(
             &parse("-f"),
             &sqlparser::dialect::GenericDialect,
-            &(),
             &mut ColumnContext::new().with_column("f", float),
             &Guarantees::new(),
         )

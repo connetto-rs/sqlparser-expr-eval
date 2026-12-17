@@ -9,8 +9,8 @@ use sqlparser::{
 };
 use sqlparser_expr_eval::{
     Builtin, Callee, CalleeKind, Collation, Evaluation, Guarantees, Interval, NullInput,
-    NullResult, Order, Outcomes, Planning, PostgreSqlOptions, QueryEvaluation, Raises, Relation,
-    Rows, Subject, TextRules, Type, Values, Volatility, evaluate, implied,
+    NullResult, Order, Outcomes, Planning, QueryEvaluation, Raises, Relation, Rows, Subject,
+    TextRules, Type, Values, Volatility, evaluate, implied,
     sql_values::postgres::{
         BuiltinType, CharLength, IntervalTypmod, PgArray, PgFloat4, PgFloat8, PgNumeric, PgValue,
         TimePrecision,
@@ -39,16 +39,13 @@ impl Ctx {
 /// Reads `sql` under PostgreSQL with no settings.
 fn read(mut context: Ctx, sql: &str) -> Evaluation<String> {
     let dialect = PostgreSqlDialect {};
-    let options = PostgreSqlOptions::default();
-    evaluate(&parse(sql), &dialect, &options, &mut context, &Guarantees::new())
-        .expect("the context resolves")
+    evaluate(&parse(sql), &dialect, &mut context, &Guarantees::new()).expect("the context resolves")
 }
 
 /// Reads `sql` and returns the guarantee it places under the given outcomes.
 fn restrict(mut context: Ctx, sql: &str, outcomes: Outcomes) -> Guarantees<String, String> {
     let dialect = PostgreSqlDialect {};
-    let options = PostgreSqlOptions::default();
-    implied(&parse(sql), outcomes, &dialect, &options, &mut context, &Guarantees::new())
+    implied(&parse(sql), outcomes, &dialect, &mut context, &Guarantees::new())
         .expect("the context resolves")
 }
 
@@ -1032,9 +1029,8 @@ fn null_counting() -> Ctx {
 /// The outcomes `asked` may take on the rows where `held` is true.
 fn truth_under(held: &str, asked: &str) -> Outcomes {
     let dialect = PostgreSqlDialect {};
-    let options = PostgreSqlOptions::default();
     let guarantees = restrict(null_counting(), held, Outcomes::TRUE);
-    evaluate(&parse(asked), &dialect, &options, &mut null_counting(), &guarantees)
+    evaluate(&parse(asked), &dialect, &mut null_counting(), &guarantees)
         .expect("the context resolves")
         .outcomes()
 }
@@ -2179,14 +2175,9 @@ fn sqrt_raises_only_on_a_negative_argument() {
     let numeric = || context(BuiltinType::Numeric(None));
     assert_eq!(read(numeric(), "sqrt(n)").raises(), negative);
     let nonnegative = restrict(numeric(), "n >= 0", Outcomes::TRUE);
-    let evaluation = evaluate(
-        &parse("sqrt(n)"),
-        &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
-        &mut numeric(),
-        &nonnegative,
-    )
-    .expect("the context resolves");
+    let evaluation =
+        evaluate(&parse("sqrt(n)"), &PostgreSqlDialect {}, &mut numeric(), &nonnegative)
+            .expect("the context resolves");
     assert_eq!(evaluation.raises(), Raises::Never);
     // An untyped literal is read through the numeric input, which may refuse
     // it.
@@ -2343,8 +2334,7 @@ fn outcomes_under(
     guarantees: &Guarantees<String, String>,
 ) -> Outcomes {
     let dialect = PostgreSqlDialect {};
-    let options = PostgreSqlOptions::default();
-    evaluate(&parse(sql), &dialect, &options, &mut context, guarantees)
+    evaluate(&parse(sql), &dialect, &mut context, guarantees)
         .expect("the context resolves")
         .outcomes()
 }
@@ -3595,7 +3585,7 @@ fn special_syntax_stays_unknown_under_the_generic_dialect() {
             .parse_expr()
             .expect("parses");
         let evaluation =
-            evaluate(&expression, &GenericDialect {}, &(), &mut context, &Guarantees::new())
+            evaluate(&expression, &GenericDialect {}, &mut context, &Guarantees::new())
                 .expect("the context resolves");
         assert_eq!(evaluation.ty(), None, "{sql}");
         assert!(evaluation.may_raise(), "{sql}");
@@ -3612,23 +3602,15 @@ fn an_oracle_character_counting_like_is_read_as_a_form_the_reading_does_not_mode
             .expect("parses")
     };
     let dialect = PostgreSqlDialect {};
-    let options = PostgreSqlOptions::default();
     let reading = |sql: &str| {
-        evaluate(&parse_generic(sql), &dialect, &options, &mut context(), &Guarantees::new())
+        evaluate(&parse_generic(sql), &dialect, &mut context(), &Guarantees::new())
             .expect("the context resolves")
     };
     let guarantee = |sql: &str| {
-        implied(
-            &parse_generic(sql),
-            Outcomes::TRUE,
-            &dialect,
-            &options,
-            &mut context(),
-            &Guarantees::new(),
-        )
-        .expect("the context resolves")
-        .reference(&"x".to_string())
-        .cloned()
+        implied(&parse_generic(sql), Outcomes::TRUE, &dialect, &mut context(), &Guarantees::new())
+            .expect("the context resolves")
+            .reference(&"x".to_string())
+            .cloned()
     };
     assert!(!reading("'abc' LIKE 'a%'").may_be_null());
     assert!(guarantee("x LIKE 'a'").is_some_and(|x| !x.may_be_null()));
@@ -3799,14 +3781,9 @@ fn elapsed_time_between_bound_instants_settles() {
             "now_at - INTERVAL '30 minutes' > excised_at",
             "extract(epoch from (now_at - excised_at)) > 1800",
         ] {
-            let evaluation = evaluate(
-                &parse(sql),
-                &PostgreSqlDialect {},
-                &PostgreSqlOptions::default(),
-                &mut bound,
-                &Guarantees::new(),
-            )
-            .expect("the context resolves");
+            let evaluation =
+                evaluate(&parse(sql), &PostgreSqlDialect {}, &mut bound, &Guarantees::new())
+                    .expect("the context resolves");
             assert_eq!(evaluation.constant(), Some(&PgValue::Boolean(elapsed)), "{sql}");
             assert!(!evaluation.may_raise(), "{sql}");
             assert!(!evaluation.may_be_null(), "{sql}");

@@ -10,9 +10,8 @@ use sqlparser::{
 };
 use sqlparser_expr_eval::{
     Callee, CastResolution, Coercion, CoercionStep, CommonType, CommonTypeKind, Context,
-    Evaluation, EvaluationSettings, ExpressionFacts, Guarantees, PostgreSqlOptions, Raises,
-    Resolved, Type, Volatility, builtin_type, evaluate_with_facts,
-    sql_values::postgres::BuiltinType, sqlstate::pg,
+    Evaluation, EvaluationSettings, ExpressionFacts, Guarantees, Raises, Resolved, Type,
+    Volatility, builtin_type, evaluate_with_facts, sql_values::postgres::BuiltinType, sqlstate::pg,
 };
 
 /// The domain `d` over `text[]`.
@@ -153,7 +152,6 @@ fn facts<'expression>(
     evaluate_with_facts(
         expression,
         &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
         catalog,
         &Guarantees::new(),
         EvaluationSettings::default(),

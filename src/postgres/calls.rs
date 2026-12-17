@@ -261,7 +261,7 @@ pub(super) fn truncated_clock(call: &sqlparser::ast::Function) -> crate::ClockRe
     use sqlparser::ast::{FunctionArg::Unnamed, FunctionArgExpr::Expr};
 
     use crate::{
-        ClockReading, EvalDialect,
+        ClockReading, ContextFreeDialect,
         clock::{arguments, is_coarse_unit},
     };
     let reading = clock_reading(call);

@@ -1135,7 +1135,6 @@ mod tests {
             crate::evaluate(
                 &crate::test_context::parse(condition),
                 &sqlparser::dialect::PostgreSqlDialect {},
-                &crate::PostgreSqlOptions::default(),
                 &mut context,
                 &crate::Guarantees::new(),
             )
@@ -1160,7 +1159,6 @@ mod tests {
             let evaluation = crate::evaluate(
                 &crate::test_context::parse(expression),
                 &sqlparser::dialect::PostgreSqlDialect {},
-                &crate::PostgreSqlOptions::default(),
                 &mut context,
                 &crate::Guarantees::new(),
             )
@@ -1188,12 +1186,8 @@ mod tests {
         for other in [&domain, &enumeration, &literal] {
             for (left, right) in [(&domain, other), (other, &domain)] {
                 assert_eq!(
-                    sqlparser::dialect::PostgreSqlDialect {}.comparison_order(
-                        left,
-                        right,
-                        &crate::PostgreSqlOptions::default(),
-                        &context,
-                    ),
+                    sqlparser::dialect::PostgreSqlDialect {}
+                        .comparison_order(left, right, &context,),
                     None,
                 );
             }

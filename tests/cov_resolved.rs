@@ -137,14 +137,8 @@ fn expression(source: &str) -> Expr {
 
 /// Evaluates an expression against the supplied catalog.
 fn reading(source: &str, catalog: &mut Catalog) -> Evaluation<u32> {
-    evaluate(
-        &expression(source),
-        &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
-        catalog,
-        &Guarantees::new(),
-    )
-    .expect("infallible catalog")
+    evaluate(&expression(source), &PostgreSqlDialect {}, catalog, &Guarantees::new())
+        .expect("infallible catalog")
 }
 
 /// Builds a literal conversion to a builtin type.
@@ -453,14 +447,9 @@ fn subquery_function_arguments_are_not_treated_as_scalar_arguments() {
     let Expr::Function(function) = &mut call else { panic!("function expression") };
     let Expr::Subquery(query) = expression("(SELECT 1)") else { panic!("subquery expression") };
     function.args = sqlparser::ast::FunctionArguments::Subquery(query);
-    let result = evaluate(
-        &call,
-        &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
-        &mut Catalog::default(),
-        &Guarantees::new(),
-    )
-    .expect("infallible catalog");
+    let result =
+        evaluate(&call, &PostgreSqlDialect {}, &mut Catalog::default(), &Guarantees::new())
+            .expect("infallible catalog");
     assert!(result.constant().is_none());
     assert!(result.may_be_null());
     assert!(result.may_raise());
@@ -620,14 +609,8 @@ fn a_pattern_plan_never_reads_an_oracle_character_counting_like() {
             .expect("SQL tokenizes")
             .parse_expr()
             .expect("expression parses");
-        evaluate(
-            &expression,
-            &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
-            catalog,
-            &Guarantees::new(),
-        )
-        .expect("infallible catalog")
+        evaluate(&expression, &PostgreSqlDialect {}, catalog, &Guarantees::new())
+            .expect("infallible catalog")
     };
     assert!(reading("NULL LIKE 'a'", &mut catalog).is_always_null());
     for kind in ["LIKEC", "LIKE2", "LIKE4"] {
@@ -662,7 +645,6 @@ fn membership_plans_use_not_equal_for_negation() {
 #[test]
 fn chain_collection_rejects_nonchains_overrides_and_deciding_constants() {
     let dialect = PostgreSqlDialect {};
-    let options = PostgreSqlOptions::default();
     let mut catalog = Catalog::default();
     for (source, override_root, convert_root) in [
         ("1 + 2", false, false),
@@ -676,7 +658,6 @@ fn chain_collection_rejects_nonchains_overrides_and_deciding_constants() {
             ChainReadings::collect(
                 &expression(source),
                 &dialect,
-                &options,
                 &mut catalog,
                 &Guarantees::new(),
                 EvaluationSettings::default()
@@ -690,7 +671,6 @@ fn chain_collection_rejects_nonchains_overrides_and_deciding_constants() {
 #[test]
 fn retained_chains_have_boolean_identity_and_lazy_singletons() {
     let dialect = PostgreSqlDialect {};
-    let options = PostgreSqlOptions::default();
     let mut catalog = Catalog::default();
     let separate = expression("true");
     for (source, identity) in [
@@ -701,7 +681,6 @@ fn retained_chains_have_boolean_identity_and_lazy_singletons() {
         let (facts, mut readings) = ChainReadings::collect(
             &root,
             &dialect,
-            &options,
             &mut catalog,
             &Guarantees::new(),
             EvaluationSettings::default(),
@@ -713,10 +692,7 @@ fn retained_chains_have_boolean_identity_and_lazy_singletons() {
         assert!(debug.contains("terms: 2"));
         readings.retain(&[]);
         assert_eq!(
-            readings
-                .evaluate(&dialect, &options, &mut catalog)
-                .expect("infallible catalog")
-                .outcomes(),
+            readings.evaluate(&dialect, &mut catalog).expect("infallible catalog").outcomes(),
             identity
         );
         let mut singleton = ChainReadings::new(
@@ -727,10 +703,7 @@ fn retained_chains_have_boolean_identity_and_lazy_singletons() {
             EvaluationSettings::default(),
         );
         assert_eq!(
-            singleton
-                .evaluate(&dialect, &options, &mut catalog)
-                .expect("infallible catalog")
-                .outcomes(),
+            singleton.evaluate(&dialect, &mut catalog).expect("infallible catalog").outcomes(),
             Outcomes::TRUE
         );
     }
@@ -739,13 +712,11 @@ fn retained_chains_have_boolean_identity_and_lazy_singletons() {
 #[test]
 fn repeated_peer_readings_reuse_the_same_guarantees() {
     let dialect = PostgreSqlDialect {};
-    let options = PostgreSqlOptions::default();
     let mut catalog = Catalog::default();
     let root = expression("value IS NULL OR value IS NOT NULL");
     let (_, mut readings) = ChainReadings::collect(
         &root,
         &dialect,
-        &options,
         &mut catalog,
         &Guarantees::new(),
         EvaluationSettings::default(),
@@ -756,7 +727,7 @@ fn repeated_peer_readings_reuse_the_same_guarantees() {
     for _ in 0..2 {
         assert_eq!(
             readings
-                .read(left, Outcomes::FALSE, &dialect, &options, &mut catalog)
+                .read(left, Outcomes::FALSE, &dialect, &mut catalog)
                 .expect("infallible catalog")
                 .expect("retained occurrence")
                 .outcomes(),
@@ -774,7 +745,6 @@ fn generic_catalog_concatenation_keeps_the_declared_type() {
     let result = evaluate(
         &expression("'ab' || 'cd'"),
         &sqlparser::dialect::GenericDialect,
-        &(),
         &mut catalog,
         &Guarantees::new(),
     )

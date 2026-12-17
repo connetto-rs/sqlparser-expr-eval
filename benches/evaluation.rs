@@ -11,8 +11,8 @@ use core::hint::black_box;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser_expr_eval::{
-    Builtin, EvaluationSettings, Guarantees, Outcomes, PostgreSqlOptions, Type, evaluate,
-    evaluate_with_facts, implied, sql_values::postgres::BuiltinType,
+    Builtin, EvaluationSettings, Guarantees, Outcomes, Type, evaluate, evaluate_with_facts,
+    implied, sql_values::postgres::BuiltinType,
 };
 
 #[path = "../tests/common/mod.rs"]
@@ -65,7 +65,6 @@ fn forward_group(
                     evaluate(
                         black_box(expression),
                         &PostgreSqlDialect {},
-                        &PostgreSqlOptions::default(),
                         &mut context,
                         &guarantees,
                     )
@@ -130,7 +129,6 @@ fn node_facts(criterion: &mut Criterion) {
         evaluate_with_facts(
             &expression,
             &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
             &mut counted,
             &guarantees,
             EvaluationSettings::default(),
@@ -145,7 +143,6 @@ fn node_facts(criterion: &mut Criterion) {
                 evaluate_with_facts(
                     black_box(&expression),
                     &PostgreSqlDialect {},
-                    &PostgreSqlOptions::default(),
                     &mut context,
                     &guarantees,
                     EvaluationSettings::default(),
@@ -180,7 +177,6 @@ fn backward_group(
                         black_box(expression),
                         outcomes,
                         &PostgreSqlDialect {},
-                        &PostgreSqlOptions::default(),
                         &mut context,
                         &guarantees,
                     )

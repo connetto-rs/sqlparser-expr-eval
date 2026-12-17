@@ -835,8 +835,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        CalleeKind, Evaluation, NullInput, Outcomes, PostgreSqlOptions, TextRules, Type, Values,
-        Volatility, forward::evaluate, guarantees::Guarantees, test_context::parse,
+        CalleeKind, Evaluation, NullInput, Outcomes, TextRules, Type, Values, Volatility,
+        forward::evaluate, guarantees::Guarantees, test_context::parse,
     };
 
     /// A context that answers only `reference` and `callees`, so the default
@@ -894,8 +894,7 @@ mod tests {
     #[test]
     fn a_call_with_no_body_reads_the_callee() {
         let evaluation =
-            evaluate(&parse("f('a')"), &GenericDialect, &(), &mut Minimal, &Guarantees::new())
-                .unwrap();
+            evaluate(&parse("f('a')"), &GenericDialect, &mut Minimal, &Guarantees::new()).unwrap();
         assert_eq!(evaluation.ty(), Some(&Type::Builtin(BuiltinType::Integer)));
         // An unknown routine may return `NULL` on non-`NULL` input, and `f`
         // is declared not to raise
@@ -947,7 +946,6 @@ mod tests {
         let evaluation = evaluate(
             &parse("CAST(x AS INT) = f('a') AND CAST($1 AS TEXT) = 'bob'"),
             &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
             &mut Answering,
             &Guarantees::new(),
         )
@@ -962,7 +960,6 @@ mod tests {
         let evaluation = evaluate(
             &parse("x || (CASE WHEN x IS NULL THEN 1 ELSE 2 END / 0)"),
             &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
             &mut Minimal,
             &Guarantees::new(),
         )
@@ -980,8 +977,7 @@ mod tests {
             (r#"ARRAY[x] COLLATE "C""#, Type::Builtin(BuiltinType::TextArray)),
         ] {
             let evaluation =
-                evaluate(&parse(sql), &GenericDialect, &(), &mut Minimal, &Guarantees::new())
-                    .unwrap();
+                evaluate(&parse(sql), &GenericDialect, &mut Minimal, &Guarantees::new()).unwrap();
             assert_eq!(evaluation.ty(), Some(&ty), "{sql}");
             assert_eq!(evaluation.collation(), explicit, "{sql}");
         }
@@ -992,7 +988,6 @@ mod tests {
         let evaluation = evaluate(
             &parse("EXISTS (SELECT 1)"),
             &GenericDialect,
-            &(),
             &mut Minimal,
             &Guarantees::new(),
         )
@@ -1013,15 +1008,14 @@ mod tests {
     #[test]
     fn a_cast_reads_the_default_type() {
         let evaluation =
-            evaluate(&parse("1::text"), &GenericDialect, &(), &mut Minimal, &Guarantees::new())
-                .unwrap();
+            evaluate(&parse("1::text"), &GenericDialect, &mut Minimal, &Guarantees::new()).unwrap();
         assert_eq!(evaluation.ty(), Some(&Type::Builtin(BuiltinType::Text)));
         assert!(!evaluation.is_always_null());
         // The default cast is conservative and may raise on a type change
         assert!(evaluation.may_raise());
         // A `NULL` source keeps its values absent
         let evaluation =
-            evaluate(&parse("NULL::text"), &GenericDialect, &(), &mut Minimal, &Guarantees::new())
+            evaluate(&parse("NULL::text"), &GenericDialect, &mut Minimal, &Guarantees::new())
                 .unwrap();
         assert!(evaluation.is_always_null());
         assert!(!evaluation.may_raise());
@@ -1078,14 +1072,9 @@ mod tests {
     #[test]
     fn an_unread_check_may_refuse_any_value() {
         for sql in ["5::int", "NULL::int", "x::int", "f(1)::int"] {
-            let evaluation = evaluate(
-                &parse(sql),
-                &PostgreSqlDialect {},
-                &PostgreSqlOptions::default(),
-                &mut Checking,
-                &Guarantees::new(),
-            )
-            .unwrap();
+            let evaluation =
+                evaluate(&parse(sql), &PostgreSqlDialect {}, &mut Checking, &Guarantees::new())
+                    .unwrap();
             assert!(evaluation.may_raise() && !evaluation.always_raises(), "{sql}");
             assert_eq!(evaluation.ty(), Some(&Type::Catalog(())), "{sql}");
         }
@@ -1095,17 +1084,16 @@ mod tests {
     fn a_column_and_an_unnamed_call_read_their_context() {
         // `x` resolves to the column the context spells
         let evaluation =
-            evaluate(&parse("x"), &GenericDialect, &(), &mut Minimal, &Guarantees::new()).unwrap();
+            evaluate(&parse("x"), &GenericDialect, &mut Minimal, &Guarantees::new()).unwrap();
         assert_eq!(evaluation.ty(), Some(&Type::Builtin(BuiltinType::Text)));
         assert!(evaluation.may_be_null());
         // `y` resolves to nothing, so the node reads unknown
         let evaluation =
-            evaluate(&parse("y"), &GenericDialect, &(), &mut Minimal, &Guarantees::new()).unwrap();
+            evaluate(&parse("y"), &GenericDialect, &mut Minimal, &Guarantees::new()).unwrap();
         assert!(evaluation.ty().is_none());
         // A call the context does not know keeps any value of an unknown type
         let evaluation =
-            evaluate(&parse("g('a')"), &GenericDialect, &(), &mut Minimal, &Guarantees::new())
-                .unwrap();
+            evaluate(&parse("g('a')"), &GenericDialect, &mut Minimal, &Guarantees::new()).unwrap();
         assert!(matches!(evaluation.values(), Values::Unlisted(_)));
         // A call whose name the context cannot read as an identifier reaches
         // no callee at all
@@ -1123,7 +1111,7 @@ mod tests {
             over: None,
         });
         let evaluation =
-            evaluate(&call, &GenericDialect, &(), &mut Minimal, &Guarantees::new()).unwrap();
+            evaluate(&call, &GenericDialect, &mut Minimal, &Guarantees::new()).unwrap();
         assert!(matches!(evaluation.values(), Values::Unlisted(_)));
     }
 

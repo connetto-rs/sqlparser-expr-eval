@@ -40,7 +40,7 @@ pub use context::{
     Resolved, Rows, Volatility,
 };
 pub use data_type::{builtin_type, interval_literal_type};
-pub use dialect::{EvalDialect, LengthUnit};
+pub use dialect::{ContextFreeDialect, EvalDialect, LengthUnit};
 pub use domain::{Evaluation, Interval, Outcomes, Unlisted, Values};
 pub use forward::{
     Answerability, ChainReadings, EvaluationSettings, ExpressionFacts, NodeFacts, OccurrenceFacts,
@@ -52,8 +52,8 @@ pub use guarantees::{Guarantees, Subject};
 #[cfg(feature = "std")]
 pub use minimal::{Atom, MAX_CONNECTIVES, Minimal, minimal};
 pub use postgres::{
-    ComparisonError, ComparisonOperator, PostgreSqlOptions, PreparedComparison, PreparedMembership,
-    Quantifier, Truth, regex_longest_match, regex_matches_empty,
+    ComparisonError, ComparisonOperator, PreparedComparison, PreparedMembership, Quantifier, Truth,
+    regex_longest_match, regex_matches_empty,
 };
 pub use raises::Raises;
 pub use relation::{Order, Relation};

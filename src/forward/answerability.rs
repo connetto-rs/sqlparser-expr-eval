@@ -40,16 +40,15 @@ pub enum Answerability<'expression> {
 ///
 /// Returns the context's error when a reference, a call, a subquery or an
 /// expression it is asked about fails to resolve.
-pub fn answerability<'expression, D: EvalDialect, C: Context>(
+pub fn answerability<'expression, C: Context>(
     expression: &'expression Expr,
-    dialect: &D,
-    options: &D::Options,
+    dialect: &dyn EvalDialect<C>,
     context: &mut C,
     guarantees: &Guarantees<C::Reference, C::Type>,
 ) -> Result<Answerability<'expression>, C::Error> {
     let settings = EvaluationSettings { correlation_budget: PATH_BUDGET, chain_readings: false };
-    let facts = evaluate_with_facts(expression, dialect, options, context, guarantees, settings)?;
-    let mut walk = Walk { dialect, options, context, guarantees, facts: &facts, open: Vec::new() };
+    let facts = evaluate_with_facts(expression, dialect, context, guarantees, settings)?;
+    let mut walk = Walk { dialect, context, guarantees, facts: &facts, open: Vec::new() };
     walk.read(expression)?;
     Ok(if walk.open.is_empty() { Answerability::Definite } else { Answerability::Open(walk.open) })
 }
@@ -72,16 +71,15 @@ struct Reading<'walk, Handle> {
 
 type Readings<'walk, Handle> = Vec<&'walk Evaluation<Handle>>;
 
-struct Walk<'walk, 'expression, D: EvalDialect, C: Context> {
-    dialect: &'walk D,
-    options: &'walk D::Options,
+struct Walk<'walk, 'expression, C: Context> {
+    dialect: &'walk dyn EvalDialect<C>,
     context: &'walk mut C,
     guarantees: &'walk Guarantees<C::Reference, C::Type>,
     facts: &'walk ExpressionFacts<'expression, C::Type, C::Cast>,
     open: Vec<&'expression Expr>,
 }
 
-impl<'walk, 'expression, D: EvalDialect, C: Context> Walk<'walk, 'expression, D, C> {
+impl<'walk, 'expression, C: Context> Walk<'walk, 'expression, C> {
     fn read(&mut self, expression: &'expression Expr) -> Result<Reading<'walk, C::Type>, C::Error> {
         let node = syntax::unnest(expression);
         // The pass leaves no reading on a node past its depth limit or below
@@ -170,7 +168,7 @@ impl<'walk, 'expression, D: EvalDialect, C: Context> Walk<'walk, 'expression, D,
             Expr::UnaryOp { op: UnaryOperator::Plus, expr } => {
                 self.settled_operands(&[expr], |walk, [operand]| {
                     Ok(!operand.may_raise()
-                        && walk.dialect.unary_plus_preserves(operand, walk.options, walk.context))
+                        && walk.dialect.unary_plus_preserves(operand, walk.context))
                 })
             }
             Expr::Cast { kind, expr, data_type, format: None } => {
@@ -182,14 +180,13 @@ impl<'walk, 'expression, D: EvalDialect, C: Context> Walk<'walk, 'expression, D,
                             kind,
                             data_type,
                             to.as_ref(),
-                            walk.options,
                             walk.context,
                         ))
                 })
             }
             Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => {
                 if let Some((left_fields, right_fields)) =
-                    support::row_operands(self.dialect, self.options, left, right)
+                    support::row_operands(self.dialect, left, right)
                 {
                     return self.row(&left_fields, &right_fields);
                 }
@@ -240,12 +237,11 @@ impl<'walk, 'expression, D: EvalDialect, C: Context> Walk<'walk, 'expression, D,
     /// The call holds copies of the operands, so an open one is named as the
     /// syntax holding it.
     fn syntax(&mut self, node: &Expr) -> Result<Verdict, C::Error> {
-        let Some(function) = self.dialect.syntax_call(node, self.options) else {
+        let Some(function) = self.dialect.syntax_call(node) else {
             return Ok(Verdict::Here);
         };
         let call = Expr::Function(function);
-        let answer =
-            answerability(&call, self.dialect, self.options, self.context, self.guarantees)?;
+        let answer = answerability(&call, self.dialect, self.context, self.guarantees)?;
         Ok(if answer == Answerability::Definite { Verdict::Settles } else { Verdict::Here })
     }
 
@@ -270,7 +266,7 @@ impl<'walk, 'expression, D: EvalDialect, C: Context> Walk<'walk, 'expression, D,
         op: &BinaryOperator,
         right: &Evaluation<C::Type>,
     ) -> bool {
-        self.dialect.comparison_settles(left, op, right, self.options, self.context)
+        self.dialect.comparison_settles(left, op, right, self.context)
     }
 
     /// Whether `operand` reads as a condition with every value it holds.
@@ -285,17 +281,12 @@ impl<'walk, 'expression, D: EvalDialect, C: Context> Walk<'walk, 'expression, D,
         right: &'expression Expr,
     ) -> Result<Verdict, C::Error> {
         if let Some((left_fields, right_fields)) =
-            support::row_equality_operands(self.dialect, self.options, left, op, right)
+            support::row_equality_operands(self.dialect, left, op, right)
         {
             return self.row(&left_fields, &right_fields);
         }
-        if *op == BinaryOperator::Eq
-            && let Some(operand) = self.dialect.null_equals_operand(left, right, self.options)
-        {
-            return self.settled_operands(&[operand], |_, _| Ok(true));
-        }
         self.settled_operands(&[left, right], |walk, [left_evaluation, right_evaluation]| {
-            let (dialect, options) = (walk.dialect, walk.options);
+            let dialect = walk.dialect;
             let folds = match op {
                 BinaryOperator::Eq
                 | BinaryOperator::NotEq
@@ -310,16 +301,10 @@ impl<'walk, 'expression, D: EvalDialect, C: Context> Walk<'walk, 'expression, D,
                 | BinaryOperator::Multiply
                 | BinaryOperator::Divide
                 | BinaryOperator::Modulo => {
-                    dialect.arithmetic_settles(
-                        left_evaluation,
-                        op,
-                        right_evaluation,
-                        options,
-                        walk.context,
-                    )
+                    dialect.arithmetic_settles(left_evaluation, op, right_evaluation, walk.context)
                 }
                 BinaryOperator::StringConcat => {
-                    dialect.concat_settles(left_evaluation, right_evaluation, options, walk.context)
+                    dialect.concat_settles(left_evaluation, right_evaluation, walk.context)
                 }
                 _ => false,
             };
@@ -361,7 +346,7 @@ impl<'walk, 'expression, D: EvalDialect, C: Context> Walk<'walk, 'expression, D,
         (other, other_evaluation): (&Expr, &Evaluation<C::Type>),
     ) -> Result<bool, C::Error> {
         Ok(!raising_evaluation.may_raise()
-            || (self.dialect.strict_operators_raise_with_operands(self.options)
+            || (self.dialect.strict_operators_raise_with_operands()
                 && (!other_evaluation.may_be_null()
                     || fold::raise_settles(self.context, raising, other)?)))
     }
@@ -454,10 +439,9 @@ impl<'walk, 'expression, D: EvalDialect, C: Context> Walk<'walk, 'expression, D,
         // The pass asks the dialect about a name before the context.
         if !arguments.is_empty()
             && let Some(name) = support::simple_name(&function.name)
-            && self.dialect.named_call(&name, &arguments, self.options, self.context).is_some()
+            && self.dialect.named_call(&name, &arguments, self.context).is_some()
         {
-            let folds =
-                self.dialect.named_call_settles(&name, &arguments, self.options, self.context);
+            let folds = self.dialect.named_call_settles(&name, &arguments, self.context);
             return Ok(if folds && !evaluation.may_raise() {
                 Verdict::Settles
             } else {
@@ -465,7 +449,7 @@ impl<'walk, 'expression, D: EvalDialect, C: Context> Walk<'walk, 'expression, D,
             });
         }
         let callees = self.context.callees(function)?;
-        let raising_settles = self.dialect.strict_operators_raise_with_operands(self.options);
+        let raising_settles = self.dialect.strict_operators_raise_with_operands();
         for (raising, argument) in arguments.iter().enumerate() {
             if argument.may_raise()
                 && !(raising_settles

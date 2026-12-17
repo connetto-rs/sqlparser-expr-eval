@@ -9,7 +9,6 @@ use sqlstate::pg;
 use super::{
     super::{
         context::Context,
-        dialect::EvalDialect,
         domain::{Evaluation, Unlisted, Values},
         scalar::{ScalarType, TextRules, Type},
         syntax,
@@ -29,8 +28,8 @@ const MAX_DIMENSIONS: usize = 6;
 /// The forward evaluation of `ARRAY[...]`, never `NULL` itself, of the
 /// elements read as their common type, or of the sub-arrays of a
 /// multidimensional array.
-pub(super) fn constructor<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn constructor<C: Context>(
+    state: &mut State<'_, C>,
     array: &Array,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let mut elements = Vec::with_capacity(array.elem.len());
@@ -73,8 +72,8 @@ pub(super) fn constructor<D: EvalDialect, C: Context>(
 /// the element type and each sub-array to the array type, a bracket
 /// sub-array cast the same way, so that even an empty constructor has a
 /// type.
-pub(super) fn cast_constructor<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn cast_constructor<C: Context>(
+    state: &mut State<'_, C>,
     kind: &CastKind,
     array: &Array,
     array_data_type: &DataType,
@@ -105,8 +104,8 @@ pub(super) fn cast_constructor<D: EvalDialect, C: Context>(
 /// explicit cast to the element type of the target's base array type, each
 /// sub-array to that base type, and the result takes the cast from the base
 /// type to a domain target.
-pub(super) fn pushed_cast<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn pushed_cast<C: Context>(
+    state: &mut State<'_, C>,
     occurrence: &Expr,
     operand: &Expr,
     data_type: &DataType,
@@ -150,19 +149,13 @@ pub(super) fn pushed_cast<D: EvalDialect, C: Context>(
 }
 
 /// A pushed cast PostgreSQL refuses for a missing cast before it runs.
-fn missing<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
-    target: Type<C::Type>,
-) -> Evaluation<C::Type> {
+fn missing<C: Context>(state: &mut State<'_, C>, target: Type<C::Type>) -> Evaluation<C::Type> {
     state.volatility = crate::Volatility::Volatile;
     Evaluation::raising(Some(target), Some(pg::CANNOT_COERCE))
 }
 
 /// A pushed cast whose casts the context leaves unresolved.
-fn unresolved<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
-    target: Type<C::Type>,
-) -> Evaluation<C::Type> {
+fn unresolved<C: Context>(state: &mut State<'_, C>, target: Type<C::Type>) -> Evaluation<C::Type> {
     state.volatility = crate::Volatility::Volatile;
     Evaluation::unknown(Some(target))
 }
@@ -184,8 +177,8 @@ enum Pushed<Handle> {
 /// The constructor `array`, written as `written` under any parentheses, with
 /// each element cast to `element`, or each to `base` when one is a sub-array,
 /// as PostgreSQL's `transformArrayExpr` casts them.
-fn pushed<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn pushed<C: Context>(
+    state: &mut State<'_, C>,
     written: &Expr,
     array: &Array,
     base: &Type<C::Type>,
@@ -202,8 +195,8 @@ fn pushed<D: EvalDialect, C: Context>(
 
 /// [`pushed`] before its facts, `Missing` when any element's cast is missing,
 /// since PostgreSQL resolves every element's cast before it runs one.
-fn pushed_elements<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn pushed_elements<C: Context>(
+    state: &mut State<'_, C>,
     written: &Expr,
     array: &Array,
     base: &Type<C::Type>,

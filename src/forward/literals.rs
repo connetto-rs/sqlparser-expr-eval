@@ -8,7 +8,6 @@ use sqlstate::pg;
 use super::{
     super::{
         context::Context,
-        dialect::EvalDialect,
         domain::Evaluation,
         scalar::{self, Cast, TextRules, Type},
     },
@@ -115,8 +114,8 @@ pub(super) fn typed_literal<C: Context>(
 /// The forward evaluation of a cast, asking the dialect for its reading of
 /// the cast.
 #[inline(never)]
-pub(super) fn cast<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn cast<C: Context>(
+    state: &mut State<'_, C>,
     occurrence: &Expr,
     kind: &CastKind,
     expr: &Expr,
@@ -188,8 +187,8 @@ pub(super) fn cast<D: EvalDialect, C: Context>(
 /// Records a written cast that PostgreSQL stores as its operand, because the
 /// operand already has the cast's type and type modifier, a domain included.
 /// A cast over `ARRAY[...]` is pushed into its elements instead.
-fn record_identity<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn record_identity<C: Context>(
+    state: &mut State<'_, C>,
     occurrence: &Expr,
     operand: &Expr,
     source: &Evaluation<C::Type>,
@@ -212,8 +211,8 @@ fn record_identity<D: EvalDialect, C: Context>(
 
 /// The dialect's reading of a cast of the already-evaluated `source`, met
 /// with the checks of `data_type`.
-pub(super) fn cast_evaluation<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn cast_evaluation<C: Context>(
+    state: &mut State<'_, C>,
     kind: &CastKind,
     source: Evaluation<C::Type>,
     data_type: &DataType,
@@ -224,14 +223,14 @@ pub(super) fn cast_evaluation<D: EvalDialect, C: Context>(
 
 /// The dialect's reading of a cast of `source` to `data_type` before the
 /// type's checks.
-pub(super) fn conversion<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn conversion<C: Context>(
+    state: &mut State<'_, C>,
     kind: &CastKind,
     source: Evaluation<C::Type>,
     data_type: &DataType,
 ) -> Evaluation<C::Type> {
     let to = state.context.data_type(data_type);
-    state.dialect.cast(source, kind, data_type, to, state.options, state.context)
+    state.dialect.cast(source, kind, data_type, to, state.context)
 }
 
 /// `converted`, the value a cast or a typed literal of `data_type` converts
@@ -293,8 +292,8 @@ pub(super) fn checks_at_run_time<C: Context>(
 /// under the collation the context names, marked explicit. An untyped
 /// literal or `NULL` reads as text, and an operand of another type than
 /// text may raise, as an engine may refuse to collate it.
-pub(super) fn collate<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn collate<C: Context>(
+    state: &mut State<'_, C>,
     expr: &Expr,
     collation: &ObjectName,
 ) -> Result<Evaluation<C::Type>, C::Error> {
@@ -354,14 +353,8 @@ mod tests {
             .unwrap()
             .parse_expr()
             .unwrap();
-        let result = crate::evaluate(
-            &expression,
-            &dialect,
-            &crate::PostgreSqlOptions::default(),
-            &mut ctx(),
-            &crate::Guarantees::new(),
-        )
-        .unwrap();
+        let result =
+            crate::evaluate(&expression, &dialect, &mut ctx(), &crate::Guarantees::new()).unwrap();
         assert_eq!(result.constant().map(ToString::to_string), Some("00:00:01".into()));
         let expression = sqlparser::ast::Expr::Cast {
             kind: sqlparser::ast::CastKind::Cast,
@@ -400,14 +393,9 @@ mod tests {
                 .expect("SQL")
                 .parse_expr()
                 .expect("expression");
-            let evaluation = crate::evaluate(
-                &expression,
-                &dialect,
-                &crate::PostgreSqlOptions::default(),
-                &mut ctx(),
-                &crate::Guarantees::new(),
-            )
-            .expect("infallible");
+            let evaluation =
+                crate::evaluate(&expression, &dialect, &mut ctx(), &crate::Guarantees::new())
+                    .expect("infallible");
             assert_eq!(
                 evaluation.constant().map(ToString::to_string),
                 Some(expected.into()),
@@ -427,15 +415,9 @@ mod tests {
             .parse_expr()
             .expect("expression");
         assert!(
-            crate::evaluate(
-                &expression,
-                &dialect,
-                &crate::PostgreSqlOptions::default(),
-                &mut ctx(),
-                &crate::Guarantees::new()
-            )
-            .expect("infallible")
-            .always_raises()
+            crate::evaluate(&expression, &dialect, &mut ctx(), &crate::Guarantees::new())
+                .expect("infallible")
+                .always_raises()
         );
     }
 

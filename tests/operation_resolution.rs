@@ -360,18 +360,11 @@ fn cast_description_error_reaches_evaluate() {
         .expect("SQL parses")
         .parse_expr()
         .expect("expression parses");
-    let result = evaluate(
-        &expression,
-        &dialect,
-        &sqlparser_expr_eval::PostgreSqlOptions::default(),
-        &mut FailingCast,
-        &Guarantees::new(),
-    );
+    let result = evaluate(&expression, &dialect, &mut FailingCast, &Guarantees::new());
     assert_eq!(result, Err("cast lookup failed"));
     let facts = sqlparser_expr_eval::evaluate_with_facts(
         &expression,
         &dialect,
-        &sqlparser_expr_eval::PostgreSqlOptions::default(),
         &mut FailingCast,
         &Guarantees::new(),
         sqlparser_expr_eval::EvaluationSettings::default(),
@@ -388,7 +381,6 @@ fn cast_description_error_reaches_evaluate() {
                 right,
                 plan,
                 &dialect,
-                &sqlparser_expr_eval::PostgreSqlOptions::default(),
                 &mut FailingCast,
                 &Guarantees::new(),
             ),
@@ -401,7 +393,6 @@ fn cast_description_error_reaches_evaluate() {
                 plan,
                 sqlparser_expr_eval::Outcomes::TRUE,
                 &dialect,
-                &sqlparser_expr_eval::PostgreSqlOptions::default(),
                 &mut FailingCast,
                 &Guarantees::new(),
             ),
@@ -418,14 +409,8 @@ fn comparison_folds_after_literal_input() {
         .expect("SQL parses")
         .parse_expr()
         .expect("expression parses");
-    let evaluation = evaluate(
-        &expression,
-        &dialect,
-        &sqlparser_expr_eval::PostgreSqlOptions::default(),
-        &mut Catalog,
-        &Guarantees::new(),
-    )
-    .expect("resolution is infallible");
+    let evaluation = evaluate(&expression, &dialect, &mut Catalog, &Guarantees::new())
+        .expect("resolution is infallible");
     assert_eq!(evaluation.constant(), Some(&PgValue::Boolean(true)));
     assert!(!evaluation.may_raise());
 }
@@ -441,14 +426,8 @@ fn read(sql: &str) -> sqlparser_expr_eval::Evaluation<u32> {
         .expect("SQL parses")
         .parse_expr()
         .expect("expression parses");
-    evaluate(
-        &expression,
-        &dialect,
-        &sqlparser_expr_eval::PostgreSqlOptions::default(),
-        &mut Catalog,
-        &Guarantees::new(),
-    )
-    .expect("resolution is infallible")
+    evaluate(&expression, &dialect, &mut Catalog, &Guarantees::new())
+        .expect("resolution is infallible")
 }
 
 #[test]
@@ -540,15 +519,9 @@ fn injective_integer_widening_keeps_backward_narrowing() {
         .expect("SQL parses")
         .parse_expr()
         .expect("expression parses");
-    let guarantees = implied(
-        &expression,
-        Outcomes::TRUE,
-        &dialect,
-        &sqlparser_expr_eval::PostgreSqlOptions::default(),
-        &mut Catalog,
-        &Guarantees::new(),
-    )
-    .expect("resolution is infallible");
+    let guarantees =
+        implied(&expression, Outcomes::TRUE, &dialect, &mut Catalog, &Guarantees::new())
+            .expect("resolution is infallible");
     assert_eq!(
         guarantees.reference(&"x").and_then(sqlparser_expr_eval::Evaluation::constant),
         Some(&PgValue::Integer(5))
@@ -666,14 +639,8 @@ fn missing_plans_preserve_eager_operand_failures() {
             .expect("SQL")
             .parse_expr()
             .expect("expression");
-        let evaluation = evaluate(
-            &expression,
-            &dialect,
-            &sqlparser_expr_eval::PostgreSqlOptions::default(),
-            &mut MissingPlans,
-            &Guarantees::new(),
-        )
-        .expect("infallible");
+        let evaluation = evaluate(&expression, &dialect, &mut MissingPlans, &Guarantees::new())
+            .expect("infallible");
         assert!(evaluation.always_raises(), "{text}: {evaluation:?}");
     }
 }
@@ -695,14 +662,8 @@ fn missing_plans_do_not_promote_skipped_operand_failures() {
             .expect("SQL")
             .parse_expr()
             .expect("expression");
-        let evaluation = evaluate(
-            &expression,
-            &dialect,
-            &sqlparser_expr_eval::PostgreSqlOptions::default(),
-            &mut MissingPlans,
-            &Guarantees::new(),
-        )
-        .expect("infallible");
+        let evaluation = evaluate(&expression, &dialect, &mut MissingPlans, &Guarantees::new())
+            .expect("infallible");
         assert!(!evaluation.always_raises(), "{text}: {evaluation:?}");
     }
 }
@@ -736,7 +697,6 @@ fn qualified_builtin_equality_premise_narrows() {
             &expression,
             sqlparser_expr_eval::Outcomes::TRUE,
             &dialect,
-            &sqlparser_expr_eval::PostgreSqlOptions::default(),
             &mut Catalog,
             &Guarantees::new(),
         )
@@ -770,7 +730,6 @@ fn qualified_user_operator_does_not_narrow() {
             &expression,
             sqlparser_expr_eval::Outcomes::TRUE,
             &dialect,
-            &sqlparser_expr_eval::PostgreSqlOptions::default(),
             &mut Catalog,
             &Guarantees::new(),
         )
@@ -801,7 +760,6 @@ fn qualified_quantified_builtin_equality_narrows() {
             &expression,
             sqlparser_expr_eval::Outcomes::TRUE,
             &dialect,
-            &sqlparser_expr_eval::PostgreSqlOptions::default(),
             &mut Catalog,
             &Guarantees::new(),
         )
@@ -827,14 +785,8 @@ fn qualified_operator_forward_uses_selected_builtin() {
             .expect("SQL parses")
             .parse_expr()
             .expect("expression parses");
-        let evaluation = evaluate(
-            &expression,
-            &dialect,
-            &sqlparser_expr_eval::PostgreSqlOptions::default(),
-            &mut Catalog,
-            &Guarantees::new(),
-        )
-        .expect("resolution is infallible");
+        let evaluation = evaluate(&expression, &dialect, &mut Catalog, &Guarantees::new())
+            .expect("resolution is infallible");
         assert_eq!(evaluation.constant(), expected.as_ref(), "{sql}");
     }
 }
@@ -953,13 +905,7 @@ fn read_under<C: Context<Reference = &'static str, Type = u32, Error = Infallibl
         .expect("SQL parses")
         .parse_expr()
         .expect("expression parses");
-    let Ok(evaluation) = evaluate(
-        &expression,
-        &dialect,
-        &sqlparser_expr_eval::PostgreSqlOptions::default(),
-        context,
-        &Guarantees::new(),
-    );
+    let Ok(evaluation) = evaluate(&expression, &dialect, context, &Guarantees::new());
     evaluation
 }
 
@@ -1001,28 +947,18 @@ fn row_subquery_plans_apply_each_field_conversion() {
             .expect("SQL parses")
             .parse_expr()
             .expect("expression parses");
-        let evaluation = evaluate(
-            &expression,
-            &dialect,
-            &sqlparser_expr_eval::PostgreSqlOptions::default(),
-            &mut RowCatalog { missing: false },
-            &Guarantees::new(),
-        )
-        .expect("resolution is infallible");
+        let evaluation =
+            evaluate(&expression, &dialect, &mut RowCatalog { missing: false }, &Guarantees::new())
+                .expect("resolution is infallible");
         assert_eq!(
             evaluation.constant(),
             Some(&PgValue::Boolean(!sql.contains("NOT IN"))),
             "{sql}"
         );
         assert!(!evaluation.may_raise(), "{sql}");
-        let unresolved = evaluate(
-            &expression,
-            &dialect,
-            &sqlparser_expr_eval::PostgreSqlOptions::default(),
-            &mut RowCatalog { missing: true },
-            &Guarantees::new(),
-        )
-        .expect("resolution is infallible");
+        let unresolved =
+            evaluate(&expression, &dialect, &mut RowCatalog { missing: true }, &Guarantees::new())
+                .expect("resolution is infallible");
         assert!(unresolved.constant().is_none(), "{sql}");
         assert!(unresolved.may_raise(), "{sql}");
     }

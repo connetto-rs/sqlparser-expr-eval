@@ -8,7 +8,7 @@ use sqlparser::{
 };
 use sqlparser_expr_eval::{
     CallCoercions, CallResolution, Callee, Coercion, CoercionStep, Context, Evaluation, Guarantees,
-    OperatorCoercions, Outcomes, PostgreSqlOptions, Raises, Resolved, TextRules, Type, Volatility,
+    OperatorCoercions, Outcomes, Raises, Resolved, TextRules, Type, Volatility,
     coercion_volatility, evaluate, implied,
     sql_values::postgres::{BuiltinType, PgValue},
 };
@@ -89,7 +89,6 @@ fn missing_catalog_metadata_never_folds_as_builtin() {
         let evaluation = evaluate(
             &parse(source),
             &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
             &mut PartialCatalog,
             &Guarantees::new(),
         )
@@ -140,7 +139,6 @@ fn root_relabel_rejects_impossible_outcomes_and_narrows_negation() {
         &parse("TRUE"),
         Outcomes::FALSE,
         &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
         &mut RootRelabel,
         &Guarantees::new(),
     )
@@ -150,7 +148,6 @@ fn root_relabel_rejects_impossible_outcomes_and_narrows_negation() {
         &parse("NOT flag"),
         Outcomes::TRUE,
         &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
         &mut RootRelabel,
         &Guarantees::new(),
     )
@@ -210,7 +207,6 @@ fn unlimited_text_cast_propagates_outcomes_with_partial_type_information() {
             &parse(source),
             Outcomes::TRUE,
             &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
             &mut UntypedCast,
             &Guarantees::new(),
         )

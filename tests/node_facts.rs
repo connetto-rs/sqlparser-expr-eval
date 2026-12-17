@@ -3,8 +3,7 @@
 
 use sqlparser::{ast::Expr, dialect::PostgreSqlDialect};
 use sqlparser_expr_eval::{
-    EvaluationSettings, Guarantees, Outcomes, PostgreSqlOptions, Raises, Type, evaluate,
-    evaluate_with_facts,
+    EvaluationSettings, Guarantees, Outcomes, Raises, Type, evaluate, evaluate_with_facts,
     sql_values::postgres::{BuiltinType, CharLength},
 };
 
@@ -20,20 +19,13 @@ fn nested_nodes_have_base_readings() {
     let facts = evaluate_with_facts(
         &expression,
         &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
         &mut context,
         &guarantees,
         EvaluationSettings::default(),
     )
     .expect("context resolves");
-    let expected = evaluate(
-        &expression,
-        &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
-        &mut context,
-        &guarantees,
-    )
-    .expect("context resolves");
+    let expected = evaluate(&expression, &PostgreSqlDialect {}, &mut context, &guarantees)
+        .expect("context resolves");
     assert_eq!(facts.evaluation(), &expected);
     assert_eq!(facts.get(&expression).expect("root is visited").base(), &expected);
     let Expr::UnaryOp { expr, .. } = &expression else { panic!("expected NOT") };
@@ -53,7 +45,6 @@ fn leave_one_out_exists_without_correlation() {
         let facts = evaluate_with_facts(
             &expression,
             &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
             &mut context,
             &Guarantees::new(),
             EvaluationSettings { correlation_budget: 0, ..EvaluationSettings::default() },
@@ -80,7 +71,6 @@ fn grouping_preserves_leaf_readings() {
         let facts = evaluate_with_facts(
             &expression,
             &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
             &mut context,
             &Guarantees::new(),
             EvaluationSettings::default(),
@@ -120,7 +110,6 @@ fn deciding_constant_skips_later_occurrences() {
     let facts = evaluate_with_facts(
         &expression,
         &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
         &mut context,
         &Guarantees::new(),
         EvaluationSettings::default(),
@@ -143,7 +132,6 @@ fn depth_limit_has_no_entry() {
     let facts = evaluate_with_facts(
         &expression,
         &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
         &mut context,
         &Guarantees::new(),
         EvaluationSettings::default(),
@@ -187,18 +175,11 @@ fn plain_evaluation_matches_collected_root() {
     ] {
         let expression = parse(sql);
         let guarantees = Guarantees::new();
-        let expected = evaluate(
-            &expression,
-            &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
-            &mut context(),
-            &guarantees,
-        )
-        .expect("context resolves");
+        let expected = evaluate(&expression, &PostgreSqlDialect {}, &mut context(), &guarantees)
+            .expect("context resolves");
         let facts = evaluate_with_facts(
             &expression,
             &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
             &mut context(),
             &guarantees,
             EvaluationSettings::default(),
@@ -222,7 +203,6 @@ fn all_chain_permutations_have_identical_readings() {
             let facts = evaluate_with_facts(
                 &expression,
                 &PostgreSqlDialect {},
-                &PostgreSqlOptions::default(),
                 &mut context,
                 &Guarantees::new(),
                 EvaluationSettings::default(),
@@ -252,7 +232,6 @@ fn budget_controls_root_correlation() {
     let without = evaluate_with_facts(
         &expression,
         &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
         &mut context,
         &Guarantees::new(),
         EvaluationSettings { correlation_budget: 0, ..EvaluationSettings::default() },
@@ -261,7 +240,6 @@ fn budget_controls_root_correlation() {
     let with = evaluate_with_facts(
         &expression,
         &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
         &mut context,
         &Guarantees::new(),
         EvaluationSettings { correlation_budget: 64, ..EvaluationSettings::default() },
@@ -279,7 +257,6 @@ fn unlike_chain_term_keeps_correlated_base() {
     let facts = evaluate_with_facts(
         &expression,
         &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
         &mut context,
         &Guarantees::new(),
         EvaluationSettings::default(),
@@ -300,7 +277,6 @@ fn uncorrelated_peer_reading_can_miss_disjunctive_implication() {
     let facts = evaluate_with_facts(
         &expression,
         &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
         &mut context,
         &Guarantees::new(),
         EvaluationSettings::default(),
@@ -327,7 +303,6 @@ fn call_arguments_keep_original_occurrence_addresses() {
     let facts = evaluate_with_facts(
         &expression,
         &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
         &mut context,
         &Guarantees::new(),
         EvaluationSettings::default(),
@@ -384,7 +359,6 @@ fn context_answered_nodes_have_facts_without_reading_children() {
     let facts = evaluate_with_facts(
         &expression,
         &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
         &mut Answered,
         &Guarantees::new(),
         EvaluationSettings::default(),
@@ -407,7 +381,6 @@ fn arithmetic_prefixes_and_signed_literals_have_facts() {
         let facts = evaluate_with_facts(
             &expression,
             &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
             &mut context,
             &Guarantees::new(),
             EvaluationSettings::default(),
@@ -415,14 +388,8 @@ fn arithmetic_prefixes_and_signed_literals_have_facts() {
         .expect("context resolves");
         let mut pending = vec![&expression];
         while let Some(node) = pending.pop() {
-            let expected = evaluate(
-                node,
-                &PostgreSqlDialect {},
-                &PostgreSqlOptions::default(),
-                &mut context,
-                &Guarantees::new(),
-            )
-            .expect("context resolves");
+            let expected = evaluate(node, &PostgreSqlDialect {}, &mut context, &Guarantees::new())
+                .expect("context resolves");
             assert_eq!(
                 facts.get(node).map(sqlparser_expr_eval::NodeFacts::base),
                 Some(&expected),
@@ -446,7 +413,6 @@ fn deciding_constant_retains_peer_readings_through_parentheses() {
     let facts = evaluate_with_facts(
         &expression,
         &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
         &mut context,
         &Guarantees::new(),
         EvaluationSettings::default(),
@@ -486,7 +452,6 @@ fn subtree_volatility_includes_calls_and_skipped_terms() {
         let facts = evaluate_with_facts(
             &expression,
             &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
             &mut context,
             &Guarantees::new(),
             EvaluationSettings::default(),
@@ -504,7 +469,6 @@ fn unsupported_interval_value_has_unknown_volatility() {
     let facts = evaluate_with_facts(
         &expression,
         &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
         &mut Ctx::with_columns(Vec::new()),
         &Guarantees::new(),
         EvaluationSettings::default(),
@@ -546,7 +510,6 @@ fn nested_shapes_evaluate_on_a_small_stack() {
                     evaluate_with_facts(
                         &expression,
                         &PostgreSqlDialect {},
-                        &PostgreSqlOptions::default(),
                         &mut context,
                         &Guarantees::new(),
                         EvaluationSettings::default(),
@@ -556,7 +519,6 @@ fn nested_shapes_evaluate_on_a_small_stack() {
                         &expression,
                         Outcomes::NOT_FALSE,
                         &PostgreSqlDialect {},
-                        &PostgreSqlOptions::default(),
                         &mut context,
                         &Guarantees::new(),
                     )
@@ -579,7 +541,6 @@ fn lazy_chain_readings_retain_original_occurrences() {
     let facts = evaluate_with_facts(
         &expression,
         &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
         &mut context,
         &guarantees,
         settings,
@@ -596,33 +557,19 @@ fn lazy_chain_readings_retain_original_occurrences() {
         settings,
     );
     let reading = chain
-        .read(
-            left,
-            Outcomes::TRUE,
-            &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
-            &mut context,
-        )
+        .read(left, Outcomes::TRUE, &PostgreSqlDialect {}, &mut context)
         .expect("context resolves")
         .expect("retained occurrence");
     assert_eq!(reading.outcomes(), Outcomes::TRUE);
     chain.retain(&[right.as_ref()]);
     assert!(
         chain
-            .read(
-                left,
-                Outcomes::TRUE,
-                &PostgreSqlDialect {},
-                &PostgreSqlOptions::default(),
-                &mut context,
-            )
+            .read(left, Outcomes::TRUE, &PostgreSqlDialect {}, &mut context,)
             .expect("context resolves")
             .is_none()
     );
     assert_eq!(
-        chain
-            .evaluate(&PostgreSqlDialect {}, &PostgreSqlOptions::default(), &mut context)
-            .expect("context resolves"),
+        chain.evaluate(&PostgreSqlDialect {}, &mut context).expect("context resolves"),
         *facts.get(right).expect("right is visited").base(),
     );
 }
@@ -644,7 +591,6 @@ fn lazy_chain_peer_readings_match_eager_readings() {
         let facts = evaluate_with_facts(
             &expression,
             &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
             &mut context,
             &guarantees,
             EvaluationSettings::default(),
@@ -664,22 +610,14 @@ fn lazy_chain_peer_readings_match_eager_readings() {
                 restrictions.into_iter().zip([eager.decisive(), eager.non_deciding()])
             {
                 let actual = chain
-                    .read(
-                        term,
-                        outcomes,
-                        &PostgreSqlDialect {},
-                        &PostgreSqlOptions::default(),
-                        &mut context,
-                    )
+                    .read(term, outcomes, &PostgreSqlDialect {}, &mut context)
                     .expect("context resolves")
                     .expect("retained occurrence");
                 assert_eq!(&actual, expected, "{sql}");
             }
         }
         assert_eq!(
-            chain
-                .evaluate(&PostgreSqlDialect {}, &PostgreSqlOptions::default(), &mut context)
-                .expect("context resolves"),
+            chain.evaluate(&PostgreSqlDialect {}, &mut context).expect("context resolves"),
             *facts.evaluation(),
             "{sql}",
         );
@@ -695,7 +633,6 @@ fn retained_chain_refresh_matches_standalone_residual() {
     let facts = evaluate_with_facts(
         &expression,
         &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
         &mut context,
         &guarantees,
         EvaluationSettings::default(),
@@ -713,27 +650,14 @@ fn retained_chain_refresh_matches_standalone_residual() {
         EvaluationSettings::default(),
     );
     chain
-        .read(
-            first,
-            Outcomes::TRUE,
-            &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
-            &mut context,
-        )
+        .read(first, Outcomes::TRUE, &PostgreSqlDialect {}, &mut context)
         .expect("context resolves");
     chain.retain(&[second.as_ref(), right.as_ref()]);
-    let expected = evaluate(
-        &parse("x > 3 AND x < 2"),
-        &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
-        &mut context,
-        &guarantees,
-    )
-    .expect("context resolves");
+    let expected =
+        evaluate(&parse("x > 3 AND x < 2"), &PostgreSqlDialect {}, &mut context, &guarantees)
+            .expect("context resolves");
     assert_eq!(
-        chain
-            .evaluate(&PostgreSqlDialect {}, &PostgreSqlOptions::default(), &mut context)
-            .expect("context resolves"),
+        chain.evaluate(&PostgreSqlDialect {}, &mut context).expect("context resolves"),
         expected,
     );
 }
@@ -816,7 +740,6 @@ fn deferred_chain_facts_match_eager_facts_node_by_node() {
                     let eager = evaluate_with_facts(
                         &expression,
                         &PostgreSqlDialect {},
-                        &PostgreSqlOptions::default(),
                         &mut context,
                         &guarantees,
                         settings,
@@ -825,7 +748,6 @@ fn deferred_chain_facts_match_eager_facts_node_by_node() {
                     let (collected, mut chain) = sqlparser_expr_eval::ChainReadings::collect(
                         &expression,
                         &PostgreSqlDialect {},
-                        &PostgreSqlOptions::default(),
                         &mut context,
                         &guarantees,
                         settings,
@@ -833,11 +755,7 @@ fn deferred_chain_facts_match_eager_facts_node_by_node() {
                     .expect("context resolves")
                     .expect("ordinary chain");
                     let root = chain
-                        .original_fact(
-                            &PostgreSqlDialect {},
-                            &PostgreSqlOptions::default(),
-                            &mut context,
-                        )
+                        .original_fact(&PostgreSqlDialect {}, &mut context)
                         .expect("context resolves")
                         .expect("original root");
                     let mut comparison = DeferredFactsComparison {
@@ -880,7 +798,6 @@ fn identity_casts_need_the_operand_type_and_modifier() {
         let facts = evaluate_with_facts(
             &expression,
             &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
             &mut context,
             &Guarantees::new(),
             EvaluationSettings::default(),
@@ -892,7 +809,6 @@ fn identity_casts_need_the_operand_type_and_modifier() {
     let facts = evaluate_with_facts(
         &expression,
         &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
         &mut context,
         &Guarantees::new(),
         EvaluationSettings::default(),

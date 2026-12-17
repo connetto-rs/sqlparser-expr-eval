@@ -43,24 +43,21 @@ pub(super) const DEPTH_LIMIT: u32 = 32;
 
 /// Reads `expression` through `context` into what it can evaluate to,
 /// meeting the result at every node with the guarantee that node's subject
-/// satisfies under `guarantees`, under the dialect's behaviour and
-/// settings.
+/// satisfies under `guarantees`, under the dialect's behaviour.
 ///
 /// # Errors
 ///
 /// Returns the context's error when a reference, a call, a subquery or an
 /// expression it is asked about fails to resolve.
-pub fn evaluate<D: EvalDialect, C: Context>(
+pub fn evaluate<C: Context>(
     expression: &Expr,
-    dialect: &D,
-    options: &D::Options,
+    dialect: &dyn EvalDialect<C>,
     context: &mut C,
     guarantees: &Guarantees<C::Reference, C::Type>,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let evaluation = evaluate_within(
         expression,
         dialect,
-        options,
         context,
         guarantees,
         &Cell::new(PATH_BUDGET),
@@ -80,12 +77,11 @@ pub fn evaluate<D: EvalDialect, C: Context>(
 /// # Errors
 ///
 /// Returns the context's operand, operator or coercion error.
-pub fn evaluate_comparison<D: EvalDialect, C: Context>(
+pub fn evaluate_comparison<C: Context>(
     left: &Expr,
     right: &Expr,
     plan: Option<&crate::OperatorCoercions<C::Operator, C::Cast, C::Type>>,
-    dialect: &D,
-    options: &D::Options,
+    dialect: &dyn EvalDialect<C>,
     context: &mut C,
     guarantees: &Guarantees<C::Reference, C::Type>,
 ) -> Result<Evaluation<C::Type>, C::Error> {
@@ -94,7 +90,6 @@ pub fn evaluate_comparison<D: EvalDialect, C: Context>(
         right,
         plan,
         dialect,
-        options,
         context,
         guarantees,
         &Cell::new(PATH_BUDGET),
@@ -108,12 +103,11 @@ pub fn evaluate_comparison<D: EvalDialect, C: Context>(
     clippy::too_many_arguments,
     reason = "the inference environment shares its budget and occurrence cache with the enclosing pass"
 )]
-pub(super) fn evaluate_comparison_within<D: EvalDialect, C: Context>(
+pub(super) fn evaluate_comparison_within<C: Context>(
     left: &Expr,
     right: &Expr,
     plan: Option<&crate::OperatorCoercions<C::Operator, C::Cast, C::Type>>,
-    dialect: &D,
-    options: &D::Options,
+    dialect: &dyn EvalDialect<C>,
     context: &mut C,
     guarantees: &Guarantees<C::Reference, C::Type>,
     budget: &Cell<u32>,
@@ -121,7 +115,6 @@ pub(super) fn evaluate_comparison_within<D: EvalDialect, C: Context>(
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let mut state = State {
         dialect,
-        options,
         context,
         guarantees,
         budget,
@@ -137,8 +130,8 @@ pub(super) fn evaluate_comparison_within<D: EvalDialect, C: Context>(
     comparison_reading(&mut state, (left, left_value), (right, right_value), plan)
 }
 
-pub(super) fn comparison_reading<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn comparison_reading<C: Context>(
+    state: &mut State<'_, C>,
     left: (&Expr, Evaluation<C::Type>),
     right: (&Expr, Evaluation<C::Type>),
     plan: Option<&crate::OperatorCoercions<C::Operator, C::Cast, C::Type>>,
@@ -171,10 +164,9 @@ pub(super) fn comparison_reading<D: EvalDialect, C: Context>(
 /// # Errors
 ///
 /// Returns the context's resolution error.
-pub fn evaluate_with_facts<'expression, D: EvalDialect, C: Context>(
+pub fn evaluate_with_facts<'expression, C: Context>(
     expression: &'expression Expr,
-    dialect: &D,
-    options: &D::Options,
+    dialect: &dyn EvalDialect<C>,
     context: &mut C,
     guarantees: &Guarantees<C::Reference, C::Type>,
     settings: EvaluationSettings,
@@ -183,7 +175,6 @@ pub fn evaluate_with_facts<'expression, D: EvalDialect, C: Context>(
     let mut facts = facts::Collector::new(settings);
     let mut state = State {
         dialect,
-        options,
         context,
         guarantees,
         budget: &budget,
@@ -208,18 +199,16 @@ pub fn evaluate_with_facts<'expression, D: EvalDialect, C: Context>(
 /// `data_type` runs when PostgreSQL pushes it into the array constructor
 /// `operand`, its elements' own functions included, or `None` when the cast
 /// is no pushed one.
-pub(super) fn pushed_cast_volatility<D: EvalDialect, C: Context>(
+pub(super) fn pushed_cast_volatility<C: Context>(
     occurrence: &Expr,
     operand: &Expr,
     data_type: &sqlparser::ast::DataType,
-    dialect: &D,
-    options: &D::Options,
+    dialect: &dyn EvalDialect<C>,
     context: &mut C,
 ) -> Result<Option<crate::Volatility>, C::Error> {
     let mut facts = facts::Collector::new(EvaluationSettings::default());
     let mut state = State {
         dialect,
-        options,
         context,
         guarantees: &Guarantees::new(),
         budget: &Cell::new(PATH_BUDGET),
@@ -234,10 +223,9 @@ pub(super) fn pushed_cast_volatility<D: EvalDialect, C: Context>(
 }
 
 /// [`evaluate`] drawing on the path budget of an enclosing pass.
-pub(super) fn evaluate_within<D: EvalDialect, C: Context>(
+pub(super) fn evaluate_within<C: Context>(
     expression: &Expr,
-    dialect: &D,
-    options: &D::Options,
+    dialect: &dyn EvalDialect<C>,
     context: &mut C,
     guarantees: &Guarantees<C::Reference, C::Type>,
     budget: &Cell<u32>,
@@ -245,7 +233,6 @@ pub(super) fn evaluate_within<D: EvalDialect, C: Context>(
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let mut state = State {
         dialect,
-        options,
         context,
         guarantees,
         budget,
@@ -259,12 +246,10 @@ pub(super) fn evaluate_within<D: EvalDialect, C: Context>(
     forward(&mut state, expression)
 }
 
-/// What the forward pass walks over: the dialect and its settings, the
-/// context, the guarantees it meets at every node and the path budget it
-/// shares with the backward pass.
-pub(super) struct State<'a, D: EvalDialect, C: Context> {
-    pub(super) dialect: &'a D,
-    pub(super) options: &'a D::Options,
+/// What the forward pass walks over: the dialect, the context, the guarantees
+/// it meets at every node and the path budget it shares with the backward pass.
+pub(super) struct State<'a, C: Context> {
+    pub(super) dialect: &'a dyn EvalDialect<C>,
     pub(super) context: &'a mut C,
     pub(super) guarantees: &'a Guarantees<C::Reference, C::Type>,
     pub(super) budget: &'a Cell<u32>,
@@ -279,8 +264,8 @@ pub(super) struct State<'a, D: EvalDialect, C: Context> {
 
 /// The forward evaluation of one node, meeting its subject's guarantee.
 #[cfg_attr(feature = "recursive-protection", recursive::recursive)]
-fn forward<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn forward<C: Context>(
+    state: &mut State<'_, C>,
     expression: &Expr,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let original = expression;
@@ -312,8 +297,8 @@ fn forward<D: EvalDialect, C: Context>(
 }
 
 #[inline(never)]
-fn cached_read<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn cached_read<C: Context>(
+    state: &mut State<'_, C>,
     expression: &Expr,
 ) -> Result<(Evaluation<C::Type>, bool), C::Error> {
     let inherited_scope =
@@ -352,8 +337,8 @@ fn cached_read<D: EvalDialect, C: Context>(
     Ok(result)
 }
 
-fn forward_read<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn forward_read<C: Context>(
+    state: &mut State<'_, C>,
     expression: &Expr,
 ) -> Result<(Evaluation<C::Type>, bool), C::Error> {
     if state.depth >= DEPTH_LIMIT {
@@ -369,8 +354,8 @@ fn forward_read<D: EvalDialect, C: Context>(
 }
 
 #[inline(never)]
-fn read_reference<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn read_reference<C: Context>(
+    state: &mut State<'_, C>,
     expression: &Expr,
 ) -> Result<(Evaluation<C::Type>, bool), C::Error> {
     let Some(resolved) = state.context.reference(expression)? else {
@@ -385,20 +370,15 @@ fn read_reference<D: EvalDialect, C: Context>(
     Ok((evaluation, true))
 }
 
-fn read_expression<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn read_expression<C: Context>(
+    state: &mut State<'_, C>,
     expression: &Expr,
 ) -> Result<(Evaluation<C::Type>, bool), C::Error> {
     let answer = state.context.expression(expression)?;
     let mut evaluation = if let Some(answer) = answer {
         if state.facts.is_some() {
-            state.volatility = effects::skipped(
-                state.dialect,
-                state.options,
-                state.context,
-                expression,
-                state.depth,
-            )?;
+            state.volatility =
+                effects::skipped(state.dialect, state.context, expression, state.depth)?;
         }
         answer
     } else {
@@ -408,12 +388,8 @@ fn read_expression<D: EvalDialect, C: Context>(
         let evaluation = evaluate_node(state, expression)?;
         state.depth -= 1;
         if state.facts.is_some() {
-            state.volatility = state.volatility.max(effects::node(
-                state.dialect,
-                state.options,
-                state.context,
-                expression,
-            )?);
+            state.volatility =
+                state.volatility.max(effects::node(state.dialect, state.context, expression)?);
         }
         evaluation
     };
@@ -427,29 +403,28 @@ fn read_expression<D: EvalDialect, C: Context>(
 }
 
 #[inline(never)]
-fn meet_subject<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn meet_subject<C: Context>(
+    state: &mut State<'_, C>,
     expression: &Expr,
     evaluation: Evaluation<C::Type>,
 ) -> Result<(Evaluation<C::Type>, bool), C::Error> {
-    let mut evaluation =
-        match crate::support::subject(state.dialect, state.options, state.context, expression)? {
-            Some(subject) => {
-                match state.guarantees.get(&subject) {
-                    Some(guarantee) => evaluation.meet(guarantee),
-                    None => evaluation,
-                }
+    let mut evaluation = match crate::support::subject(state.dialect, state.context, expression)? {
+        Some(subject) => {
+            match state.guarantees.get(&subject) {
+                Some(guarantee) => evaluation.meet(guarantee),
+                None => evaluation,
             }
-            None => evaluation,
-        };
+        }
+        None => evaluation,
+    };
     evaluation.normalise(state.context);
     Ok((evaluation, true))
 }
 
 /// The forward evaluation of a non-reference, non-nested node, nested
 /// expressions being unwound by [`forward`].
-fn evaluate_node<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn evaluate_node<C: Context>(
+    state: &mut State<'_, C>,
     expression: &Expr,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     if let Expr::UnaryOp { op: sqlparser::ast::UnaryOperator::Minus, expr } = expression
@@ -516,7 +491,7 @@ fn evaluate_node<D: EvalDialect, C: Context>(
             functions::at_time_zone(state, timestamp, time_zone)
         }
         _ => {
-            if let Some(function) = state.dialect.syntax_call(expression, state.options) {
+            if let Some(function) = state.dialect.syntax_call(expression) {
                 functions::call(state, &function)
             } else if syntax::boolean_by_construction(expression) {
                 Ok(Evaluation::unknown(crate::Type::Builtin(
@@ -529,8 +504,8 @@ fn evaluate_node<D: EvalDialect, C: Context>(
     }
 }
 
-fn field_access<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn field_access<C: Context>(
+    state: &mut State<'_, C>,
     root: &Expr,
     access_chain: &[sqlparser::ast::AccessExpr],
 ) -> Result<Evaluation<C::Type>, C::Error> {
@@ -573,7 +548,6 @@ mod tests {
             context::{Builtin, Callee, NullInput, Rows},
             domain::{Evaluation, Outcomes, Unlisted, Values},
             guarantees::Guarantees,
-            postgres::PostgreSqlOptions,
             scalar::{ScalarType, Type},
             test_context::{self, ColumnContext, read, read_default},
         },
@@ -590,7 +564,6 @@ mod tests {
             super::evaluate_within(
                 &test_context::parse(sql),
                 &PostgreSqlDialect {},
-                &PostgreSqlOptions::default(),
                 &mut context,
                 &Guarantees::new(),
                 &core::cell::Cell::new(64),
@@ -1166,13 +1139,8 @@ mod tests {
         std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024)
             .spawn(move || {
-                let result = evaluate(
-                    &expression,
-                    &PostgreSqlDialect {},
-                    &PostgreSqlOptions::default(),
-                    &mut context,
-                    &Guarantees::new(),
-                );
+                let result =
+                    evaluate(&expression, &PostgreSqlDialect {}, &mut context, &Guarantees::new());
                 std::mem::forget(expression);
                 result
             })
@@ -1292,12 +1260,10 @@ mod tests {
                         .with_raises(Raises::Never),
                 )
         };
-        let options = PostgreSqlOptions::default();
         let guarantees = implied(
             &test_context::parse("f() IS NOT NULL"),
             Outcomes::TRUE,
             &PostgreSqlDialect {},
-            &options,
             &mut context(),
             &Guarantees::new(),
         )
@@ -1305,7 +1271,6 @@ mod tests {
         let read = evaluate(
             &test_context::parse("f()"),
             &PostgreSqlDialect {},
-            &options,
             &mut context(),
             &guarantees,
         )
@@ -1434,7 +1399,6 @@ mod tests {
         evaluate(
             &test_context::parse(expression),
             &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
             context,
             &Guarantees::new(),
         )
@@ -1448,12 +1412,10 @@ mod tests {
         assert_eq!(evaluation.ty(), Some(&Type::Catalog(1)));
         assert!(evaluation.may_be(&PgValue::Text("happy".into())));
         assert!(!evaluation.may_be(&PgValue::Text("missing".into())));
-        let options = PostgreSqlOptions::default();
         let guarantees = implied(
             &test_context::parse("mood = 'happy'"),
             Outcomes::TRUE,
             &PostgreSqlDialect {},
-            &options,
             &mut context,
             &Guarantees::new(),
         )
@@ -1461,7 +1423,6 @@ mod tests {
         let restricted = evaluate(
             &test_context::parse("mood"),
             &PostgreSqlDialect {},
-            &options,
             &mut context,
             &guarantees,
         )
@@ -1568,7 +1529,6 @@ mod tests {
             &test_context::parse("1"),
             None,
             &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
             &mut context,
             &Guarantees::new(),
         )
@@ -1582,7 +1542,6 @@ mod tests {
         let facts = super::evaluate_with_facts(
             &expression,
             &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
             &mut ColumnContext::new(),
             &Guarantees::new(),
             super::EvaluationSettings::default(),
@@ -1599,12 +1558,10 @@ mod tests {
     fn guarantees_ignore_calls_that_no_longer_resolve() {
         let mut context = ColumnContext::new()
             .with_callee("f", test_context::strict_callee(Type::Builtin(BuiltinType::Text)));
-        let options = PostgreSqlOptions::default();
         let guarantees = implied(
             &test_context::parse("f() IS NOT NULL"),
             Outcomes::TRUE,
             &PostgreSqlDialect {},
-            &options,
             &mut context,
             &Guarantees::new(),
         )
@@ -1612,7 +1569,6 @@ mod tests {
         let result = evaluate(
             &test_context::parse("f()"),
             &PostgreSqlDialect {},
-            &options,
             &mut ColumnContext::new(),
             &guarantees,
         )
@@ -1633,7 +1589,6 @@ mod tests {
         let facts = super::evaluate_with_facts(
             &expression,
             &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
             &mut context,
             &Guarantees::new(),
             super::EvaluationSettings::default(),
@@ -1657,7 +1612,6 @@ mod tests {
         cache.enable();
         let mut state = super::State {
             dialect: &PostgreSqlDialect {},
-            options: &PostgreSqlOptions::default(),
             context: &mut context,
             guarantees: &Guarantees::new(),
             budget: &core::cell::Cell::new(64),
@@ -1686,7 +1640,6 @@ mod tests {
         let facts = super::evaluate_with_facts(
             &expression,
             &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
             &mut ColumnContext::new(),
             &Guarantees::new(),
             super::EvaluationSettings::default(),
@@ -1716,7 +1669,6 @@ mod tests {
         let facts = super::evaluate_with_facts(
             &expression,
             &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
             &mut context,
             &Guarantees::new(),
             super::EvaluationSettings::default(),
