@@ -553,8 +553,14 @@ fn conditional<C: Context>(
         let input = tested.or_else(|| conditions.first().map(|branch| &branch.condition));
         return unresolved_operands(state, input);
     };
+    // PostgreSQL compares a placeholder carrying the tested value's
+    // collation implicitly.
     let tested = match tested {
-        Some(expression) => Some((expression, forward(state, expression)?)),
+        Some(expression) => {
+            let value = forward(state, expression)?;
+            let collation = value.collation().implicit();
+            Some((expression, value.with_collation(collation)))
+        }
         None => None,
     };
     let offset = usize::from(default.is_some());

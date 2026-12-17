@@ -118,6 +118,9 @@ pub enum ComparisonError {
     /// Two texts under conflicting implicit collations, which leave the
     /// comparison without a collation.
     IndeterminateCollation,
+    /// Two texts under different explicit collations, which PostgreSQL
+    /// refuses while it parses the comparison, whatever the values.
+    CollationMismatch,
     /// A `numeric` past the range of `double precision`, read as one to
     /// compare with a `double precision`.
     NumericValueOutOfRange,
@@ -129,6 +132,7 @@ impl ComparisonError {
     pub const fn sqlstate(self) -> SqlState {
         match self {
             Self::IndeterminateCollation => pg::INDETERMINATE_COLLATION,
+            Self::CollationMismatch => pg::COLLATION_MISMATCH,
             Self::NumericValueOutOfRange => pg::NUMERIC_VALUE_OUT_OF_RANGE,
         }
     }
@@ -258,7 +262,11 @@ impl PreparedComparison {
         let rule = match PairRule::of(&left, &operator.binary(), &right, context) {
             PairRule::Refused => return None,
             PairRule::ConflictingCollations => {
-                Rule::Raises(ComparisonError::IndeterminateCollation)
+                Rule::Raises(if left_collation.explicit && right_collation.explicit {
+                    ComparisonError::CollationMismatch
+                } else {
+                    ComparisonError::IndeterminateCollation
+                })
             }
             PairRule::Open { .. } | PairRule::CrossType { .. } => Rule::Undecided,
             PairRule::Ordered
@@ -311,14 +319,28 @@ impl PreparedComparison {
     /// reads a `NULL` as unequal to any value.
     #[inline]
     fn one_null(&self) -> Truth {
-        if self.operator.strict() { Truth::Null } else { self.holds.truth(Ordering::Less) }
+        self.null_answer(Ordering::Less)
     }
 
     /// The answer for two `NULL`s, which `IS [NOT] DISTINCT FROM` reads as
     /// equal.
     #[inline]
     fn both_null(&self) -> Truth {
-        if self.operator.strict() { Truth::Null } else { self.holds.truth(Ordering::Equal) }
+        self.null_answer(Ordering::Equal)
+    }
+
+    /// The answer for a pair holding a `NULL`, which a strict operator reads
+    /// as `NULL` and `IS [NOT] DISTINCT FROM` as ordered by `ordering`, save
+    /// under a comparison PostgreSQL refuses outright.
+    #[inline]
+    fn null_answer(&self, ordering: Ordering) -> Truth {
+        if let Rule::Raises(error @ ComparisonError::CollationMismatch) = self.rule {
+            Truth::Raises(error)
+        } else if self.operator.strict() {
+            Truth::Null
+        } else {
+            self.holds.truth(ordering)
+        }
     }
 
     /// Whether [`apply`](Self::apply) answers every pair of non-`NULL` values

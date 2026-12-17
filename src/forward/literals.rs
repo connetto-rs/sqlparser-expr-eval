@@ -158,7 +158,9 @@ pub(super) fn cast<C: Context>(
                     state.volatility =
                         state.volatility.max(crate::coercion_volatility(state.context, &plan)?);
                 }
-                crate::coercion::apply(state.context, source, &plan, true)
+                let collation = state.derived_collation([&source]);
+                Ok(crate::coercion::apply(state.context, source, &plan, true)?
+                    .with_derived_collation(collation, state.context))
             }
             CastResolution::Missing => {
                 state.volatility = crate::Volatility::Volatile;
@@ -210,15 +212,18 @@ fn record_identity<C: Context>(
 }
 
 /// The dialect's reading of a cast of the already-evaluated `source`, met
-/// with the checks of `data_type`.
+/// with the checks of `data_type`. A collatable result keeps the collation
+/// of `source`.
 pub(super) fn cast_evaluation<C: Context>(
     state: &mut State<'_, C>,
     kind: &CastKind,
     source: Evaluation<C::Type>,
     data_type: &DataType,
 ) -> Result<Evaluation<C::Type>, C::Error> {
+    let collation = state.derived_collation([&source]);
     let converted = conversion(state, kind, source, data_type);
-    checked(state.context, data_type, converted)
+    Ok(checked(state.context, data_type, converted)?
+        .with_derived_collation(collation, state.context))
 }
 
 /// The dialect's reading of a cast of `source` to `data_type` before the

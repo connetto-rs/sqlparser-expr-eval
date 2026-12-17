@@ -6,7 +6,7 @@ use sqlparser_expr_eval::{
     Collation, ComparisonOperator, Evaluation, Guarantees, PreparedComparison, PreparedMembership,
     Quantifier, TextRules, Truth, Type, evaluate,
     sql_values::postgres::{
-        BuiltinType, IntervalTypmod, PgBpchar, PgInterval, PgTime, PgValue, PgValueRef,
+        BuiltinType, IntervalTypmod, PgBpchar, PgColumnRef, PgInterval, PgTime, PgValue, PgValueRef,
     },
     sqlstate::pg,
 };
@@ -312,6 +312,36 @@ fn a_type_pair_postgresql_cannot_compare_is_refused() {
             assert_eq!(refused, None, "{left:?} {operator:?} {right:?}");
         }
     }
+}
+
+/// PostgreSQL 18.7 refuses two different explicit collations with `42P21`
+/// while it parses the comparison, so a `NULL` operand raises too.
+#[test]
+fn two_explicit_collations_refuse_every_pair() {
+    let text = Type::Builtin(BuiltinType::Text);
+    let explicit = |identity| TextRules { explicit: true, ..named(identity) };
+    let refused = prepared((&text, explicit(1)), ComparisonOperator::Eq, (&text, explicit(2)));
+    let value = PgValueRef::Text("a");
+    for (left, right) in [(Some(&value), Some(&value)), (None, Some(&value)), (None, None)] {
+        let truth = refused.apply(left, right);
+        assert!(
+            matches!(truth, Truth::Raises(error) if error.sqlstate() == pg::COLLATION_MISMATCH),
+            "{left:?} {right:?} {truth:?}"
+        );
+    }
+    let column = [value.clone(), value.clone()];
+    let mut out = [Truth::Undecided; 2];
+    for constant in [Some(&value), None] {
+        refused.apply_column(
+            &PgColumnRef::Values(&column),
+            Some(&[false, true]),
+            constant,
+            &mut out,
+        );
+        assert_eq!(out, [refused.apply(Some(&value), Some(&value)); 2], "{constant:?}");
+    }
+    let implicit = prepared((&text, named(1)), ComparisonOperator::Eq, (&text, explicit(1)));
+    assert_eq!(implicit.apply(Some(&value), Some(&value)), Truth::True);
 }
 
 #[test]
