@@ -114,6 +114,13 @@ pub trait ContextFreeDialect {
         false
     }
 
+    /// Whether the dialect refuses an expression in which two different
+    /// explicit collations meet, as PostgreSQL does with `42P21` while it
+    /// parses the expression.
+    fn refuses_collation_mismatch(&self) -> bool {
+        false
+    }
+
     /// Whether an unquoted, unqualified call `ROW(...)` is a row constructor
     /// of its arguments, as `(a, b)` is.
     fn row_keyword_constructs_rows(&self) -> bool {

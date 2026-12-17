@@ -7,7 +7,10 @@ use sql_values::postgres::{
     BuiltinType, PgDate, PgInterval, PgNumeric, PgTimestamp, PgTimestampTz, PgValue,
 };
 
-use super::{Context, Raises, ScalarType, TextRules, Type};
+use super::{
+    Context, Raises, ScalarType, TextRules, Type,
+    scalar::{CollationMismatch, Derived},
+};
 
 /// The most values a [`Values::Listed`] set holds before it widens into the
 /// [`Unlisted`] hull of its members.
@@ -607,11 +610,11 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
     }
 
     /// The collation PostgreSQL derives for a call or an operator over
-    /// `operands` from their collatable ones, `None` without one.
+    /// `operands` from their collatable ones.
     pub(crate) fn derived_collation<'o, C: Context<Type = Handle>>(
         operands: impl IntoIterator<Item = &'o Self>,
         context: &C,
-    ) -> Option<TextRules>
+    ) -> Derived
     where
         Handle: 'o,
     {
@@ -620,23 +623,39 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
         )
     }
 
-    /// The result of a call or an operator under the `collation` its
-    /// operands derive, where its type is collatable or unknown, since a
-    /// result of unknown type may be text. Without one it keeps the
-    /// collation of its type.
+    /// The result of a call or an operator under the collation its operands
+    /// derive, where its type is collatable or unknown, since a result of
+    /// unknown type may be text, and refused where their explicit
+    /// collations clash. Without derived rules it keeps the collation of its
+    /// type.
     #[must_use]
     pub(crate) fn with_derived_collation<C: Context<Type = Handle>>(
         self,
-        collation: Option<TextRules>,
+        derived: Derived,
         context: &C,
     ) -> Self {
-        match collation {
+        let evaluation = match derived.rules {
             Some(collation)
                 if self.collatable(context) || self.scalar(context) == ScalarType::Unknown =>
             {
                 self.with_collation(collation)
             }
             _ => self,
+        };
+        evaluation.with_collation_mismatch(derived.mismatch)
+    }
+
+    /// The same facts where two explicit collations may clash, raising on
+    /// every row where they do.
+    #[must_use]
+    pub(crate) fn with_collation_mismatch(self, mismatch: CollationMismatch) -> Self {
+        let raises = self.raises | mismatch.raises();
+        match mismatch {
+            CollationMismatch::Never => self,
+            CollationMismatch::Possible => self.with_raises(raises),
+            CollationMismatch::Certain => {
+                self.with_null(false).with_values(Values::none()).with_raises(raises)
+            }
         }
     }
 

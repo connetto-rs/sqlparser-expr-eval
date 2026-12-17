@@ -2723,16 +2723,16 @@ fn the_current_user_raises_against_another_named_collation() {
 #[test]
 fn an_explicit_collation_settles_the_comparison() {
     // An explicit collation wins over the implicit one of the other operand,
-    // so the comparison has a collation and never raises, even under a
-    // collation the context cannot identify.
-    for sql in [
-        r#"icu < bytes COLLATE "C""#,
-        r#"icu COLLATE "C" < bytes"#,
-        r#"icu COLLATE "und-x-icu" = bytes"#,
-        r#"icu < bytes COLLATE "unlisted""#,
+    // so the comparison has a collation, even under a collation the context
+    // cannot identify, which raises only where it names none.
+    for (sql, raises) in [
+        (r#"icu < bytes COLLATE "C""#, Raises::Never),
+        (r#"icu COLLATE "C" < bytes"#, Raises::Never),
+        (r#"icu COLLATE "und-x-icu" = bytes"#, Raises::Never),
+        (r#"icu < bytes COLLATE "unlisted""#, Raises::Only(pg::UNDEFINED_OBJECT)),
     ] {
         let evaluation = read(conflicting_texts(), sql);
-        assert!(!evaluation.may_raise(), "{sql}");
+        assert_eq!(evaluation.raises(), raises, "{sql}");
         assert_eq!(evaluation.outcomes(), Outcomes { null: false, ..Outcomes::ANY }, "{sql}");
     }
     let evaluation = read(conflicting_texts(), r#"(icu < bytes COLLATE "C") IS NOT NULL"#);
@@ -2755,6 +2755,106 @@ fn a_collation_applies_to_text_alone() {
     assert_eq!(literal.constant(), Some(&PgValue::Text("a".into())));
     assert!(!literal.may_raise());
     assert!(read(conflicting_texts(), r#"1 COLLATE "C""#).may_raise());
+}
+
+/// PostgreSQL 18.7 refuses a `COLLATE` naming no collation with `42704`, and
+/// a name the context cannot identify may name one.
+#[test]
+fn an_unidentified_collation_may_name_none() {
+    let literal = read(conflicting_texts(), r#"'a' COLLATE "nope""#);
+    assert_eq!(literal.raises(), Raises::Only(pg::UNDEFINED_OBJECT));
+    assert!(literal.may_be(&PgValue::Text("a".into())) && !literal.may_be_null());
+    for sql in [r#"'a' COLLATE "nope" = 'b'"#, r#"'a'::text COLLATE "nope" = 'b'::text"#] {
+        let evaluation = read(conflicting_texts(), sql);
+        assert_eq!(evaluation.raises(), Raises::Only(pg::UNDEFINED_OBJECT), "{sql}");
+        assert!(!evaluation.always_raises(), "{sql}");
+    }
+    // A collation that exists may still differ from the other explicit one.
+    for sql in [
+        r#"'a' COLLATE "C" = 'b' COLLATE "nope""#,
+        r#"'a' COLLATE "nope" || 'b' COLLATE "C""#,
+        r#"('a' COLLATE "nope" || 'b') || 'c' COLLATE "C""#,
+    ] {
+        let evaluation = read(conflicting_texts(), sql);
+        assert_eq!(evaluation.raises(), Raises::Any, "{sql}");
+        assert!(!evaluation.always_raises(), "{sql}");
+    }
+}
+
+/// PostgreSQL 18.7 refuses with `42P21` every expression in which two
+/// different explicit collations meet, while it parses the expression.
+#[test]
+fn two_explicit_collations_meeting_always_raise() {
+    for sql in [
+        r#"'a' COLLATE "C" || 'b' COLLATE "POSIX""#,
+        r#"'a' COLLATE "C" || 'b' COLLATE "POSIX" = 'ab'"#,
+        r#"('a' COLLATE "C" || 'b' COLLATE "POSIX") IS NULL"#,
+        r#"'a' COLLATE "C" || NULL COLLATE "POSIX""#,
+        r#"nullable COLLATE "C" = 'b' COLLATE "POSIX""#,
+        r#"ARRAY['a' COLLATE "C", 'b' COLLATE "POSIX"]"#,
+        r#"ARRAY['a'] COLLATE "C" = ARRAY['b'] COLLATE "POSIX""#,
+        r#"CASE WHEN plain = 'a' THEN 'a' COLLATE "C" ELSE 'b' COLLATE "POSIX" END"#,
+        r#"'a' COLLATE "C" LIKE 'b' COLLATE "POSIX""#,
+        r#"'a' LIKE 'b' COLLATE "C" ESCAPE '#' COLLATE "POSIX""#,
+        r#"'a' IN ('b' COLLATE "C", 'c' COLLATE "POSIX")"#,
+        r#"'a' = ANY(ARRAY['b' COLLATE "C", 'c' COLLATE "POSIX"])"#,
+    ] {
+        let evaluation = read(conflicting_texts(), sql);
+        assert!(evaluation.always_raises(), "{sql}");
+        assert_eq!(evaluation.raises(), Raises::Only(pg::COLLATION_MISMATCH), "{sql}");
+    }
+    // These read text under two collations as raising errors of any SQLSTATE.
+    for sql in [
+        r#"coalesce('a' COLLATE "C", 'b' COLLATE "POSIX")"#,
+        r#"greatest('a' COLLATE "C", 'b' COLLATE "POSIX")"#,
+        r#"'a' COLLATE "C" ~ 'b' COLLATE "POSIX""#,
+    ] {
+        assert!(read(conflicting_texts(), sql).always_raises(), "{sql}");
+    }
+    // A comparison's result carries no collation, and an `IN` compares a
+    // member that reads a column by itself.
+    for sql in [
+        r#"('a' COLLATE "C" = 'x') AND ('b' COLLATE "POSIX" = 'y')"#,
+        r#"'a' IN ('b' COLLATE "C", plain COLLATE "POSIX")"#,
+        r#"'a' COLLATE "C" COLLATE "POSIX" || 'b' COLLATE "POSIX""#,
+    ] {
+        assert!(!read(conflicting_texts(), sql).may_raise(), "{sql}");
+    }
+    // A row keeps the collation of each field.
+    let row = read(conflicting_texts(), r#"ROW('a' COLLATE "C", 'b' COLLATE "POSIX") IS NULL"#);
+    assert!(!row.always_raises());
+}
+
+/// PostgreSQL 18.7 reads a subquery's output under an implicit collation, so
+/// `(SELECT 'a' COLLATE "C") || 'b' COLLATE "POSIX"` is `'ab'`.
+#[test]
+fn a_subquery_output_carries_its_collation_implicitly() {
+    let explicit = TextRules { explicit: true, ..TextRules::C };
+    let column = Evaluation::known(PgValue::Text("a".into()), Type::Builtin(BuiltinType::Text))
+        .with_collation(explicit);
+    let query = QueryEvaluation::new(Rows::ONE, Some(vec![column]), false);
+    for sql in [
+        r#"(SELECT a) || 'b' COLLATE "POSIX""#,
+        r#"'b' COLLATE "POSIX" < ALL(SELECT a)"#,
+        r#"'b' COLLATE "POSIX" IN (SELECT a)"#,
+    ] {
+        let evaluation = read(conflicting_texts().with_query(query.clone()), sql);
+        assert!(!evaluation.may_raise(), "{sql}");
+    }
+}
+
+/// SQLite lets two explicit collations meet, the left one winning.
+#[test]
+fn sqlite_lets_two_explicit_collations_meet() {
+    let dialect = sqlparser::dialect::SQLiteDialect {};
+    let evaluation = evaluate(
+        &parse(r#"'a' COLLATE "C" || 'b' COLLATE "POSIX""#),
+        &dialect,
+        &mut conflicting_texts(),
+        &Guarantees::new(),
+    )
+    .expect("the context resolves");
+    assert!(!evaluation.always_raises());
 }
 
 #[test]

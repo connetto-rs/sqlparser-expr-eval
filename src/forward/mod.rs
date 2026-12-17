@@ -262,6 +262,21 @@ pub(super) struct State<'a, C: Context> {
     last_volatility: crate::Volatility,
 }
 
+impl<C: Context> State<'_, C> {
+    /// The collation `operands` derive, clashing only where the dialect
+    /// refuses two different explicit collations.
+    pub(super) fn derived_collation<'o>(
+        &self,
+        operands: impl IntoIterator<Item = &'o Evaluation<C::Type>>,
+    ) -> crate::scalar::Derived
+    where
+        C::Type: 'o,
+    {
+        let derived = Evaluation::derived_collation(operands, self.context);
+        if self.dialect.refuses_collation_mismatch() { derived } else { derived.admitted() }
+    }
+}
+
 /// The forward evaluation of one node, meeting its subject's guarantee.
 #[cfg_attr(feature = "recursive-protection", recursive::recursive)]
 fn forward<C: Context>(

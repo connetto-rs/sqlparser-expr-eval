@@ -13,7 +13,7 @@ use super::{
         context::{Context, Volatility},
         domain::{Evaluation, Interval, Outcomes, Unlisted, Values},
         guarantees::Guarantees,
-        scalar::{self, Ordered, ScalarType, TextRules, Type, ValueOrder},
+        scalar::{self, CollationMismatch, Ordered, ScalarType, TextRules, Type, ValueOrder},
         support, syntax,
     },
     State, forward,
@@ -187,9 +187,16 @@ pub(super) fn comparison_evals<C: Context>(
         let raises = left.raises() | right.raises();
         return Compared { rows: RowKinds::NONE, null: false, raises };
     }
+    // Two different explicit collations refuse the comparison before any
+    // value, `NULL` included, meets another.
+    let mismatch = state.derived_collation([&left, &right]).mismatch;
+    if mismatch == CollationMismatch::Certain {
+        let raises = left.raises() | right.raises() | mismatch.raises();
+        return Compared { rows: RowKinds::NONE, null: false, raises };
+    }
     let null = left.may_be_null() || right.may_be_null();
     let Comparison { rows, raises } = state.dialect.comparison(left, op, right, state.context);
-    Compared { rows, null, raises }
+    Compared { rows, null, raises: raises | mismatch.raises() }
 }
 
 /// The conservative reading of a comparison: number values and, for
@@ -893,12 +900,14 @@ pub(super) fn binary<C: Context>(
             let subject = forward(state, left)?;
             let pattern = forward(state, right)?;
             let negated = *op == BinaryOperator::PGRegexNotMatch;
+            let mismatch = state.derived_collation([&subject, &pattern]).mismatch;
             Ok(state
                 .dialect
                 .regex_match(&subject, negated, &pattern, state.context)
                 .unwrap_or_else(|| {
                     Evaluation::new(None, true, Raises::Any, Values::Unlisted(Unlisted::any()))
-                }))
+                })
+                .with_collation_mismatch(mismatch))
         }
         BinaryOperator::Glob => {
             let subject = forward(state, left)?;
@@ -1533,7 +1542,7 @@ fn left_deep<C: Context>(
                     arithmetic_combine(state, left, o, right)
                 }
                 Class::Concat => {
-                    let collation = Evaluation::derived_collation([&left, &right], state.context);
+                    let collation = state.derived_collation([&left, &right]);
                     concat_combine(state, &left, &right)
                         .with_derived_collation(collation, state.context)
                 }
