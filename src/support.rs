@@ -484,9 +484,18 @@ pub(crate) fn row_fields<'a>(
 ) -> Option<Vec<&'a Expr>> {
     match unnest(expression) {
         Expr::Tuple(fields) => Some(fields.iter().collect()),
-        Expr::Function(call) if dialect.row_keyword_constructs_rows() => row_call_fields(call),
+        Expr::Function(call) => row_call(dialect, call),
         _ => None,
     }
+}
+
+/// The fields of a `ROW(...)` call the dialect reads as a row constructor,
+/// `None` for any other call.
+pub(crate) fn row_call<'a>(
+    dialect: &dyn ContextFreeDialect,
+    call: &'a Function,
+) -> Option<Vec<&'a Expr>> {
+    if dialect.row_keyword_constructs_rows() { row_call_fields(call) } else { None }
 }
 
 /// The fields of `left` and `right` when both are row constructors, as

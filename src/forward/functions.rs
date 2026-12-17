@@ -19,7 +19,7 @@ use super::{
     super::{
         context::{Builtin, Callee, CalleeKind, Context, NullInput, Rows},
         domain::{Evaluation, Interval, Outcomes, Unlisted, Values},
-        scalar::{self, ScalarType, TextRules, Type},
+        scalar::{self, CollationMismatch, Derived, ScalarType, TextRules, Type},
         support, syntax,
     },
     State,
@@ -68,6 +68,13 @@ pub(super) fn call<C: Context>(
     {
         return Ok(evaluation);
     }
+    // A row constructor keeps the collation of each field apart.
+    let collation = state.derived_collation(&argument_evaluations);
+    let collation = if support::row_call(state.dialect, function).is_some() {
+        collation.admitted()
+    } else {
+        collation
+    };
     if function.over.is_none()
         && expressions.len() == argument_evaluations.len()
         && state.dialect.strict_operators_raise_with_operands()
@@ -84,14 +91,19 @@ pub(super) fn call<C: Context>(
                 )?
             {
                 let returns = callees.first().and_then(|callee| callee.returns.clone());
-                let collation = Evaluation::derived_collation(&argument_evaluations, state.context);
                 let raises: Raises = argument_evaluations.iter().map(Evaluation::raises).collect();
                 return Ok(Evaluation::raising(returns, raises.sqlstate())
                     .with_derived_collation(collation, state.context));
             }
         }
     }
-    resolved_callees(state.context, &callees, &argument_evaluations, function.over.is_some())
+    resolved_callees(
+        state.context,
+        &callees,
+        &argument_evaluations,
+        function.over.is_some(),
+        collation,
+    )
 }
 
 /// Whether a call of `callees` always raises once the argument at `raising`
@@ -126,14 +138,14 @@ pub(super) fn raises_with_argument<C: Context>(
 }
 
 /// The evaluation of a call of `callees` over `argument_evaluations`, under
-/// the collation they derive where its result is collatable.
+/// the `collation` they derive.
 pub(super) fn resolved_callees<C: Context>(
     context: &mut C,
     callees: &[Callee<C::Type>],
     argument_evaluations: &[Evaluation<C::Type>],
     window: bool,
+    collation: Derived,
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    let collation = Evaluation::derived_collation(argument_evaluations, context);
     let mut evaluation = callee_values(context, callees, argument_evaluations, window)?;
     if let Some(builtin) = callees.first().and_then(|callee| callee.builtin)
         && callees.iter().all(|callee| callee.builtin == Some(builtin))
@@ -405,6 +417,7 @@ pub(crate) fn builtin_settles<C: Context>(
     let float = scalar::is_double_precision(returns, context);
     let numeric = returns.map(|ty| ty.scalar(context)) == Some(ScalarType::Numeric);
     let identity = TextRules::derived(arguments.iter().map(Evaluation::collation))
+        .rules
         .is_none_or(|rules| rules.identity_equality);
     // Only these folds read a `NULL` argument a strict callee never runs on.
     let null_read = matches!(
@@ -874,6 +887,7 @@ fn fold_string_to_array<Handle: Clone + Ord + Debug>(
         return Some(Evaluation::null(returns));
     }
     let rules = TextRules::derived(arguments.iter().map(Evaluation::collation))
+        .rules
         .unwrap_or(TextRules::DEFAULT);
     if !rules.identity_equality {
         return None;
@@ -1320,6 +1334,7 @@ fn fold_text_search<Handle: Clone + Ord + Debug>(
     returns: Option<Type<Handle>>,
 ) -> Option<Evaluation<Handle>> {
     let rules = TextRules::derived(arguments.iter().map(Evaluation::collation))
+        .rules
         .unwrap_or(TextRules::DEFAULT);
     if !rules.identity_equality {
         return Some(Evaluation::new(
@@ -1550,7 +1565,6 @@ pub(super) fn case<C: Context>(
     let mut null = false;
     let mut raises = Raises::Never;
     let mut ty = None;
-    let mut collation = TextRules::DEFAULT;
     let mut results = Vec::new();
     let mut end_reachable = true;
     for when in conditions {
@@ -1571,10 +1585,6 @@ pub(super) fn case<C: Context>(
         let (joined, refused) = joined_type(ty.as_ref(), result.ty(), state.context);
         ty = joined;
         raises |= Raises::Only(pg::DATATYPE_MISMATCH).when(refused);
-        if result.scalar(state.context).is_text() {
-            collation =
-                TextRules::resolved(collation, result.collation()).unwrap_or(TextRules::UNKNOWN);
-        }
         let reachable = end_reachable && condition.truth;
         results.push((result, reachable));
         // A condition never false nor `NULL`, true or raising on every row,
@@ -1588,10 +1598,6 @@ pub(super) fn case<C: Context>(
         let (joined, refused) = joined_type(ty.as_ref(), result.ty(), state.context);
         ty = joined;
         raises |= Raises::Only(pg::DATATYPE_MISMATCH).when(refused);
-        if result.scalar(state.context).is_text() {
-            collation =
-                TextRules::resolved(collation, result.collation()).unwrap_or(TextRules::UNKNOWN);
-        }
         results.push((result, end_reachable));
     } else if end_reachable {
         null = true;
@@ -1609,6 +1615,7 @@ pub(super) fn case<C: Context>(
     if else_result.is_none() || results.iter().any(|(result, _)| result.ty() != ty.as_ref()) {
         ty = ty.map(super::fold::without_numeric_typmod);
     }
+    let collation = state.derived_collation(results.iter().map(|(result, _)| result));
     let mut values = Values::none();
     let mut numeric_scale: Option<Interval<u32>> = None;
     for (result, reachable) in results {
@@ -1627,8 +1634,8 @@ pub(super) fn case<C: Context>(
         }
     }
     Ok(Evaluation::new(ty, null, raises, values)
-        .with_collation(collation)
-        .with_numeric_scale(numeric_scale.unwrap_or_else(Interval::unbounded)))
+        .with_numeric_scale(numeric_scale.unwrap_or_else(Interval::unbounded))
+        .with_derived_collation(collation, state.context))
 }
 
 /// The forward evaluation of `x IN target`.
@@ -1796,6 +1803,17 @@ fn list_reading<C: Context>(
     } else {
         None
     };
+    // The cast members make one array, whose elements and the value meet
+    // under one collation.
+    let mismatch = if common.is_some() {
+        let cast_members = members
+            .iter()
+            .zip(constant)
+            .filter_map(|(member, constant)| constant.then_some(member));
+        state.derived_collation(core::iter::once(value).chain(cast_members)).mismatch
+    } else {
+        CollationMismatch::Never
+    };
     let pairwise = untyped(value, joined);
     let cast = common.as_ref().map(|common| untyped(value, common.as_ref()));
     let mut outcomes = Outcomes::FALSE;
@@ -1812,7 +1830,10 @@ fn list_reading<C: Context>(
         raises |= compared.raises;
         outcomes = support::or_outcomes(outcomes, compared.outcomes());
     }
-    (outcomes, raises)
+    if mismatch == CollationMismatch::Certain {
+        outcomes = Outcomes::NONE;
+    }
+    (outcomes, raises | mismatch.raises())
 }
 
 /// The forward evaluation of `LIKE`, `ILIKE` and `SIMILAR TO`; `NOT` keeps
@@ -1878,10 +1899,12 @@ pub(super) fn like<C: Context>(
         // A pattern the evaluator does not know may end with its escape.
         Values::Unlisted(_) => error = true,
     }
+    let mismatch =
+        state.derived_collation([&value, &pattern].into_iter().chain(escape.as_ref())).mismatch;
     // The evaluator does not match `LIKE` patterns, so the value stays
     // unknown.
     let o = Outcomes { truth: true, falsity: true, null };
-    Ok(Evaluation::condition(o, raises | Raises::Any.when(error)))
+    Ok(Evaluation::condition(o, raises | Raises::Any.when(error)).with_collation_mismatch(mismatch))
 }
 
 /// Whether matching `pattern` may raise: a pattern ending with an unpaired
@@ -1967,19 +1990,20 @@ fn value_any_all<C: Context>(
             let mut null = false;
             let mut raises = value.raises() | Raises::Any.when(row);
             let mut ty = None;
-            let mut collation = TextRules::DEFAULT;
             let mut evaluations = Vec::new();
             for element in &elements {
                 let evaluation = forward(state, element)?;
                 let (joined, refused) = joined_type(ty.as_ref(), evaluation.ty(), state.context);
                 ty = joined;
                 raises |= Raises::Any.when(refused);
-                if evaluation.scalar(state.context).is_text() {
-                    collation = TextRules::resolved(collation, evaluation.collation())
-                        .unwrap_or(TextRules::UNKNOWN);
-                }
                 evaluations.push(evaluation);
             }
+            let derived = state.derived_collation(&evaluations);
+            if derived.mismatch == CollationMismatch::Certain {
+                return Ok(unknown_outcome(raises).with_collation_mismatch(derived.mismatch));
+            }
+            raises |= derived.mismatch.raises();
+            let collation = derived.rules.unwrap_or(TextRules::DEFAULT);
             // The array takes its type from its elements alone, and one of
             // untyped literals reads as the value's.
             let ty = match ty {
@@ -2311,6 +2335,8 @@ fn subquery_comparison<C: Context>(
             Some(pg::SYNTAX_ERROR),
         )));
     };
+    let collation = column.collation().implicit();
+    let column = column.with_collation(collation);
     let mut compared = comparison_evals(state, value, op, column.clone());
     compared.rows = compared.rows.over_subsets();
     compared.raises |= Raises::Any.when(qe.error);
@@ -2364,6 +2390,8 @@ pub(super) fn row_subquery<C: Context>(
     );
     let mut raises = Raises::Any.when(qe.error || !compares_rows);
     for (position, (value, column)) in values.into_iter().zip(columns).enumerate() {
+        let collation = column.collation().implicit();
+        let column = column.with_collation(collation);
         let compared = if let Some(comparisons) = comparisons {
             match &comparisons[position] {
                 Some(comparison) => {
@@ -2431,7 +2459,7 @@ pub(super) fn scalar_subquery<C: Context>(
             column.values().clone(),
         )
     };
-    Ok(evaluation.with_collation(column.collation()))
+    Ok(evaluation.with_collation(column.collation().implicit()))
 }
 
 /// The forward evaluation of `timestamp AT TIME ZONE zone`, which reads a

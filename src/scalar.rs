@@ -120,12 +120,81 @@ impl TextRules {
         }
     }
 
-    /// The rules PostgreSQL derives for an expression over operands under
-    /// `rules`, each pair [`resolved`](Self::resolved) in turn and
-    /// [`UNKNOWN`](Self::UNKNOWN) from a pair that resolves to nothing known
-    /// on. `None` without operands.
-    pub(crate) fn derived(rules: impl IntoIterator<Item = Self>) -> Option<Self> {
-        rules.into_iter().reduce(|left, right| Self::resolved(left, right).unwrap_or(Self::UNKNOWN))
+    /// The same rules carried implicitly, as by a column or a subquery's
+    /// output.
+    #[must_use]
+    pub(crate) const fn implicit(self) -> Self {
+        Self { explicit: false, ..self }
+    }
+
+    /// How PostgreSQL's assignment of collations meets `left` and `right`
+    /// within one expression. Two explicit collations clash where they
+    /// differ, and may where the context cannot identify one of them.
+    #[must_use]
+    pub(crate) fn mismatch(left: Self, right: Self) -> CollationMismatch {
+        if !(left.explicit && right.explicit) {
+            CollationMismatch::Never
+        } else if Self::conflicting(left, right) {
+            CollationMismatch::Certain
+        } else if left.collation == Collation::Unknown || right.collation == Collation::Unknown {
+            CollationMismatch::Possible
+        } else {
+            CollationMismatch::Never
+        }
+    }
+
+    /// The collation PostgreSQL derives for an expression over operands under
+    /// `rules`, each pair [`resolved`](Self::resolved) in turn. A pair that
+    /// resolves to nothing known gives [`UNKNOWN`](Self::UNKNOWN), explicit
+    /// where either side is.
+    pub(crate) fn derived(rules: impl IntoIterator<Item = Self>) -> Derived {
+        let mut mismatch = CollationMismatch::Never;
+        let rules = rules.into_iter().reduce(|left, right| {
+            mismatch = mismatch.max(Self::mismatch(left, right));
+            Self::resolved(left, right)
+                .unwrap_or(Self { explicit: left.explicit || right.explicit, ..Self::UNKNOWN })
+        });
+        Derived { rules, mismatch }
+    }
+}
+
+/// The collation an expression derives from its operands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Derived {
+    /// The derived rules, `None` without operands.
+    pub(crate) rules: Option<TextRules>,
+    /// How two explicit collations among the operands clash.
+    pub(crate) mismatch: CollationMismatch,
+}
+
+impl Derived {
+    /// The same rules under a dialect that lets explicit collations meet.
+    #[must_use]
+    pub(crate) const fn admitted(self) -> Self {
+        Self { rules: self.rules, mismatch: CollationMismatch::Never }
+    }
+}
+
+/// Whether two explicit collations meeting in an expression differ, which
+/// PostgreSQL refuses with `42P21` while it parses the expression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CollationMismatch {
+    /// No two explicit collations differ.
+    Never,
+    /// Two may, one of them unidentified.
+    Possible,
+    /// Two differ.
+    Certain,
+}
+
+impl CollationMismatch {
+    /// The errors the mismatch may raise.
+    #[must_use]
+    pub(crate) const fn raises(self) -> Raises {
+        match self {
+            Self::Never => Raises::Never,
+            Self::Possible | Self::Certain => Raises::Only(pg::COLLATION_MISMATCH),
+        }
     }
 }
 
@@ -1287,7 +1356,7 @@ mod tests {
         }
         assert_eq!(TextRules::resolved(absent, TextRules::UNKNOWN), None);
         assert_eq!(TextRules::resolved(absent, absent), Some(absent));
-        assert_eq!(TextRules::derived([absent, named, absent]), Some(named));
+        assert_eq!(TextRules::derived([absent, named, absent]).rules, Some(named));
         assert!(!absent.identity_equality && !absent.byte_order);
     }
 

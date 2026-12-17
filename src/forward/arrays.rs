@@ -10,7 +10,7 @@ use super::{
     super::{
         context::Context,
         domain::{Evaluation, Unlisted, Values},
-        scalar::{ScalarType, TextRules, Type},
+        scalar::{Derived, ScalarType, TextRules, Type},
         syntax,
     },
     State, forward,
@@ -41,9 +41,9 @@ pub(super) fn constructor<C: Context>(
         return Ok(Evaluation::raising(None, Some(pg::INDETERMINATE_DATATYPE)));
     }
     if elements.iter().any(|element| element.scalar(state.context).is_array()) {
-        return Ok(
-            multidimensional(&elements, state.context).with_collation(array_collation(&elements))
-        );
+        let collation = state.derived_collation(&elements);
+        return Ok(multidimensional(&elements, state.context)
+            .with_derived_collation(collation, state.context));
     }
     let mut ty = None;
     let mut refused = false;
@@ -65,7 +65,8 @@ pub(super) fn constructor<C: Context>(
         .map(|element| coerce_to(element, ty.as_ref(), state.context))
         .collect();
     let raises = Raises::Only(pg::DATATYPE_MISMATCH).when(refused);
-    Ok(finish(&elements, array_type, raises, state.context))
+    let collation = state.derived_collation(&elements);
+    Ok(finish(&elements, array_type, raises, collation, state.context))
 }
 
 /// `ARRAY[...]::type[]`, which PostgreSQL reads with each element cast to
@@ -94,7 +95,8 @@ pub(super) fn cast_constructor<C: Context>(
     let array_type = state.context.data_type(array_data_type).or_else(|| {
         state.context.data_type(element).and_then(|element| element.array(state.context))
     });
-    Ok(finish(&elements, array_type, Raises::Never, state.context))
+    let collation = state.derived_collation(&elements);
+    Ok(finish(&elements, array_type, Raises::Never, collation, state.context))
 }
 
 /// A written cast over `ARRAY[...]` read with a catalog, `None` when the cast
@@ -272,22 +274,24 @@ fn pushed_elements<C: Context>(
     if let Some(facts) = state.facts.as_mut() {
         facts.pushed_casts.push((super::facts::address(syntax::unnest(written)), plans));
     }
-    Ok(Pushed::Cast(finish(&elements, Some(base.clone()), Raises::Never, state.context)))
+    let collation = state.derived_collation(&elements);
+    Ok(Pushed::Cast(finish(&elements, Some(base.clone()), Raises::Never, collation, state.context)))
 }
 
-/// The finished evaluation of the listed `elements` of `array_type`,
-/// multidimensional when an element is an array, impossible when one is,
-/// and carrying the elements' raise.
+/// The finished evaluation of the listed `elements` of `array_type` under
+/// the `collation` they derive, multidimensional when an element is an
+/// array, impossible when one is, and carrying the elements' raise.
 fn finish<C: Context>(
     elements: &[Evaluation<C::Type>],
     array_type: Option<Type<C::Type>>,
     raises: Raises,
+    collation: Derived,
     context: &C,
 ) -> Evaluation<C::Type> {
     if elements.iter().any(|element| element.scalar(context).is_array()) {
         return multidimensional(elements, context)
             .with_type(array_type)
-            .with_collation(array_collation(elements));
+            .with_derived_collation(collation, context);
     }
     if elements.iter().any(Evaluation::is_impossible) {
         return Evaluation::impossible(array_type);
@@ -298,11 +302,7 @@ fn finish<C: Context>(
         raises | elements.iter().map(Evaluation::raises).collect(),
         element_choices(elements),
     )
-    .with_collation(array_collation(elements))
-}
-
-fn array_collation<H: Clone + Ord + core::fmt::Debug>(elements: &[Evaluation<H>]) -> TextRules {
-    TextRules::derived(elements.iter().map(Evaluation::collation)).unwrap_or(TextRules::DEFAULT)
+    .with_derived_collation(collation, context)
 }
 
 /// The arrays the elements make, one per choice of a value or a `NULL` for

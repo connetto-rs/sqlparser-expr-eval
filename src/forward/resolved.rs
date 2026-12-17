@@ -27,7 +27,7 @@ pub(super) fn unresolved_operands<'expression, C: Context>(
         }
         values.push(value);
     }
-    let collation = Evaluation::derived_collation(&values, state.context);
+    let collation = state.derived_collation(&values);
     Ok(Some(Evaluation::unknown(None).with_derived_collation(collation, state.context)))
 }
 
@@ -65,21 +65,24 @@ fn common_call<C: Context>(
         let count = if kind == crate::CommonTypeKind::Coalesce { 1 } else { inputs.len() };
         return unresolved_operands(state, inputs.iter().copied().take(count));
     };
+    let collation = state.derived_collation(&values);
     if matches!(kind, crate::CommonTypeKind::Greatest | crate::CommonTypeKind::Least) {
         let raises = values.iter().map(Evaluation::raises).collect::<Raises>()
             | Raises::Any.when(values.windows(2).any(|pair| {
                 pair[0].scalar(state.context).is_text()
                     && pair[0].collation() != pair[1].collation()
             }));
-        return Ok(Some(crate::postgres::extremum(
-            kind == crate::CommonTypeKind::Least,
-            &values,
-            Some(target),
-            raises,
-            state.context,
-        )));
+        return Ok(Some(
+            crate::postgres::extremum(
+                kind == crate::CommonTypeKind::Least,
+                &values,
+                Some(target),
+                raises,
+                state.context,
+            )
+            .with_derived_collation(collation, state.context),
+        ));
     }
-    let collation = Evaluation::derived_collation(&values, state.context);
     let mut result = Evaluation::impossible(target.clone());
     let mut reachable = true;
     let mut raises = Raises::Never;
@@ -119,7 +122,7 @@ fn nullif<C: Context>(
     let left_value = operand(state.context, left_value, resolution.left.as_ref())?;
     let right_value = forward(state, right)?;
     let right_value = operand(state.context, right_value, resolution.right.as_ref())?;
-    let collation = Evaluation::derived_collation([&left_value, &right_value], state.context);
+    let collation = state.derived_collation([&left_value, &right_value]);
     let comparison =
         operator_values(state, &resolution, left_value.clone(), right_value, Some((left, right)))?;
     let outcomes = comparison.outcomes();
@@ -154,7 +157,7 @@ pub(super) fn evaluate<C: Context>(
             else {
                 return unresolved_operands(state, inputs);
             };
-            let collation = Evaluation::derived_collation(&values, state.context);
+            let collation = state.derived_collation(&values);
             // Sub-arrays of the common array type add a dimension.
             let array = if element.element(state.context).is_some() {
                 super::arrays::multidimensional(&values, state.context)
@@ -183,7 +186,10 @@ pub(super) fn evaluate<C: Context>(
                 }
                 _ => {
                     match description.function {
-                        Some(function) => function_value(state.context, &function, &[input])?,
+                        Some(function) => {
+                            let collation = state.derived_collation([&input]);
+                            function_value(state.context, &function, &[input], collation)?
+                        }
                         None => Evaluation::unknown(description.returns.clone()),
                     }
                 }
@@ -281,11 +287,13 @@ pub(super) fn evaluate<C: Context>(
             let Some(values) = bind_arguments(values, resolution.parameters, arguments) else {
                 return Ok(Some(Evaluation::unknown(None)));
             };
+            let collation = state.derived_collation(&values);
             Ok(Some(functions::resolved_callees(
                 state.context,
                 core::slice::from_ref(&callee),
                 &values,
                 function.over.is_some(),
+                collation,
             )?))
         }
         Expr::Ceil { .. } | Expr::Floor { .. } | Expr::Substring { .. } => {
@@ -308,11 +316,13 @@ pub(super) fn evaluate<C: Context>(
                 let value = forward(state, expression)?;
                 values.push(operand(state.context, value, conversion.as_ref())?);
             }
+            let collation = state.derived_collation(&values);
             Ok(Some(functions::resolved_callees(
                 state.context,
                 core::slice::from_ref(&callee),
                 &values,
                 false,
+                collation,
             )?))
         }
         Expr::Between { expr, low, high, negated } => {
@@ -407,8 +417,8 @@ fn operator_values<C: Context>(
     let Some(description) = state.context.operator(&resolution.operator)? else {
         return Ok(Evaluation::unknown(None));
     };
+    let collation = state.derived_collation([&left, &right]);
     if let Some(builtin) = description.builtin {
-        let collation = Evaluation::derived_collation([&left, &right], state.context);
         let evaluation = match builtin {
             BinaryOperator::Eq
             | BinaryOperator::NotEq
@@ -483,7 +493,7 @@ fn operator_values<C: Context>(
             .with_derived_collation(collation, state.context));
     }
     match description.function {
-        Some(function) => function_value(state.context, &function, &[left, right]),
+        Some(function) => function_value(state.context, &function, &[left, right], collation),
         None => Ok(Evaluation::unknown(description.returns)),
     }
 }
@@ -516,11 +526,18 @@ fn function_value<C: Context>(
     context: &mut C,
     function: &C::Function,
     arguments: &[Evaluation<C::Type>],
+    collation: crate::scalar::Derived,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let Some(callee) = context.function(function)? else {
         return Ok(Evaluation::unknown(None));
     };
-    functions::resolved_callees(context, core::slice::from_ref(&callee), arguments, false)
+    functions::resolved_callees(
+        context,
+        core::slice::from_ref(&callee),
+        arguments,
+        false,
+        collation,
+    )
 }
 
 fn conditional<C: Context>(
@@ -541,7 +558,7 @@ fn conditional<C: Context>(
         None => None,
     };
     let offset = usize::from(default.is_some());
-    let collation = Evaluation::derived_collation(&results, state.context);
+    let collation = state.derived_collation(&results);
     let mut result = Evaluation::impossible(target.clone());
     let mut reachable = true;
     let mut raises = Raises::Never;
@@ -700,9 +717,11 @@ fn pattern_match<C: Context>(
         if let Some(escape) = escape {
             let value = forward(state, escape)?;
             let escape = operand(state.context, value, resolution.escape.as_ref())?;
-            function_value(state.context, function, &[pattern, escape])?
+            let collation = state.derived_collation([&pattern, &escape]);
+            function_value(state.context, function, &[pattern, escape], collation)?
         } else {
-            function_value(state.context, function, &[pattern])?
+            let collation = state.derived_collation([&pattern]);
+            function_value(state.context, function, &[pattern], collation)?
         }
     } else if escape.is_some() || matches!(expression, Expr::SimilarTo { .. }) {
         return Ok(Some(Evaluation::unknown(Type::Builtin(BuiltinType::Boolean))));
@@ -713,20 +732,23 @@ fn pattern_match<C: Context>(
     let Some(description) = state.context.operator(&resolution.operator)? else {
         return Ok(Some(Evaluation::unknown(None)));
     };
+    let collation = state.derived_collation(&values);
     if let Some(function) = description.function {
-        return Ok(Some(function_value(state.context, &function, &values)?));
+        return Ok(Some(function_value(state.context, &function, &values, collation)?));
     }
     let raises = values.iter().map(Evaluation::raises).collect();
     if values.iter().any(Evaluation::is_always_null) {
-        return Ok(Some(Evaluation::null(description.returns).with_raises(raises)));
+        return Ok(Some(
+            Evaluation::null(description.returns)
+                .with_raises(raises)
+                .with_derived_collation(collation, state.context),
+        ));
     }
     let null = values.iter().any(Evaluation::may_be_null);
-    Ok(Some(Evaluation::new(
-        description.returns,
-        null,
-        Raises::Any,
-        Values::Unlisted(Unlisted::any()),
-    )))
+    Ok(Some(
+        Evaluation::new(description.returns, null, Raises::Any, Values::Unlisted(Unlisted::any()))
+            .with_derived_collation(collation, state.context),
+    ))
 }
 
 fn compare_array<C: Context>(

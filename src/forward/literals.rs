@@ -9,7 +9,7 @@ use super::{
     super::{
         context::Context,
         domain::Evaluation,
-        scalar::{self, Cast, TextRules, Type},
+        scalar::{self, Cast, Collation, TextRules, Type},
     },
     State, forward,
 };
@@ -291,7 +291,9 @@ pub(super) fn checks_at_run_time<C: Context>(
 /// The forward evaluation of `expr COLLATE collation`, the operand's values
 /// under the collation the context names, marked explicit. An untyped
 /// literal or `NULL` reads as text, and an operand of another type than
-/// text may raise, as an engine may refuse to collate it.
+/// text may raise, as an engine may refuse to collate it. A collation the
+/// context cannot identify may name none, which PostgreSQL refuses while it
+/// parses the expression.
 pub(super) fn collate<C: Context>(
     state: &mut State<'_, C>,
     expr: &Expr,
@@ -299,6 +301,9 @@ pub(super) fn collate<C: Context>(
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let operand = forward(state, expr)?;
     let rules = TextRules { explicit: true, ..state.context.collation(collation)? };
+    let unidentified = rules.collation == Collation::Unknown;
+    let raises = operand.raises() | Raises::Only(pg::UNDEFINED_OBJECT).when(unidentified);
+    let operand = operand.with_raises(raises);
     if operand.is_untyped() {
         return Ok(operand.with_type(Type::Builtin(BuiltinType::Text)).with_collation(rules));
     }
