@@ -11,8 +11,8 @@ use sqlparser::{
 };
 use sqlparser_expr_eval::{
     Callee, Coercion, CoercionStep, CommonType, CommonTypeKind, Context, Evaluation, Guarantees,
-    OperatorCoercions, OperatorDescription, Outcomes, PostgreSqlOptions, Raises, Resolved, Subject,
-    Type, implied, implied_comparison,
+    OperatorCoercions, OperatorDescription, Outcomes, Raises, Resolved, Subject, Type, implied,
+    implied_comparison,
     sql_values::postgres::{BuiltinType, PgValue},
 };
 
@@ -191,15 +191,8 @@ fn implied_by(
     outcomes: Outcomes,
     guarantees: &Guarantees<String, u32>,
 ) -> Guarantees<String, u32> {
-    implied(
-        &parse(sql),
-        outcomes,
-        &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
-        context,
-        guarantees,
-    )
-    .expect("infallible context")
+    implied(&parse(sql), outcomes, &PostgreSqlDialect {}, context, guarantees)
+        .expect("infallible context")
 }
 
 /// Whether `column` may still hold `value` under `guarantees`.
@@ -323,7 +316,6 @@ fn a_comparison_that_narrows_nothing_still_refutes() {
             Some(&plan),
             outcomes,
             &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
             &mut context,
             &admin,
         )

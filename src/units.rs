@@ -237,15 +237,13 @@ pub trait Units: Context {
 /// Returns the context's error when a reference, a unit, an operator, a call
 /// or the type of an operand fails to resolve.
 #[expect(clippy::type_complexity, reason = "the inference keeps the context's identities")]
-pub fn infer_units<'expression, D: EvalDialect, C: Units>(
+pub fn infer_units<'expression, C: Units>(
     expression: &'expression Expr,
-    dialect: &D,
-    options: &D::Options,
+    dialect: &dyn EvalDialect<C>,
     context: &mut C,
 ) -> Result<UnitInference<'expression, C::Unit, C::Kind, C::Reference>, C::Error> {
     let mut walk = Walk {
         dialect,
-        options,
         context,
         facts: Vec::new(),
         refusals: Vec::new(),
@@ -279,9 +277,8 @@ enum Resolution<Handle> {
     Conversion(Type<Handle>),
 }
 
-struct Walk<'expression, 'walk, D: EvalDialect, C: Units> {
-    dialect: &'walk D,
-    options: &'walk D::Options,
+struct Walk<'expression, 'walk, C: Units> {
+    dialect: &'walk dyn EvalDialect<C>,
     context: &'walk mut C,
     facts: Facts<C::Unit, C::Kind>,
     refusals: Vec<UnitRefusal<'expression, C::Unit, C::Kind>>,
@@ -293,8 +290,8 @@ struct Walk<'expression, 'walk, D: EvalDialect, C: Units> {
 
 /// Reads one node and records its fact.
 #[cfg_attr(feature = "recursive-protection", recursive::recursive)]
-fn node<'expression, D: EvalDialect, C: Units>(
-    walk: &mut Walk<'expression, '_, D, C>,
+fn node<'expression, C: Units>(
+    walk: &mut Walk<'expression, '_, C>,
     expression: &'expression Expr,
 ) -> Result<Fact<C>, C::Error> {
     if walk.depth >= DEPTH_LIMIT {
@@ -352,7 +349,7 @@ fn quoted_text(expression: &Expr) -> Option<&str> {
     }
 }
 
-impl<'expression, D: EvalDialect, C: Units> Walk<'expression, '_, D, C> {
+impl<'expression, C: Units> Walk<'expression, '_, C> {
     fn read(&mut self, expression: &'expression Expr) -> Result<Fact<C>, C::Error> {
         Ok(match expression {
             Expr::Nested(inner) | Expr::Collate { expr: inner, .. } => node(self, inner)?,
@@ -372,7 +369,7 @@ impl<'expression, D: EvalDialect, C: Units> Walk<'expression, '_, D, C> {
             Expr::BinaryOp { left, op, right } => self.binary(expression, left, op, right)?,
             Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => {
                 if let Some((left_fields, right_fields)) =
-                    support::row_operands(self.dialect, self.options, left, right)
+                    support::row_operands(self.dialect, left, right)
                 {
                     let equals = BinaryOperator::Eq;
                     self.row(expression, [left, right], &left_fields, &right_fields, &equals)?;
@@ -549,7 +546,7 @@ impl<'expression, D: EvalDialect, C: Units> Walk<'expression, '_, D, C> {
         right: &'expression Expr,
     ) -> Result<Fact<C>, C::Error> {
         if let Some((left_fields, right_fields)) =
-            support::row_equality_operands(self.dialect, self.options, left, written, right)
+            support::row_equality_operands(self.dialect, left, written, right)
         {
             self.row(expression, [left, right], &left_fields, &right_fields, written)?;
             return Ok(None);
@@ -1076,13 +1073,7 @@ impl<'expression, D: EvalDialect, C: Units> Walk<'expression, '_, D, C> {
         if !epoch {
             return Ok(Some(UnitFact::Unknown));
         }
-        let evaluation = crate::evaluate(
-            argument,
-            self.dialect,
-            self.options,
-            self.context,
-            &Guarantees::new(),
-        )?;
+        let evaluation = crate::evaluate(argument, self.dialect, self.context, &Guarantees::new())?;
         let interval = evaluation.ty().is_some_and(|ty| {
             matches!(ty.base(self.context).builtin(), Some(BuiltinType::Interval(_)))
         });

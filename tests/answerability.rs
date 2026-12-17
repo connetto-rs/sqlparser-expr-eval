@@ -10,9 +10,9 @@ use sqlparser::{
     parser::Parser,
 };
 use sqlparser_expr_eval::{
-    Answerability, Builtin, Callee, CalleeKind, Context, EvalDialect, Evaluation, Guarantees,
-    NullInput, NullResult, PostgreSqlOptions, Raises, Resolved, Type, Unlisted, Values, Volatility,
-    answerability, evaluate,
+    Answerability, Builtin, Callee, CalleeKind, Context, ContextFreeDialect, EvalDialect,
+    Evaluation, Guarantees, NullInput, NullResult, Raises, Resolved, Type, Unlisted, Values,
+    Volatility, answerability, evaluate,
     sql_values::postgres::{BuiltinType, PgArray, PgNumeric, PgValue},
 };
 
@@ -175,9 +175,9 @@ fn parse(sql: &str) -> Expr {
 
 /// The nodes `sql` answers open at under `dialect`, written back, none when
 /// it is definite.
-fn open_under<D: EvalDialect>(sql: &str, dialect: &D, options: &D::Options) -> Vec<String> {
+fn open_under(sql: &str, dialect: &dyn EvalDialect<Rule>) -> Vec<String> {
     let expression = parse(sql);
-    let Ok(answer) = answerability(&expression, dialect, options, &mut scope(), &Guarantees::new());
+    let Ok(answer) = answerability(&expression, dialect, &mut scope(), &Guarantees::new());
     match answer {
         Answerability::Definite => Vec::new(),
         Answerability::Open(nodes) => nodes.iter().map(ToString::to_string).collect(),
@@ -188,13 +188,7 @@ fn answer<'expression>(
     expression: &'expression Expr,
     rule: &mut Rule,
 ) -> Answerability<'expression> {
-    let Ok(answer) = answerability(
-        expression,
-        &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
-        rule,
-        &Guarantees::new(),
-    );
+    let Ok(answer) = answerability(expression, &PostgreSqlDialect {}, rule, &Guarantees::new());
     answer
 }
 
@@ -208,13 +202,7 @@ fn open_at(sql: &str, rule: &mut Rule) -> Vec<String> {
 }
 
 fn settles(expression: &Expr, rule: &mut Rule) -> bool {
-    let Ok(evaluation) = evaluate(
-        expression,
-        &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
-        rule,
-        &Guarantees::new(),
-    );
+    let Ok(evaluation) = evaluate(expression, &PostgreSqlDialect {}, rule, &Guarantees::new());
     evaluation.constant().is_some() || evaluation.is_always_null() || evaluation.always_raises()
 }
 
@@ -368,28 +356,19 @@ fn a_branch_no_binding_reaches_leaves_the_case_settled() {
     assert_eq!(open_at(reached, &mut scope()), ["mass::TEXT"]);
 }
 
-#[test]
-fn an_equality_to_null_settles_as_a_null_test_where_the_setting_rewrites_it() {
-    let mut options = PostgreSqlOptions::default();
-    options.transform_null_equals = true;
-    assert_eq!(open_under("x::text = NULL", &PostgreSqlDialect {}, &options), Vec::<String>::new());
-}
-
 /// A dialect that recognises PostgreSQL's named calls and vouches for no fold.
 struct Recognising;
 
-impl EvalDialect for Recognising {
-    type Options = ();
+impl ContextFreeDialect for Recognising {}
 
-    fn named_call<C: Context>(
+impl<C: Context> EvalDialect<C> for Recognising {
+    fn named_call(
         &self,
         name: &str,
         arguments: &[Evaluation<C::Type>],
-        options: &(),
         context: &C,
     ) -> Option<Evaluation<C::Type>> {
-        let () = options;
-        PostgreSqlDialect {}.named_call(name, arguments, &PostgreSqlOptions::default(), context)
+        PostgreSqlDialect {}.named_call(name, arguments, context)
     }
 }
 
@@ -401,13 +380,10 @@ fn a_dialect_vouching_for_no_fold_answers_every_operator_open() {
         ("label || 'a' = 'b'", "label || 'a'"),
         ("CAST(label AS INT) = 1", "CAST(label AS INT)"),
     ] {
-        assert_eq!(open_under(sql, &GenericDialect {}, &()), [open], "{sql}");
+        assert_eq!(open_under(sql, &GenericDialect {}), [open], "{sql}");
     }
-    assert_eq!(
-        open_under("coalesce(yield, 1)", &PostgreSqlDialect {}, &PostgreSqlOptions::default()),
-        Vec::<String>::new()
-    );
-    assert_eq!(open_under("coalesce(yield, 1)", &Recognising, &()), ["coalesce(yield, 1)"]);
+    assert_eq!(open_under("coalesce(yield, 1)", &PostgreSqlDialect {}), Vec::<String>::new());
+    assert_eq!(open_under("coalesce(yield, 1)", &Recognising), ["coalesce(yield, 1)"]);
 }
 
 /// A deterministic xorshift generator.
@@ -740,13 +716,8 @@ fn null_counts_settle_over_nullable_arguments() {
     }
     let expression = parse("num_nonnulls(t, i)");
     let mut bound = rule.bound(vec![("t", Some(PgValue::Text("a".into()))), ("i", None)]);
-    let Ok(evaluation) = evaluate(
-        &expression,
-        &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
-        &mut bound,
-        &Guarantees::new(),
-    );
+    let Ok(evaluation) =
+        evaluate(&expression, &PostgreSqlDialect {}, &mut bound, &Guarantees::new());
     assert_eq!(evaluation.constant(), Some(&PgValue::Integer(1)));
 }
 
@@ -756,13 +727,8 @@ fn string_to_array_settles_over_a_constant_delimiter() {
     assert_eq!(open_at("string_to_array(t, ',')", &mut rule), Vec::<String>::new());
     let expression = parse("string_to_array(t, ',')");
     let mut bound = rule.bound(vec![("t", Some(PgValue::Text("a,b".into())))]);
-    let Ok(evaluation) = evaluate(
-        &expression,
-        &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
-        &mut bound,
-        &Guarantees::new(),
-    );
+    let Ok(evaluation) =
+        evaluate(&expression, &PostgreSqlDialect {}, &mut bound, &Guarantees::new());
     let elements = vec![Some(PgValue::Text("a".into())), Some(PgValue::Text("b".into()))];
     assert_eq!(evaluation.constant(), Some(&PgValue::Array(PgArray::new(elements))));
 }

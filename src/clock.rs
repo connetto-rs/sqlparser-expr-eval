@@ -8,7 +8,7 @@ use sqlparser::ast::{
 };
 use sqlparser_walk::walk;
 
-use crate::{EvalDialect, syntax::argument_expression};
+use crate::{ContextFreeDialect, syntax::argument_expression};
 
 /// The precision at which an expression reads the current time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,7 +62,10 @@ fn is_constant(expression: &Expr) -> bool {
 }
 
 /// Reads clock-preserving expression wrappers.
-pub(crate) fn reading<D: EvalDialect + ?Sized>(dialect: &D, expression: &Expr) -> ClockReading {
+pub(crate) fn reading<D: ContextFreeDialect + ?Sized>(
+    dialect: &D,
+    expression: &Expr,
+) -> ClockReading {
     match expression {
         Expr::Nested(inner) => dialect.clock_reading(inner),
         Expr::Cast { expr, data_type, .. } => {
@@ -86,7 +89,7 @@ pub(crate) fn reading<D: EvalDialect + ?Sized>(dialect: &D, expression: &Expr) -
 }
 
 /// Finds a direct clock beneath a bound's casts and constant tolerance.
-pub(crate) fn bound<'expression, D: EvalDialect + ?Sized>(
+pub(crate) fn bound<'expression, D: ContextFreeDialect + ?Sized>(
     dialect: &D,
     expression: &'expression Expr,
 ) -> Option<&'expression Expr> {

@@ -20,7 +20,7 @@ use super::{
     scalar::{ScalarType, Type},
     syntax::{argument_expression, is_reference, plain_arguments, unnest},
 };
-use crate::Raises;
+use crate::{ContextFreeDialect, Raises};
 
 /// Resolves `expression` through the context when it is a reference,
 /// `None` otherwise.
@@ -43,9 +43,8 @@ pub(crate) fn resolve_reference<Reference, Handle, Error>(
 /// `random()` differ. The subject holds the references the names resolve
 /// to, so an expression spelled alike in a nested query, where a name may
 /// read another column, is another subject.
-pub(crate) fn subject<D: EvalDialect, C: Context>(
-    dialect: &D,
-    options: &D::Options,
+pub(crate) fn subject<C: Context>(
+    dialect: &dyn EvalDialect<C>,
     context: &mut C,
     expression: &Expr,
 ) -> Result<Option<Subject<C::Reference>>, C::Error> {
@@ -53,7 +52,7 @@ pub(crate) fn subject<D: EvalDialect, C: Context>(
     if let Some(resolved) = resolve_reference(context, expression)? {
         return Ok(Some(Subject::Reference(resolved.reference)));
     }
-    let mut walk = SubjectWalk { dialect, options, context, references: Vec::new() };
+    let mut walk = SubjectWalk { dialect, context, references: Vec::new() };
     let mut stack = vec![(expression, 0)];
     while let Some((node, depth)) = stack.pop() {
         // A subject is copied and compared by recursion, so one deeper than
@@ -69,11 +68,10 @@ pub(crate) fn subject<D: EvalDialect, C: Context>(
     Ok(Some(Subject::Expression { expression: expression.clone(), references: walk.references }))
 }
 
-/// The dialect, its settings and the context [`subject`] reads an
+/// The dialect and the context [`subject`] reads an
 /// expression under, with the references its names resolved to so far.
-struct SubjectWalk<'a, D: EvalDialect, C: Context> {
-    dialect: &'a D,
-    options: &'a D::Options,
+struct SubjectWalk<'a, C: Context> {
+    dialect: &'a dyn EvalDialect<C>,
     context: &'a mut C,
     references: Vec<C::Reference>,
 }
@@ -84,8 +82,8 @@ struct SubjectWalk<'a, D: EvalDialect, C: Context> {
 /// resolves to. `depth` is how deep `node` stands in the subject, `None` in
 /// a subquery, whose own relations may hold a column of any name, so it
 /// names none, and whose nested queries the caller walks itself.
-fn stable_node<'a, D: EvalDialect, C: Context>(
-    walk: &mut SubjectWalk<'_, D, C>,
+fn stable_node<'a, C: Context>(
+    walk: &mut SubjectWalk<'_, C>,
     node: &'a Expr,
     depth: Option<u32>,
     operands: &mut impl Extend<&'a Expr>,
@@ -109,7 +107,7 @@ fn stable_node<'a, D: EvalDialect, C: Context>(
             None => parameter,
         });
     }
-    let query = |walk: &mut SubjectWalk<'_, D, C>, subquery: &Query| {
+    let query = |walk: &mut SubjectWalk<'_, C>, subquery: &Query| {
         depth.map_or(Ok(true), |depth| stable_query(walk, subquery, depth))
     };
     Ok(match node {
@@ -120,7 +118,7 @@ fn stable_node<'a, D: EvalDialect, C: Context>(
         }
         Expr::Function(call)
             if simple_name(&call.name)
-                .is_some_and(|name| walk.dialect.named_call_is_immutable(&name, walk.options)) =>
+                .is_some_and(|name| walk.dialect.named_call_is_immutable(&name)) =>
         {
             let arguments = plain_arguments(call);
             operands.extend(arguments.into_iter().flatten().filter_map(argument_expression));
@@ -165,8 +163,8 @@ impl<'a> Extend<&'a Expr> for Deeper<'_, 'a> {
 /// [`stable_node`] asks of a nested one, and the walk's references gain
 /// what its parameters resolve to. The query stands `depth` deep in the
 /// subject.
-fn stable_query<D: EvalDialect, C: Context>(
-    walk: &mut SubjectWalk<'_, D, C>,
+fn stable_query<C: Context>(
+    walk: &mut SubjectWalk<'_, C>,
     query: &Query,
     depth: u32,
 ) -> Result<bool, C::Error> {
@@ -179,13 +177,13 @@ fn stable_query<D: EvalDialect, C: Context>(
 
 /// The walk of [`stable_query`], breaking with `None` at the first part
 /// that may differ between two readings and with the context's error.
-struct StableQuery<'w, 'a, D: EvalDialect, C: Context> {
-    walk: &'w mut SubjectWalk<'a, D, C>,
+struct StableQuery<'w, 'a, C: Context> {
+    walk: &'w mut SubjectWalk<'a, C>,
     /// How deep the walk stands in the subject.
     depth: u32,
 }
 
-impl<D: EvalDialect, C: Context> StableQuery<'_, '_, D, C> {
+impl<C: Context> StableQuery<'_, '_, C> {
     /// Continues when `stable` holds, breaking as [`StableQuery`] does.
     fn proceed(stable: Result<bool, C::Error>) -> ControlFlow<Option<C::Error>> {
         match stable {
@@ -225,7 +223,7 @@ impl<D: EvalDialect, C: Context> StableQuery<'_, '_, D, C> {
     }
 }
 
-impl<D: EvalDialect, C: Context> Visitor for StableQuery<'_, '_, D, C> {
+impl<C: Context> Visitor for StableQuery<'_, '_, C> {
     type Break = Option<C::Error>;
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
@@ -480,36 +478,31 @@ pub(crate) fn may_fold_to_null<C: Context>(
 
 /// The fields of a row constructor, `(a, b)` or a `ROW(...)` call the
 /// dialect reads as one, `None` for any other expression.
-pub(crate) fn row_fields<'a, D: EvalDialect>(
-    dialect: &D,
-    options: &D::Options,
+pub(crate) fn row_fields<'a>(
+    dialect: &dyn ContextFreeDialect,
     expression: &'a Expr,
 ) -> Option<Vec<&'a Expr>> {
     match unnest(expression) {
         Expr::Tuple(fields) => Some(fields.iter().collect()),
-        Expr::Function(call) if dialect.row_keyword_constructs_rows(options) => {
-            row_call_fields(call)
-        }
+        Expr::Function(call) if dialect.row_keyword_constructs_rows() => row_call_fields(call),
         _ => None,
     }
 }
 
 /// The fields of `left` and `right` when both are row constructors, as
 /// [`row_fields`] reads them.
-pub(crate) fn row_operands<'a, D: EvalDialect>(
-    dialect: &D,
-    options: &D::Options,
+pub(crate) fn row_operands<'a>(
+    dialect: &dyn ContextFreeDialect,
     left: &'a Expr,
     right: &'a Expr,
 ) -> Option<(Vec<&'a Expr>, Vec<&'a Expr>)> {
-    Some((row_fields(dialect, options, left)?, row_fields(dialect, options, right)?))
+    Some((row_fields(dialect, left)?, row_fields(dialect, right)?))
 }
 
 /// [`row_operands`] of `left op right` where `op` is `=` or `<>`, the row
 /// comparisons read field by field.
-pub(crate) fn row_equality_operands<'a, D: EvalDialect>(
-    dialect: &D,
-    options: &D::Options,
+pub(crate) fn row_equality_operands<'a>(
+    dialect: &dyn ContextFreeDialect,
     left: &'a Expr,
     op: &BinaryOperator,
     right: &'a Expr,
@@ -517,7 +510,7 @@ pub(crate) fn row_equality_operands<'a, D: EvalDialect>(
     if !matches!(op, BinaryOperator::Eq | BinaryOperator::NotEq) {
         return None;
     }
-    row_operands(dialect, options, left, right)
+    row_operands(dialect, left, right)
 }
 
 /// Whether `expression` compares two operands spelled as row constructors
@@ -897,7 +890,7 @@ mod tests {
 
     use super::{and_outcomes, intervals_disjoint, not_outcomes, number_bounds, or_outcomes};
     use crate::{
-        PostgreSqlOptions, Raises,
+        Raises,
         context::{Callee, CalleeKind, Context, NullInput, NullResult, Resolved, Volatility},
         domain::{Evaluation, Interval, Outcomes, Unlisted, Values},
         guarantees::Subject,
@@ -906,12 +899,12 @@ mod tests {
         test_context::{ColumnContext, parse, strict_callee},
     };
 
-    /// [`super::subject`] under PostgreSQL with its default settings.
+    /// [`super::subject`] under PostgreSQL.
     fn subject<C: Context>(
         context: &mut C,
         expression: &Expr,
     ) -> Result<Option<Subject<C::Reference>>, C::Error> {
-        super::subject(&PostgreSqlDialect {}, &PostgreSqlOptions::default(), context, expression)
+        super::subject(&PostgreSqlDialect {}, context, expression)
     }
 
     /// A context whose callee lookup always fails.
@@ -1113,7 +1106,7 @@ mod tests {
             assert!(matches!(subject(&mut context, &parse(sql)), Ok(None)), "{sql}");
         }
         // a dialect recognising no call by name asks the context for each
-        let generic = super::subject(&GenericDialect, &(), &mut context, &parse("coalesce(1, 2)"));
+        let generic = super::subject(&GenericDialect, &mut context, &parse("coalesce(1, 2)"));
         assert!(matches!(generic, Ok(None)));
     }
 
@@ -1127,7 +1120,7 @@ mod tests {
                 .expect("SQL tokenizes")
                 .parse_expr()
                 .expect("expression parses");
-            super::subject(&GenericDialect, &(), &mut context, &expression)
+            super::subject(&GenericDialect, &mut context, &expression)
         };
         assert!(matches!(generic("upper('a')"), Ok(Some(Subject::Expression { .. }))));
         assert!(matches!(generic("upper('a') KEEP (DENSE_RANK FIRST ORDER BY 1)"), Ok(None)));
@@ -1385,7 +1378,7 @@ mod catalog_tests {
     use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 
     use super::*;
-    use crate::{CallResolution, Coercion, PostgreSqlOptions};
+    use crate::{CallResolution, Coercion};
 
     struct Catalog(bool);
 
@@ -1434,21 +1427,18 @@ mod catalog_tests {
     #[test]
     fn immutable_catalog_call_tracks_references_and_constant_arguments() {
         let dialect = PostgreSqlDialect {};
-        let options = PostgreSqlOptions::default();
         let parse =
             |source| Parser::new(&dialect).try_with_sql(source).unwrap().parse_expr().unwrap();
         let expression = parse("catalog_cast(column_name)");
         assert_eq!(
-            subject(&dialect, &options, &mut Catalog(true), &expression).unwrap(),
+            subject(&dialect, &mut Catalog(true), &expression).unwrap(),
             Some(Subject::Expression {
                 expression: expression.clone(),
                 references: vec!["column_name".to_owned()],
             }),
         );
         assert!(
-            subject(&dialect, &options, &mut Catalog(true), &parse("other.column_name"))
-                .unwrap()
-                .is_none()
+            subject(&dialect, &mut Catalog(true), &parse("other.column_name")).unwrap().is_none()
         );
         assert!(
             !fixed(&mut Catalog(true), &expression, Volatility::Immutable, |_, _| Ok(false))

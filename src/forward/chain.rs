@@ -21,7 +21,7 @@ struct Term<'expression, Reference, Handle> {
 
 /// Lazy peer readings and residual evaluation of original chain occurrences.
 ///
-/// Every operation must use the same context, dialect and options as the base
+/// Every operation must use the same context and dialect as the base
 /// facts. Retaining terms preserves their original order and occurrence
 /// identities.
 pub struct ChainReadings<'expression, Reference, Handle> {
@@ -86,10 +86,9 @@ impl<'expression, Reference: Clone + Ord, Handle: Clone + Ord + Debug>
     ///
     /// Returns the context's resolution error.
     #[expect(clippy::type_complexity, reason = "the table and readings share the context's types")]
-    pub fn collect<D: EvalDialect, C: Context<Reference = Reference, Type = Handle>>(
+    pub fn collect<C: Context<Reference = Reference, Type = Handle>>(
         expression: &'expression Expr,
-        dialect: &D,
-        options: &D::Options,
+        dialect: &dyn EvalDialect<C>,
         context: &mut C,
         guarantees: &Guarantees<Reference, Handle>,
         settings: EvaluationSettings,
@@ -110,7 +109,6 @@ impl<'expression, Reference: Clone + Ord, Handle: Clone + Ord + Debug>
         let mut facts = facts::Collector::new(settings);
         let mut state = State {
             dialect,
-            options,
             context,
             guarantees,
             budget: &budget,
@@ -121,15 +119,14 @@ impl<'expression, Reference: Clone + Ord, Handle: Clone + Ord + Debug>
             volatility: Volatility::Immutable,
             last_volatility: Volatility::Immutable,
         };
-        if dialect.folds_deciding_constants(options)
+        if dialect.folds_deciding_constants()
             && fold::folded_chain(&mut state, &crate::syntax::and_or_terms(left, right, and), and)?
                 .is_some()
         {
             return Ok(None);
         }
         let terms = fold::record_chain(&mut state, [left, right], and)?;
-        let volatility =
-            state.volatility.max(super::effects::node(dialect, options, state.context, root)?);
+        let volatility = state.volatility.max(super::effects::node(dialect, state.context, root)?);
         let facts = facts.finish_occurrences(expression);
         let mut readings = Self::new(&terms, and, guarantees, &facts, settings);
         readings.cache = cache;
@@ -144,17 +141,15 @@ impl<'expression, Reference: Clone + Ord, Handle: Clone + Ord + Debug>
     /// # Errors
     ///
     /// Returns the context's resolution error.
-    pub fn original_fact<D: EvalDialect, C: Context<Reference = Reference, Type = Handle>>(
+    pub fn original_fact<C: Context<Reference = Reference, Type = Handle>>(
         &mut self,
-        dialect: &D,
-        options: &D::Options,
+        dialect: &dyn EvalDialect<C>,
         context: &mut C,
     ) -> Result<Option<NodeFacts<Handle>>, C::Error> {
         let Some((expression, volatility)) = self.original else { return Ok(None) };
         let evaluation = evaluate_within(
             expression,
             dialect,
-            options,
             context,
             &self.guarantees,
             &Cell::new(self.settings.correlation_budget),
@@ -176,12 +171,11 @@ impl<'expression, Reference: Clone + Ord, Handle: Clone + Ord + Debug>
     /// # Errors
     ///
     /// Returns the context's resolution error.
-    pub fn read<D: EvalDialect, C: Context<Reference = Reference, Type = Handle>>(
+    pub fn read<C: Context<Reference = Reference, Type = Handle>>(
         &mut self,
         occurrence: &Expr,
         peer_outcomes: Outcomes,
-        dialect: &D,
-        options: &D::Options,
+        dialect: &dyn EvalDialect<C>,
         context: &mut C,
     ) -> Result<Option<Evaluation<Handle>>, C::Error> {
         let Some(position) =
@@ -204,7 +198,6 @@ impl<'expression, Reference: Clone + Ord, Handle: Clone + Ord + Debug>
                     term.expression,
                     peer_outcomes,
                     dialect,
-                    options,
                     context,
                     &self.guarantees,
                     &budget,
@@ -217,7 +210,6 @@ impl<'expression, Reference: Clone + Ord, Handle: Clone + Ord + Debug>
         evaluate_within(
             self.terms[position].expression,
             dialect,
-            options,
             context,
             &guarantees,
             &budget,
@@ -231,10 +223,9 @@ impl<'expression, Reference: Clone + Ord, Handle: Clone + Ord + Debug>
     /// # Errors
     ///
     /// Returns the context's resolution error.
-    pub fn evaluate<D: EvalDialect, C: Context<Reference = Reference, Type = Handle>>(
+    pub fn evaluate<C: Context<Reference = Reference, Type = Handle>>(
         &mut self,
-        dialect: &D,
-        options: &D::Options,
+        dialect: &dyn EvalDialect<C>,
         context: &mut C,
     ) -> Result<Evaluation<Handle>, C::Error> {
         let budget = Cell::new(self.settings.correlation_budget);
@@ -252,7 +243,6 @@ impl<'expression, Reference: Clone + Ord, Handle: Clone + Ord + Debug>
                         evaluate_within(
                             term.expression,
                             dialect,
-                            options,
                             context,
                             &self.guarantees,
                             &budget,
@@ -265,7 +255,6 @@ impl<'expression, Reference: Clone + Ord, Handle: Clone + Ord + Debug>
                 let expressions: Vec<&Expr> = terms.iter().map(|term| term.expression).collect();
                 let mut state = State {
                     dialect,
-                    options,
                     context,
                     guarantees: &self.guarantees,
                     budget: &budget,
@@ -386,8 +375,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        Callee, Coercion, OperatorCoercions, OperatorDescription, PostgreSqlOptions, Resolved,
-        syntax::and_or_terms, test_context::parse,
+        Callee, Coercion, OperatorCoercions, OperatorDescription, Resolved, syntax::and_or_terms,
+        test_context::parse,
     };
 
     /// A catalog that selects each comparison's written built-in operator,
@@ -448,7 +437,6 @@ mod tests {
         let facts = crate::evaluate_with_facts(
             &root,
             &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
             context,
             &Guarantees::new(),
             EvaluationSettings::default(),

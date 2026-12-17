@@ -169,9 +169,7 @@ impl sqlparser_expr_eval::Context for DomainContext {
 
 #[test]
 fn common_types_respect_domains_real_and_unresolved_arguments() {
-    use sqlparser_expr_eval::{
-        EvalDialect, Evaluation, PostgreSqlOptions, Type, sql_values::postgres::BuiltinType,
-    };
+    use sqlparser_expr_eval::{EvalDialect, Evaluation, Type, sql_values::postgres::BuiltinType};
     let context = DomainContext { catalog: false };
     let dialect = PostgreSqlDialect {};
     for (arguments, expected, raises) in [
@@ -199,9 +197,8 @@ fn common_types_respect_domains_real_and_unresolved_arguments() {
             .into_iter()
             .map(|identity| Evaluation::unknown(identity).with_raises(Raises::Never))
             .collect::<Vec<_>>();
-        let evaluation = dialect
-            .named_call("coalesce", &arguments, &PostgreSqlOptions::default(), &context)
-            .expect("recognized coalesce");
+        let evaluation =
+            dialect.named_call("coalesce", &arguments, &context).expect("recognized coalesce");
         assert_eq!(evaluation.ty(), expected.as_ref());
         assert_eq!(evaluation.may_raise(), raises);
     }
@@ -209,7 +206,6 @@ fn common_types_respect_domains_real_and_unresolved_arguments() {
         .named_call(
             "coalesce",
             &[Evaluation::unknown(Type::Builtin(BuiltinType::Integer))],
-            &PostgreSqlOptions::default(),
             &DomainContext { catalog: true },
         )
         .expect("recognized coalesce");
@@ -218,9 +214,7 @@ fn common_types_respect_domains_real_and_unresolved_arguments() {
 
 #[test]
 fn casts_between_domains_and_their_unmodelled_base_keep_values() {
-    use sqlparser_expr_eval::{
-        EvalDialect, Evaluation, PostgreSqlOptions, Type, sql_values::postgres::BuiltinType,
-    };
+    use sqlparser_expr_eval::{EvalDialect, Evaluation, Type, sql_values::postgres::BuiltinType};
     let context = DomainContext { catalog: false };
     let domain = Type::Catalog("uuid_domain");
     let base = Type::Builtin(BuiltinType::Uuid);
@@ -230,7 +224,6 @@ fn casts_between_domains_and_their_unmodelled_base_keep_values() {
             &sqlparser::ast::CastKind::Cast,
             &DataType::Uuid,
             Some(target.clone()),
-            &PostgreSqlOptions::default(),
             &context,
         );
         assert!(!evaluation.may_raise());
@@ -251,7 +244,6 @@ fn absent_catalog_answers_leave_expression_unknown() {
         let evaluation = sqlparser_expr_eval::evaluate(
             &expression,
             &PostgreSqlDialect {},
-            &sqlparser_expr_eval::PostgreSqlOptions::default(),
             &mut context,
             &sqlparser_expr_eval::Guarantees::new(),
         )

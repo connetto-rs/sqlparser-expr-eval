@@ -18,7 +18,6 @@ use sqlstate::pg;
 use super::{
     super::{
         context::{Builtin, Callee, CalleeKind, Context, NullInput, Rows},
-        dialect::EvalDialect,
         domain::{Evaluation, Interval, Outcomes, Unlisted, Values},
         scalar::{self, ScalarType, TextRules, Type},
         support, syntax,
@@ -31,8 +30,8 @@ use crate::Raises;
 
 /// The forward evaluation of a function call.
 #[inline(never)]
-pub(super) fn call<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn call<C: Context>(
+    state: &mut State<'_, C>,
     function: &Function,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let arguments = match &function.args {
@@ -55,7 +54,7 @@ pub(super) fn call<D: EvalDialect, C: Context>(
     if function.over.is_none()
         && let Some(name) = support::simple_name(&function.name)
         && let Some(evaluation) =
-            state.dialect.named_call(&name, &argument_evaluations, state.options, state.context)
+            state.dialect.named_call(&name, &argument_evaluations, state.context)
     {
         return Ok(evaluation);
     }
@@ -64,18 +63,14 @@ pub(super) fn call<D: EvalDialect, C: Context>(
         && function.over.is_none()
         && expressions.len() == argument_evaluations.len()
         && let Some(name) = support::simple_name(&function.name)
-        && let Some(evaluation) = state.dialect.undeclared_call(
-            &name,
-            &argument_evaluations,
-            state.options,
-            state.context,
-        )
+        && let Some(evaluation) =
+            state.dialect.undeclared_call(&name, &argument_evaluations, state.context)
     {
         return Ok(evaluation);
     }
     if function.over.is_none()
         && expressions.len() == argument_evaluations.len()
-        && state.dialect.strict_operators_raise_with_operands(state.options)
+        && state.dialect.strict_operators_raise_with_operands()
         && !argument_evaluations.iter().any(Evaluation::is_impossible)
     {
         for (raising, argument) in argument_evaluations.iter().enumerate() {
@@ -1077,7 +1072,7 @@ fn fold_array_size<C: Context>(
 /// unit PostgreSQL names and the source's type deciding which units it
 /// supports. Only a `numeric` result folds to a value, and a recognized unit
 /// never raises for a `timestamptz`, whose field reads through the session
-/// `TimeZone` the crate's options do not carry.
+/// `TimeZone`, which the evaluator does not read.
 fn fold_extract<C: Context>(
     arguments: &[Evaluation<C::Type>],
     returns: Option<Type<C::Type>>,
@@ -1534,8 +1529,8 @@ fn length_interval<Handle: Clone + Ord + Debug>(
 
 /// The forward evaluation of a `CASE`.
 #[inline(never)]
-pub(super) fn case<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn case<C: Context>(
+    state: &mut State<'_, C>,
     operand: Option<&Expr>,
     conditions: &[CaseWhen],
     else_result: Option<&Expr>,
@@ -1637,14 +1632,14 @@ pub(super) fn case<D: EvalDialect, C: Context>(
 }
 
 /// The forward evaluation of `x IN target`.
-pub(super) fn in_target<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn in_target<C: Context>(
+    state: &mut State<'_, C>,
     expr: &Expr,
     target: &InTarget,
     negated: bool,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     if let InTarget::Subquery(subquery) = target
-        && let Some(fields) = support::row_fields(state.dialect, state.options, expr)
+        && let Some(fields) = support::row_fields(state.dialect, expr)
     {
         // `NOT IN` is `<> ALL`.
         let op = if negated { BinaryOperator::NotEq } else { BinaryOperator::Eq };
@@ -1774,8 +1769,8 @@ impl sqlparser::ast::Visitor for MemberWalk {
 /// cast to the type common to them and the value, and the other members
 /// compare one by one with the untyped literals read as `joined`, the type
 /// of the whole list.
-fn list_reading<D: EvalDialect, C: Context>(
-    state: &State<'_, D, C>,
+fn list_reading<C: Context>(
+    state: &State<'_, C>,
     value: &Evaluation<C::Type>,
     members: &[Evaluation<C::Type>],
     constant: &[bool],
@@ -1822,8 +1817,8 @@ fn list_reading<D: EvalDialect, C: Context>(
 
 /// The forward evaluation of `LIKE`, `ILIKE` and `SIMILAR TO`; `NOT` keeps
 /// the condition unknown.
-pub(super) fn like<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn like<C: Context>(
+    state: &mut State<'_, C>,
     expr: &Expr,
     pattern: &Expr,
     escape: Option<&Expr>,
@@ -1907,8 +1902,8 @@ fn pattern_may_raise(pattern: &str, escape: Option<char>, similar: bool) -> bool
 }
 
 /// The forward evaluation of `x op ANY/ALL (list | subquery)`.
-pub(super) fn any_all<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn any_all<C: Context>(
+    state: &mut State<'_, C>,
     left: &Expr,
     op: &BinaryOperator,
     right: &Expr,
@@ -1926,7 +1921,7 @@ pub(super) fn any_all<D: EvalDialect, C: Context>(
         return Ok(unknown_outcome(Raises::Any));
     }
     if let Expr::Subquery(subquery) = syntax::unnest(right)
-        && let Some(fields) = support::row_fields(state.dialect, state.options, left)
+        && let Some(fields) = support::row_fields(state.dialect, left)
     {
         return row_subquery(state, &fields, op, subquery, is_any, None);
     }
@@ -1935,8 +1930,8 @@ pub(super) fn any_all<D: EvalDialect, C: Context>(
 
 /// `x op ANY/ALL (list | subquery)` for a left side that is not a row
 /// compared with a subquery.
-fn value_any_all<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn value_any_all<C: Context>(
+    state: &mut State<'_, C>,
     left: &Expr,
     op: &BinaryOperator,
     right: &Expr,
@@ -2078,8 +2073,8 @@ fn unknown_outcome<Handle: Clone + Ord + Debug>(raises: Raises) -> Evaluation<Ha
 /// as a subquery: an array, each listed array read for its own members, or
 /// an untyped literal read as an array of the value's type. PostgreSQL
 /// refuses an operand of another type.
-fn array_operand<D: EvalDialect, C: Context>(
-    state: &State<'_, D, C>,
+fn array_operand<C: Context>(
+    state: &State<'_, C>,
     value: &Evaluation<C::Type>,
     op: &BinaryOperator,
     operand: Evaluation<C::Type>,
@@ -2132,8 +2127,8 @@ fn array_operand<D: EvalDialect, C: Context>(
 
 /// The outcomes of `value op ANY/ALL (array)` against one array value of
 /// `element` type, and whether the comparison may raise.
-fn array_outcomes<D: EvalDialect, C: Context>(
-    state: &State<'_, D, C>,
+fn array_outcomes<C: Context>(
+    state: &State<'_, C>,
     value: &Evaluation<C::Type>,
     op: &BinaryOperator,
     array: &PgArray,
@@ -2290,8 +2285,8 @@ enum SubqueryComparison<Handle> {
 
 /// `value`, the reading of `operand`, compared by `op` with a subquery's only
 /// column.
-fn subquery_comparison<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn subquery_comparison<C: Context>(
+    state: &mut State<'_, C>,
     value: Evaluation<C::Type>,
     op: &BinaryOperator,
     subquery: &Query,
@@ -2325,8 +2320,8 @@ fn subquery_comparison<D: EvalDialect, C: Context>(
 /// `(field, ...) op ANY (subquery)`, or `op ALL` when `is_any` is unset,
 /// each field compared with the query's column in its position.
 #[expect(clippy::type_complexity, reason = "field plans carry the context's catalog handles")]
-pub(super) fn row_subquery<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn row_subquery<C: Context>(
+    state: &mut State<'_, C>,
     fields: &[&Expr],
     op: &BinaryOperator,
     subquery: &Query,
@@ -2396,8 +2391,8 @@ pub(super) fn row_subquery<D: EvalDialect, C: Context>(
 }
 
 /// The forward evaluation of `EXISTS subquery`.
-pub(super) fn exists<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn exists<C: Context>(
+    state: &mut State<'_, C>,
     subquery: &Query,
     negated: bool,
 ) -> Result<Evaluation<C::Type>, C::Error> {
@@ -2408,8 +2403,8 @@ pub(super) fn exists<D: EvalDialect, C: Context>(
 }
 
 /// The forward evaluation of a scalar subquery.
-pub(super) fn scalar_subquery<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn scalar_subquery<C: Context>(
+    state: &mut State<'_, C>,
     query: &Query,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let qe = state.context.query(query, state.guarantees)?;
@@ -2443,8 +2438,8 @@ pub(super) fn scalar_subquery<D: EvalDialect, C: Context>(
 /// `timestamptz` as the zone's wall clock, a `date` or `timestamp` as the
 /// zone's instant and a time of day as a `timetz`. The values stay open, and
 /// a zone PostgreSQL does not know raises.
-pub(super) fn at_time_zone<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn at_time_zone<C: Context>(
+    state: &mut State<'_, C>,
     timestamp: &Expr,
     zone: &Expr,
 ) -> Result<Evaluation<C::Type>, C::Error> {
@@ -2465,8 +2460,8 @@ pub(super) fn at_time_zone<D: EvalDialect, C: Context>(
 }
 
 /// The forward evaluation of `x IS NULL`.
-pub(super) fn is_null<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn is_null<C: Context>(
+    state: &mut State<'_, C>,
     expr: &Expr,
     negated: bool,
 ) -> Result<Evaluation<C::Type>, C::Error> {
@@ -2475,8 +2470,8 @@ pub(super) fn is_null<D: EvalDialect, C: Context>(
 }
 
 /// The forward evaluation of `x IS UNKNOWN`, which reads as `x IS NULL`.
-pub(super) fn is_unknown<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn is_unknown<C: Context>(
+    state: &mut State<'_, C>,
     expr: &Expr,
     negated: bool,
 ) -> Result<Evaluation<C::Type>, C::Error> {
@@ -2496,8 +2491,8 @@ fn null_test<Handle: Clone + Ord + Debug>(
 }
 
 /// The forward evaluation of `x IS [NOT] TRUE/FALSE`.
-pub(super) fn is_true_false<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn is_true_false<C: Context>(
+    state: &mut State<'_, C>,
     expr: &Expr,
     is_true: bool,
     negated: bool,
@@ -2519,13 +2514,13 @@ pub(super) fn is_true_false<D: EvalDialect, C: Context>(
 }
 
 /// The forward evaluation of `x IS [NOT] DISTINCT FROM y`, never `NULL`.
-pub(super) fn is_distinct<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn is_distinct<C: Context>(
+    state: &mut State<'_, C>,
     left: &Expr,
     right: &Expr,
     negated: bool,
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    match support::row_operands(state.dialect, state.options, left, right) {
+    match support::row_operands(state.dialect, left, right) {
         Some((left_fields, right_fields)) => {
             super::rows::distinct(state, &left_fields, &right_fields, negated)
         }
@@ -2535,8 +2530,8 @@ pub(super) fn is_distinct<D: EvalDialect, C: Context>(
 
 /// `x IS [NOT] DISTINCT FROM y` over the values of `x` and `y`, a row
 /// constructor read whole.
-pub(super) fn value_distinct<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn value_distinct<C: Context>(
+    state: &mut State<'_, C>,
     left: &Expr,
     right: &Expr,
     negated: bool,
@@ -3648,7 +3643,6 @@ mod tests {
         let evaluation = crate::evaluate(
             &parse("ROW(o, k) IN (SELECT * FROM t)"),
             &sqlparser::dialect::GenericDialect {},
-            &(),
             &mut context,
             &crate::Guarantees::new(),
         )

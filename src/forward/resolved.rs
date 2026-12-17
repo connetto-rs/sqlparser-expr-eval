@@ -9,14 +9,14 @@ use sqlparser::ast::{
 
 use super::{State, fold, forward, functions};
 use crate::{
-    CallArgument, Coercion, Context, EvalDialect, Evaluation, MembershipElement, OperatorCoercions,
-    Outcomes, Raises, Type, Unlisted, Values, coerce,
+    CallArgument, Coercion, Context, Evaluation, MembershipElement, OperatorCoercions, Outcomes,
+    Raises, Type, Unlisted, Values, coerce,
 };
 
 /// The result of a call or an operator the catalog does not resolve, of
 /// unknown type under the collation its text operands derive.
-pub(super) fn unresolved_operands<'expression, D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn unresolved_operands<'expression, C: Context>(
+    state: &mut State<'_, C>,
     operands: impl IntoIterator<Item = &'expression Expr>,
 ) -> Result<Option<Evaluation<C::Type>>, C::Error> {
     let mut values = Vec::new();
@@ -32,8 +32,8 @@ pub(super) fn unresolved_operands<'expression, D: EvalDialect, C: Context>(
 }
 
 #[expect(clippy::type_complexity, reason = "the common type accompanies its converted inputs")]
-fn common<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn common<C: Context>(
+    state: &mut State<'_, C>,
     kind: crate::CommonTypeKind,
     inputs: &[&Expr],
 ) -> Result<Option<(Type<C::Type>, Vec<Evaluation<C::Type>>)>, C::Error> {
@@ -51,8 +51,8 @@ fn common<D: EvalDialect, C: Context>(
     Ok(Some((resolution.target, values)))
 }
 
-fn common_call<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn common_call<C: Context>(
+    state: &mut State<'_, C>,
     function: &sqlparser::ast::Function,
     kind: crate::CommonTypeKind,
 ) -> Result<Option<Evaluation<C::Type>>, C::Error> {
@@ -99,8 +99,8 @@ fn common_call<D: EvalDialect, C: Context>(
     ))
 }
 
-fn nullif<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn nullif<C: Context>(
+    state: &mut State<'_, C>,
     expression: &Expr,
     function: &sqlparser::ast::Function,
 ) -> Result<Option<Evaluation<C::Type>>, C::Error> {
@@ -140,8 +140,8 @@ fn nullif<D: EvalDialect, C: Context>(
     clippy::too_many_lines,
     reason = "one dispatch covers every catalog-resolved expression form"
 )]
-pub(super) fn evaluate<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn evaluate<C: Context>(
+    state: &mut State<'_, C>,
     expression: &Expr,
 ) -> Result<Option<Evaluation<C::Type>>, C::Error> {
     if !state.context.has_catalog() {
@@ -179,13 +179,7 @@ pub(super) fn evaluate<D: EvalDialect, C: Context>(
                         sql_values::postgres::PgValue::Integer(0),
                         input.ty().cloned(),
                     );
-                    state.dialect.arithmetic(
-                        &zero,
-                        &BinaryOperator::Minus,
-                        &input,
-                        state.options,
-                        state.context,
-                    )
+                    state.dialect.arithmetic(&zero, &BinaryOperator::Minus, &input, state.context)
                 }
                 _ => {
                     match description.function {
@@ -200,7 +194,7 @@ pub(super) fn evaluate<D: EvalDialect, C: Context>(
             if !matches!(op, BinaryOperator::And | BinaryOperator::Or) =>
         {
             if let Some((left_fields, right_fields)) =
-                crate::support::row_equality_operands(state.dialect, state.options, left, op, right)
+                crate::support::row_equality_operands(state.dialect, left, op, right)
             {
                 return super::rows::resolved(state, expression, &left_fields, op, &right_fields);
             }
@@ -391,8 +385,8 @@ fn operand<C: Context>(
     }
 }
 
-pub(super) fn operator<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn operator<C: Context>(
+    state: &mut State<'_, C>,
     resolution: &OperatorCoercions<C::Operator, C::Cast, C::Type>,
     left: Evaluation<C::Type>,
     right: Evaluation<C::Type>,
@@ -403,8 +397,8 @@ pub(super) fn operator<D: EvalDialect, C: Context>(
     operator_values(state, resolution, left, right, expressions)
 }
 
-fn operator_values<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn operator_values<C: Context>(
+    state: &mut State<'_, C>,
     resolution: &OperatorCoercions<C::Operator, C::Cast, C::Type>,
     left: Evaluation<C::Type>,
     right: Evaluation<C::Type>,
@@ -452,7 +446,7 @@ fn operator_values<D: EvalDialect, C: Context>(
             | BinaryOperator::Multiply
             | BinaryOperator::Divide
             | BinaryOperator::Modulo => {
-                state.dialect.arithmetic(&left, &builtin, &right, state.options, state.context)
+                state.dialect.arithmetic(&left, &builtin, &right, state.context)
             }
             BinaryOperator::StringConcat => {
                 // A `NULL` operand nulls `||` where its function is strict
@@ -471,7 +465,7 @@ fn operator_values<D: EvalDialect, C: Context>(
                 } else {
                     state
                         .dialect
-                        .concat(&left, &right, state.options, state.context)
+                        .concat(&left, &right, state.context)
                         .unwrap_or_else(|| Evaluation::unknown(description.returns.clone()))
                 }
             }
@@ -479,7 +473,7 @@ fn operator_values<D: EvalDialect, C: Context>(
                 let negated = builtin == BinaryOperator::PGRegexNotMatch;
                 state
                     .dialect
-                    .regex_match(&left, negated, &right, state.options, state.context)
+                    .regex_match(&left, negated, &right, state.context)
                     .unwrap_or_else(|| Evaluation::unknown(description.returns.clone()))
             }
             _ => Evaluation::unknown(description.returns.clone()),
@@ -529,8 +523,8 @@ fn function_value<C: Context>(
     functions::resolved_callees(context, core::slice::from_ref(&callee), arguments, false)
 }
 
-fn conditional<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn conditional<C: Context>(
+    state: &mut State<'_, C>,
     occurrence: &Expr,
     tested: Option<&Expr>,
     conditions: &[sqlparser::ast::CaseWhen],
@@ -589,8 +583,8 @@ fn conditional<D: EvalDialect, C: Context>(
     ))
 }
 
-fn quantified<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn quantified<C: Context>(
+    state: &mut State<'_, C>,
     expression: &Expr,
     (left, right): (&Expr, &Expr),
     compare_op: &BinaryOperator,
@@ -671,15 +665,15 @@ fn quantified<D: EvalDialect, C: Context>(
 }
 
 #[expect(clippy::type_complexity, reason = "field plans carry the context's catalog handles")]
-fn row_quantified<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn row_quantified<C: Context>(
+    state: &mut State<'_, C>,
     left: &Expr,
     operator: &BinaryOperator,
     query: &sqlparser::ast::Query,
     any: bool,
     comparisons: &[Option<OperatorCoercions<C::Operator, C::Cast, C::Type>>],
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    let Some(fields) = crate::support::row_fields(state.dialect, state.options, left) else {
+    let Some(fields) = crate::support::row_fields(state.dialect, left) else {
         return Ok(Evaluation::unknown(Type::Builtin(BuiltinType::Boolean)));
     };
     if fields.is_empty() || fields.len() != comparisons.len() {
@@ -688,8 +682,8 @@ fn row_quantified<D: EvalDialect, C: Context>(
     functions::row_subquery(state, &fields, operator, query, any, Some(comparisons))
 }
 
-fn pattern_match<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn pattern_match<C: Context>(
+    state: &mut State<'_, C>,
     expression: &Expr,
     subject: &Expr,
     pattern: &Expr,
@@ -735,8 +729,8 @@ fn pattern_match<D: EvalDialect, C: Context>(
     )))
 }
 
-fn compare_array<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn compare_array<C: Context>(
+    state: &mut State<'_, C>,
     comparison: &OperatorCoercions<C::Operator, C::Cast, C::Type>,
     left: &Evaluation<C::Type>,
     right: &Evaluation<C::Type>,
@@ -781,8 +775,8 @@ fn compare_array<D: EvalDialect, C: Context>(
     Ok(Evaluation::condition(outcomes, raises))
 }
 
-fn membership<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn membership<C: Context>(
+    state: &mut State<'_, C>,
     expression: &Expr,
     tested: &Expr,
     list: &[Expr],

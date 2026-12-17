@@ -1382,14 +1382,9 @@ mod tests {
         for text in ["missing", "missing()"] {
             let expression =
                 Parser::new(&dialect).try_with_sql(text).unwrap().parse_expr().unwrap();
-            let result = crate::evaluate(
-                &expression,
-                &dialect,
-                &crate::PostgreSqlOptions::default(),
-                &mut catalog,
-                &crate::Guarantees::new(),
-            )
-            .unwrap();
+            let result =
+                crate::evaluate(&expression, &dialect, &mut catalog, &crate::Guarantees::new())
+                    .unwrap();
             assert!(result.constant().is_none());
             assert!(result.may_be_null());
         }

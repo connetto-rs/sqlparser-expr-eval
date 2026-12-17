@@ -20,32 +20,19 @@ pub use prepared::{
 };
 use sql_values::postgres::{BuiltinType, PgValue};
 use sqlparser::{
-    ast::{BinaryOperator, CastKind, DataType, Expr, Function, UnaryOperator, Value},
+    ast::{BinaryOperator, CastKind, DataType, Expr, Function, UnaryOperator},
     dialect::PostgreSqlDialect,
 };
 
 use crate::{
     Comparison, Context, Interval, Order, Type,
     context::{Builtin, Callee},
-    dialect::{EvalDialect, LengthUnit, single_plain_argument},
+    dialect::{ContextFreeDialect, EvalDialect, LengthUnit, single_plain_argument},
     domain::{Evaluation, Values},
     scalar::{self, ScalarType, TextRules},
 };
 
-/// The settings of the PostgreSQL dialect that change its answers.
-#[non_exhaustive]
-#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
-pub struct PostgreSqlOptions {
-    /// Whether the nonstandard form `expr = NULL` reads as `expr IS NULL`,
-    /// the way the
-    /// [`transform_null_equals` setting](https://www.postgresql.org/docs/current/runtime-config-compatible.html#GUC-TRANSFORM-NULL-EQUALS)
-    /// rewrites it.
-    pub transform_null_equals: bool,
-}
-
-impl EvalDialect for PostgreSqlDialect {
-    type Options = PostgreSqlOptions;
-
+impl ContextFreeDialect for PostgreSqlDialect {
     fn clock_call(&self, call: &Function) -> crate::ClockReading {
         calls::truncated_clock(call)
     }
@@ -54,26 +41,60 @@ impl EvalDialect for PostgreSqlDialect {
         matches!(expression, Expr::Function(call) if calls::clock_reading(call) != crate::ClockReading::Unread)
     }
 
-    fn comparison<C: Context>(
+    fn syntax_call(&self, expression: &Expr) -> Option<Function> {
+        syntax::syntax_call(expression)
+    }
+
+    fn named_call_is_immutable(&self, name: &str) -> bool {
+        calls::folds_by_name(name)
+    }
+
+    /// `\` escapes by default, an empty `ESCAPE` turns escaping off, and
+    /// `[` is itself.
+    fn like_lengths(&self, pattern: &str, escape: Option<&str>) -> Option<Interval<u64>> {
+        let escape = match escape {
+            None => Some('\\'),
+            Some("") => None,
+            Some(escape) => Some(crate::pattern_lengths::one_character(escape)?),
+        };
+        crate::pattern_lengths::like_lengths(pattern, escape, &[])
+    }
+
+    /// `eval_const_expressions` simplifies every argument of an `AND` or an
+    /// `OR` in order and returns at the first constant that decides it.
+    fn folds_deciding_constants(&self) -> bool {
+        true
+    }
+
+    /// `eval_const_expressions` raises on a constant argument that raises and
+    /// folds a strict operator over a `NULL` constant argument to `NULL`.
+    fn strict_operators_raise_with_operands(&self) -> bool {
+        true
+    }
+
+    /// `ROW` is a keyword that no function may be named after.
+    fn row_keyword_constructs_rows(&self) -> bool {
+        true
+    }
+}
+
+impl<C: Context> EvalDialect<C> for PostgreSqlDialect {
+    fn comparison(
         &self,
         left: Evaluation<C::Type>,
         op: &BinaryOperator,
         right: Evaluation<C::Type>,
-        options: &PostgreSqlOptions,
         context: &C,
     ) -> Comparison {
-        let _ = options;
         comparison::comparison(left, op, right, context)
     }
 
-    fn comparison_order<C: Context>(
+    fn comparison_order(
         &self,
         left: &Evaluation<C::Type>,
         right: &Evaluation<C::Type>,
-        options: &PostgreSqlOptions,
         context: &C,
     ) -> Option<Order> {
-        let _ = options;
         let (left, right) = (left.scalar(context), right.scalar(context));
         match (left, right) {
             _ if left.is_number() && right.is_number() => Some(Order::Number),
@@ -91,14 +112,13 @@ impl EvalDialect for PostgreSqlDialect {
         }
     }
 
-    fn concat<C: Context>(
+    fn concat(
         &self,
         left: &Evaluation<C::Type>,
         right: &Evaluation<C::Type>,
-        options: &PostgreSqlOptions,
         context: &C,
     ) -> Option<Evaluation<C::Type>> {
-        let _ = (options, context);
+        let _ = context;
         // Fold when both sides list values whose output is known.
         let (Values::Listed(left_values), Values::Listed(right_values)) =
             (left.values(), right.values())
@@ -131,119 +151,67 @@ impl EvalDialect for PostgreSqlDialect {
         })
     }
 
-    fn regex_match<C: Context>(
+    fn regex_match(
         &self,
         left: &Evaluation<C::Type>,
         negated: bool,
         right: &Evaluation<C::Type>,
-        options: &PostgreSqlOptions,
         context: &C,
     ) -> Option<Evaluation<C::Type>> {
-        let _ = options;
         regex::regex_match(left, negated, right, context)
     }
 
-    fn arithmetic<C: Context>(
+    fn arithmetic(
         &self,
         left: &Evaluation<C::Type>,
         op: &BinaryOperator,
         right: &Evaluation<C::Type>,
-        options: &PostgreSqlOptions,
         context: &C,
     ) -> Evaluation<C::Type> {
-        let _ = options;
         arithmetic::arithmetic(left, op, right, context)
     }
 
-    fn prefix_operator<C: Context>(
+    fn prefix_operator(
         &self,
         op: UnaryOperator,
         inner: &Evaluation<C::Type>,
-        options: &PostgreSqlOptions,
         context: &C,
     ) -> Option<Evaluation<C::Type>> {
-        let _ = options;
         arithmetic::prefix(op, inner, context)
     }
 
-    fn unary_plus_preserves<C: Context>(
-        &self,
-        inner: &Evaluation<C::Type>,
-        options: &PostgreSqlOptions,
-        context: &C,
-    ) -> bool {
-        let _ = options;
+    fn unary_plus_preserves(&self, inner: &Evaluation<C::Type>, context: &C) -> bool {
         inner.scalar(context).is_number()
     }
 
-    fn cast<C: Context>(
+    fn cast(
         &self,
         source: Evaluation<C::Type>,
         kind: &CastKind,
         data_type: &DataType,
         to: Option<Type<C::Type>>,
-        options: &PostgreSqlOptions,
         context: &C,
     ) -> Evaluation<C::Type> {
-        let _ = options;
         cast::cast(&source, kind, data_type, to, context)
     }
 
-    fn named_call<C: Context>(
+    fn named_call(
         &self,
         name: &str,
         arguments: &[Evaluation<C::Type>],
-        options: &PostgreSqlOptions,
         context: &C,
     ) -> Option<Evaluation<C::Type>> {
-        let _ = options;
         calls::value_function(name, arguments, context).or_else(|| {
             let raises = arguments.iter().map(Evaluation::raises).collect();
             calls::name_recognised(name, arguments, raises, context)
         })
     }
 
-    fn syntax_call(&self, expression: &Expr, options: &PostgreSqlOptions) -> Option<Function> {
-        let _ = options;
-        syntax::syntax_call(expression)
-    }
-
-    fn named_call_is_immutable(&self, name: &str, options: &PostgreSqlOptions) -> bool {
-        let _ = options;
-        calls::folds_by_name(name)
-    }
-
-    fn null_equals_operand<'a>(
-        &self,
-        left: &'a Expr,
-        right: &'a Expr,
-        options: &PostgreSqlOptions,
-    ) -> Option<&'a Expr> {
-        if !options.transform_null_equals {
-            return None;
-        }
-        let null_literal = |expr: &Expr| {
-            matches!(
-                crate::syntax::unnest(expr),
-                Expr::Value(value) if matches!(value.value, Value::Null)
-            )
-        };
-        if null_literal(right) {
-            Some(left)
-        } else if null_literal(left) {
-            Some(right)
-        } else {
-            None
-        }
-    }
-
-    fn counted_length_argument<H>(
+    fn counted_length_argument(
         &self,
         call: &Function,
-        callees: &[Callee<H>],
-        options: &PostgreSqlOptions,
+        callees: &[Callee<C::Type>],
     ) -> Option<(usize, LengthUnit)> {
-        let _ = options;
         let [first, ..] = callees else {
             return None;
         };
@@ -256,52 +224,13 @@ impl EvalDialect for PostgreSqlDialect {
         (agreed && single_plain_argument(call)).then_some((0, unit))
     }
 
-    /// `\` escapes by default, an empty `ESCAPE` turns escaping off, and
-    /// `[` is itself.
-    fn like_lengths(
-        &self,
-        pattern: &str,
-        escape: Option<&str>,
-        options: &PostgreSqlOptions,
-    ) -> Option<Interval<u64>> {
-        let _ = options;
-        let escape = match escape {
-            None => Some('\\'),
-            Some("") => None,
-            Some(escape) => Some(crate::pattern_lengths::one_character(escape)?),
-        };
-        crate::pattern_lengths::like_lengths(pattern, escape, &[])
-    }
-
-    /// `eval_const_expressions` simplifies every argument of an `AND` or an
-    /// `OR` in order and returns at the first constant that decides it.
-    fn folds_deciding_constants(&self, options: &PostgreSqlOptions) -> bool {
-        let _ = options;
-        true
-    }
-
-    /// `eval_const_expressions` raises on a constant argument that raises and
-    /// folds a strict operator over a `NULL` constant argument to `NULL`.
-    fn strict_operators_raise_with_operands(&self, options: &PostgreSqlOptions) -> bool {
-        let _ = options;
-        true
-    }
-
-    /// `ROW` is a keyword that no function may be named after.
-    fn row_keyword_constructs_rows(&self, options: &PostgreSqlOptions) -> bool {
-        let _ = options;
-        true
-    }
-
-    fn arithmetic_settles<C: Context>(
+    fn arithmetic_settles(
         &self,
         left: &Evaluation<C::Type>,
         op: &BinaryOperator,
         right: &Evaluation<C::Type>,
-        options: &PostgreSqlOptions,
         context: &C,
     ) -> bool {
-        let _ = options;
         // `double precision` has no `%`, which then raises whatever the values.
         let operator = matches!(
             op,
@@ -315,15 +244,13 @@ impl EvalDialect for PostgreSqlDialect {
         operator && folded_number(left, context) && folded_number(right, context)
     }
 
-    fn comparison_settles<C: Context>(
+    fn comparison_settles(
         &self,
         left: &Evaluation<C::Type>,
         op: &BinaryOperator,
         right: &Evaluation<C::Type>,
-        options: &PostgreSqlOptions,
         context: &C,
     ) -> bool {
-        let _ = options;
         let equality = matches!(op, BinaryOperator::Eq | BinaryOperator::NotEq);
         let ordering = matches!(
             op,
@@ -349,14 +276,12 @@ impl EvalDialect for PostgreSqlDialect {
             }
     }
 
-    fn concat_settles<C: Context>(
+    fn concat_settles(
         &self,
         left: &Evaluation<C::Type>,
         right: &Evaluation<C::Type>,
-        options: &PostgreSqlOptions,
         context: &C,
     ) -> bool {
-        let _ = options;
         let text = |side: &Evaluation<C::Type>| {
             matches!(side.scalar(context), ScalarType::Text(_) | ScalarType::UnknownLiteral)
         };
@@ -371,16 +296,14 @@ impl EvalDialect for PostgreSqlDialect {
         (text(left) || text(right)) && printed(left) && printed(right)
     }
 
-    fn cast_settles<C: Context>(
+    fn cast_settles(
         &self,
         source: &Evaluation<C::Type>,
         kind: &CastKind,
         data_type: &DataType,
         to: Option<&Type<C::Type>>,
-        options: &PostgreSqlOptions,
         context: &C,
     ) -> bool {
-        let _ = options;
         if !matches!(kind, CastKind::Cast | CastKind::DoubleColon)
             || matches!(data_type, DataType::Array(_))
         {
@@ -411,11 +334,10 @@ impl EvalDialect for PostgreSqlDialect {
         }
     }
 
-    fn named_call_settles<C: Context>(
+    fn named_call_settles(
         &self,
         name: &str,
         arguments: &[Evaluation<C::Type>],
-        options: &PostgreSqlOptions,
         context: &C,
     ) -> bool {
         // The arguments keep their values only when none is read as another
@@ -439,7 +361,7 @@ impl EvalDialect for PostgreSqlDialect {
             "nullif" => {
                 scalars
                     && matches!(arguments, [left, right]
-                        if self.comparison_settles(left, &BinaryOperator::Eq, right, options, context))
+                        if self.comparison_settles(left, &BinaryOperator::Eq, right, context))
             }
             "greatest" | "least" => {
                 numbers
@@ -477,11 +399,10 @@ mod tests {
     use sql_values::postgres::BuiltinType;
     use sqlparser::dialect::PostgreSqlDialect;
 
-    use super::PostgreSqlOptions;
     use crate::{
         Raises, Type,
-        domain::{Evaluation, Outcomes, Unlisted, Values},
-        evaluate, implied,
+        domain::{Evaluation, Unlisted, Values},
+        evaluate,
         test_context::{ColumnContext, parse},
     };
 
@@ -499,12 +420,10 @@ mod tests {
         ColumnContext::new().with_column("x", nullable_text())
     }
 
-    fn read(sql: &str, transform: bool) -> Evaluation {
-        let options = PostgreSqlOptions { transform_null_equals: transform };
+    fn read(sql: &str) -> Evaluation {
         evaluate(
             &parse(sql),
             &PostgreSqlDialect {},
-            &options,
             &mut context(),
             &crate::guarantees::Guarantees::new(),
         )
@@ -512,72 +431,15 @@ mod tests {
     }
 
     #[test]
-    fn equals_null_is_a_comparison_when_off() {
-        let evaluation = read("x = NULL", false);
-        assert!(evaluation.is_always_null());
-    }
-
-    #[test]
-    fn equals_null_reads_as_is_null_when_on() {
-        let evaluation = read("x = NULL", true);
-        assert!(evaluation.may_be_true());
-        assert!(evaluation.may_be_false());
-        assert!(!evaluation.is_always_null());
-    }
-
-    #[test]
-    fn reversed_equals_null_reads_as_is_null_when_on() {
-        let evaluation = read("NULL = x", true);
-        assert!(evaluation.may_be_true());
-        assert!(evaluation.may_be_false());
-        assert!(!evaluation.is_always_null());
-    }
-
-    #[test]
-    fn parenthesized_null_still_counts_when_on() {
-        let evaluation = read("(NULL) = x", true);
-        assert!(evaluation.may_be_true());
-        assert!(!evaluation.is_always_null());
-    }
-
-    #[test]
-    fn a_cast_of_null_is_not_the_literal() {
-        let evaluation = read("NULL::text = x", true);
-        assert!(evaluation.is_always_null());
-    }
-
-    #[test]
-    fn other_operators_are_unaffected() {
-        assert!(read("x <> NULL", true).is_always_null());
-        assert!(read("x < NULL", true).is_always_null());
-    }
-
-    #[test]
-    fn in_a_null_member_is_unaffected() {
-        let evaluation = read("x IN (NULL)", true);
-        assert!(!evaluation.may_be_true());
-    }
-
-    #[test]
-    fn implied_reads_the_null_rows_when_on() {
-        let options = PostgreSqlOptions { transform_null_equals: true };
-        let guarantees = implied(
-            &parse("x = NULL"),
-            Outcomes::TRUE,
-            &PostgreSqlDialect {},
-            &options,
-            &mut context(),
-            &crate::guarantees::Guarantees::new(),
-        )
-        .expect("the context resolves");
-        let x = guarantees.reference(&"x".to_string()).expect("the condition names x");
-        assert!(x.may_be_null());
+    fn equals_null_is_always_null() {
+        assert!(read("x = NULL").is_always_null());
+        assert!(read("NULL = x").is_always_null());
     }
 
     #[test]
     fn concat_folds_the_listed_outputs() {
         // `'a' || 'b'` is the single value `'ab'`
-        let evaluation = read("'a' || 'b'", false);
+        let evaluation = read("'a' || 'b'");
         assert_eq!(evaluation.ty(), Some(&Type::Builtin(BuiltinType::Text)));
         assert!(!evaluation.may_be_null());
         assert!(!evaluation.may_raise());
@@ -592,7 +454,7 @@ mod tests {
     #[test]
     fn concat_reads_a_boolean_as_its_text_cast() {
         // `'1' || false` is `1false`
-        let evaluation = read("'1' || false", false);
+        let evaluation = read("'1' || false");
         assert_eq!(
             evaluation.constant(),
             Some(&sql_values::postgres::PgValue::Text("1false".into()))
@@ -602,7 +464,7 @@ mod tests {
     #[test]
     fn concat_does_not_fold_when_a_side_is_unlisted() {
         // `x` may hold text the read cannot enumerate
-        let evaluation = read("'a' || x", false);
+        let evaluation = read("'a' || x");
         assert!(matches!(evaluation.values(), Values::Unlisted(_)));
         assert!(evaluation.may_be_null());
         assert!(!evaluation.may_raise());
@@ -610,22 +472,21 @@ mod tests {
 
     #[test]
     fn concat_over_a_raising_side_always_raises() {
-        let evaluation = read("'a' || (1 / 0)", false);
+        let evaluation = read("'a' || (1 / 0)");
         assert!(evaluation.always_raises());
     }
 
     #[test]
     fn concat_does_not_fold_a_date_output() {
         // A date has no output the fold can join
-        let evaluation = read("'a' || DATE '2024-01-01'", false);
+        let evaluation = read("'a' || DATE '2024-01-01'");
         assert!(matches!(evaluation.values(), Values::Unlisted(_)));
         assert!(!evaluation.may_raise());
     }
 
     #[test]
     fn a_regex_match_against_a_compiling_constant_pattern_never_raises() {
-        let evaluation =
-            read("x ~ '^[a-z_][a-z0-9_]*:(read|write)(,[a-z_]+:(read|write))*$'", false);
+        let evaluation = read("x ~ '^[a-z_][a-z0-9_]*:(read|write)(,[a-z_]+:(read|write))*$'");
         assert!(evaluation.may_be_true());
         assert!(evaluation.may_be_false());
         assert!(evaluation.may_be_null());
@@ -641,7 +502,7 @@ mod tests {
             ("'xy' !~ '^[a-z]$'", true),
             ("'teams:read' !~ '^[a-z]+:(read|write)$'", false),
         ] {
-            let evaluation = read(sql, false);
+            let evaluation = read(sql);
             assert_eq!(evaluation.constant(), Some(&PgValue::Boolean(matches)), "{sql}");
             assert!(!evaluation.may_raise(), "{sql}");
         }
@@ -649,7 +510,7 @@ mod tests {
 
     #[test]
     fn a_regex_match_over_a_null_operand_is_null() {
-        let evaluation = read("CAST(NULL AS TEXT) ~ '['", false);
+        let evaluation = read("CAST(NULL AS TEXT) ~ '['");
         assert!(evaluation.is_always_null());
         assert!(!evaluation.may_raise());
     }
@@ -664,14 +525,14 @@ mod tests {
             "x ~ '(?=a)'",
             "x ~ '(a)\\1'",
         ] {
-            assert!(read(sql, false).may_raise(), "{sql}");
+            assert!(read(sql).may_raise(), "{sql}");
         }
     }
 
     #[test]
     fn unary_plus_keeps_the_number() {
         // `+1` is `1`, as the sign over a number changes nothing
-        let evaluation = read("+1", false);
+        let evaluation = read("+1");
         assert_eq!(
             evaluation.values(),
             &Values::Listed(alloc::collections::BTreeSet::from([
@@ -687,12 +548,7 @@ mod tests {
             Evaluation::unknown(Type::Builtin(BuiltinType::Text)).with_collation(TextRules::C);
         let right = Evaluation::unknown(Type::Builtin(BuiltinType::Varchar(None)))
             .with_collation(TextRules::C);
-        let order = PostgreSqlDialect {}.comparison_order(
-            &left,
-            &right,
-            &PostgreSqlOptions::default(),
-            &ColumnContext::new(),
-        );
+        let order = PostgreSqlDialect {}.comparison_order(&left, &right, &ColumnContext::new());
         assert_eq!(order, Some(Order::Text(crate::Collation::C)));
         assert_eq!(left.ty(), Some(&Type::Builtin(BuiltinType::Text)));
         assert_eq!(right.ty(), Some(&Type::Builtin(BuiltinType::Varchar(None))));
@@ -713,7 +569,6 @@ mod tests {
             &CastKind::Cast,
             &DataType::Varchar(None),
             Some(target.clone()),
-            &(),
             &ColumnContext::new(),
         );
         assert!(result.may_raise());

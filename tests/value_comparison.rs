@@ -3,8 +3,8 @@
 
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser_expr_eval::{
-    Collation, ComparisonOperator, Evaluation, Guarantees, PostgreSqlOptions, PreparedComparison,
-    PreparedMembership, Quantifier, TextRules, Truth, Type, evaluate,
+    Collation, ComparisonOperator, Evaluation, Guarantees, PreparedComparison, PreparedMembership,
+    Quantifier, TextRules, Truth, Type, evaluate,
     sql_values::postgres::{
         BuiltinType, IntervalTypmod, PgBpchar, PgInterval, PgTime, PgValue, PgValueRef,
     },
@@ -56,14 +56,8 @@ fn context() -> Ctx {
 
 fn read(sql: &str) -> Evaluation<String> {
     let mut context = context();
-    evaluate(
-        &parse(sql),
-        &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
-        &mut context,
-        &Guarantees::new(),
-    )
-    .expect("the context resolves")
+    evaluate(&parse(sql), &PostgreSqlDialect {}, &mut context, &Guarantees::new())
+        .expect("the context resolves")
 }
 
 /// The type, collation and value `sql` reads as, `None` for `NULL`.

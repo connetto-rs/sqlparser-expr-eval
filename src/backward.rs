@@ -31,11 +31,10 @@ use super::{
 };
 use crate::Raises;
 
-/// The dialect and its settings, the context, the guarantees narrowed so
-/// far and the path budget shared with the forward pass.
-struct State<'a, D: EvalDialect, C: Context> {
-    dialect: &'a D,
-    options: &'a D::Options,
+/// The dialect, the context, the guarantees narrowed so far and the path budget
+/// shared with the forward pass.
+struct State<'a, C: Context> {
+    dialect: &'a dyn EvalDialect<C>,
     context: &'a mut C,
     guarantees: &'a mut Guarantees<C::Reference, C::Type>,
     budget: &'a Cell<u32>,
@@ -45,17 +44,16 @@ struct State<'a, D: EvalDialect, C: Context> {
 }
 
 /// The guarantees the subjects must satisfy when `expression` takes one of
-/// `outcomes`, under `guarantees`, in the dialect and its settings.
+/// `outcomes`, under `guarantees`, in the dialect.
 ///
 /// # Errors
 ///
 /// Returns the context's error when a reference, a call or a subquery fails
 /// to resolve.
-pub fn implied<D: EvalDialect, C: Context>(
+pub fn implied<C: Context>(
     expression: &Expr,
     outcomes: Outcomes,
-    dialect: &D,
-    options: &D::Options,
+    dialect: &dyn EvalDialect<C>,
     context: &mut C,
     guarantees: &Guarantees<C::Reference, C::Type>,
 ) -> Result<Guarantees<C::Reference, C::Type>, C::Error> {
@@ -63,7 +61,7 @@ pub fn implied<D: EvalDialect, C: Context>(
     let mut cache = forward::ReadCache::default();
     if let Some(conversion) = context.root_conversion(expression)? {
         let evaluation = forward::evaluate_within(
-            expression, dialect, options, context, guarantees, &budget, &mut cache,
+            expression, dialect, context, guarantees, &budget, &mut cache,
         )?;
         let preserving = crate::resolution::preserving(context, &conversion)?;
         let source_type = if preserving { evaluation.ty().cloned() } else { None };
@@ -86,7 +84,6 @@ pub fn implied<D: EvalDialect, C: Context>(
         let mut base = guarantees.clone();
         let mut state = State {
             dialect,
-            options,
             context,
             guarantees: &mut base,
             budget: &budget,
@@ -97,7 +94,7 @@ pub fn implied<D: EvalDialect, C: Context>(
             reading_outcomes(&mut state, expression, &evaluation, outcomes)?.into_iter().flatten(),
         ));
     }
-    implied_within(expression, outcomes, dialect, options, context, guarantees, &budget, &mut cache)
+    implied_within(expression, outcomes, dialect, context, guarantees, &budget, &mut cache)
 }
 
 /// Narrows borrowed comparison operands under the selected operator.
@@ -110,17 +107,12 @@ pub fn implied<D: EvalDialect, C: Context>(
 /// # Errors
 ///
 /// Returns the context's operand, operator or coercion error.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "borrowed operands and their selected plan accompany the inference environment"
-)]
-pub fn implied_comparison<D: EvalDialect, C: Context>(
+pub fn implied_comparison<C: Context>(
     left: &Expr,
     right: &Expr,
     plan: Option<&crate::OperatorCoercions<C::Operator, C::Cast, C::Type>>,
     outcomes: Outcomes,
-    dialect: &D,
-    options: &D::Options,
+    dialect: &dyn EvalDialect<C>,
     context: &mut C,
     guarantees: &Guarantees<C::Reference, C::Type>,
 ) -> Result<Guarantees<C::Reference, C::Type>, C::Error> {
@@ -128,7 +120,6 @@ pub fn implied_comparison<D: EvalDialect, C: Context>(
     let mut base = guarantees.clone();
     let mut state = State {
         dialect,
-        options,
         context,
         guarantees: &mut base,
         budget: &budget,
@@ -140,23 +131,17 @@ pub fn implied_comparison<D: EvalDialect, C: Context>(
 }
 
 /// [`implied`] drawing on the path budget of an enclosing pass.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the inference environment shares its budget and occurrence cache with the enclosing pass"
-)]
-pub(super) fn implied_within<D: EvalDialect, C: Context>(
+pub(super) fn implied_within<C: Context>(
     expression: &Expr,
     outcomes: Outcomes,
-    dialect: &D,
-    options: &D::Options,
+    dialect: &dyn EvalDialect<C>,
     context: &mut C,
     guarantees: &Guarantees<C::Reference, C::Type>,
     budget: &Cell<u32>,
     cache: &mut forward::ReadCache<C::Reference, C::Type>,
 ) -> Result<Guarantees<C::Reference, C::Type>, C::Error> {
     let mut narrowed = guarantees.clone();
-    let mut state =
-        State { dialect, options, context, guarantees: &mut narrowed, budget, cache, depth: 0 };
+    let mut state = State { dialect, context, guarantees: &mut narrowed, budget, cache, depth: 0 };
     node(&mut state, expression, outcomes)?;
     Ok(narrowed)
 }
@@ -168,23 +153,17 @@ pub(super) fn implied_within<D: EvalDialect, C: Context>(
     clippy::type_complexity,
     reason = "each requested outcome retains the context's reference and type identities"
 )]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the inference environment shares its budget and occurrence cache with the enclosing pass"
-)]
-pub(super) fn implied_each_within<D: EvalDialect, C: Context>(
+pub(super) fn implied_each_within<C: Context>(
     expression: &Expr,
     requests: &[Outcomes],
-    dialect: &D,
-    options: &D::Options,
+    dialect: &dyn EvalDialect<C>,
     context: &mut C,
     guarantees: &Guarantees<C::Reference, C::Type>,
     budget: &Cell<u32>,
     cache: &mut forward::ReadCache<C::Reference, C::Type>,
 ) -> Result<Vec<Guarantees<C::Reference, C::Type>>, C::Error> {
     let mut base = guarantees.clone();
-    let mut state =
-        State { dialect, options, context, guarantees: &mut base, budget, cache, depth: 0 };
+    let mut state = State { dialect, context, guarantees: &mut base, budget, cache, depth: 0 };
     node_each(&mut state, expression, requests)
 }
 
@@ -209,8 +188,8 @@ fn unwrapped(expression: &Expr) -> (&Expr, bool) {
 
 /// Narrows the guarantees so that `expression` takes one of `outcomes`.
 #[cfg_attr(feature = "recursive-protection", recursive::recursive)]
-fn node<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn node<C: Context>(
+    state: &mut State<'_, C>,
     expression: &Expr,
     outcomes: Outcomes,
 ) -> Result<(), C::Error> {
@@ -243,8 +222,8 @@ fn node<D: EvalDialect, C: Context>(
     reason = "each requested outcome retains the context's reference and type identities"
 )]
 #[cfg_attr(feature = "recursive-protection", recursive::recursive)]
-fn node_each<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn node_each<C: Context>(
+    state: &mut State<'_, C>,
     expression: &Expr,
     requests: &[Outcomes],
 ) -> Result<Vec<Guarantees<C::Reference, C::Type>>, C::Error> {
@@ -284,8 +263,8 @@ fn node_each<D: EvalDialect, C: Context>(
 }
 
 #[expect(clippy::type_complexity, reason = "each truth outcome retains its guarantees")]
-fn reading_outcomes<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn reading_outcomes<C: Context>(
+    state: &mut State<'_, C>,
     expression: &Expr,
     evaluation: &Evaluation<C::Type>,
     wanted: Outcomes,
@@ -315,23 +294,22 @@ fn singles(outcomes: Outcomes) -> [Option<Outcomes>; 3] {
 }
 
 /// The guarantees after `apply` runs on a copy of the current ones.
-fn branch<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
-    apply: impl FnOnce(&mut State<'_, D, C>) -> Result<(), C::Error>,
+fn branch<C: Context>(
+    state: &mut State<'_, C>,
+    apply: impl FnOnce(&mut State<'_, C>) -> Result<(), C::Error>,
 ) -> Result<Guarantees<C::Reference, C::Type>, C::Error> {
     let guarantees = state.guarantees.clone();
     narrowed(state, guarantees, apply)
 }
 
 /// `guarantees` after `apply` runs on them in place of the current ones.
-fn narrowed<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn narrowed<C: Context>(
+    state: &mut State<'_, C>,
     mut guarantees: Guarantees<C::Reference, C::Type>,
-    apply: impl FnOnce(&mut State<'_, D, C>) -> Result<(), C::Error>,
+    apply: impl FnOnce(&mut State<'_, C>) -> Result<(), C::Error>,
 ) -> Result<Guarantees<C::Reference, C::Type>, C::Error> {
     let mut branch_state = State {
         dialect: state.dialect,
-        options: state.options,
         context: state.context,
         guarantees: &mut guarantees,
         budget: state.budget,
@@ -343,10 +321,7 @@ fn narrowed<D: EvalDialect, C: Context>(
 }
 
 /// Replaces the guarantees with the disjunction of `branches`.
-fn merge<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
-    branches: Vec<Guarantees<C::Reference, C::Type>>,
-) {
+fn merge<C: Context>(state: &mut State<'_, C>, branches: Vec<Guarantees<C::Reference, C::Type>>) {
     *state.guarantees = merged(branches);
 }
 
@@ -368,14 +343,14 @@ fn merged<R: Ord + Clone, H: Clone + Ord + Debug>(
 }
 
 /// Marks the guarantees impossible.
-fn impossible<D: EvalDialect, C: Context>(state: &mut State<'_, D, C>) {
+fn impossible<C: Context>(state: &mut State<'_, C>) {
     *state.guarantees = Guarantees::impossible();
 }
 
 /// Marks the guarantees impossible when `evaluation`, read as a condition,
 /// takes none of `outcomes`.
-fn refute<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn refute<C: Context>(
+    state: &mut State<'_, C>,
     evaluation: &Evaluation<C::Type>,
     outcomes: Outcomes,
 ) {
@@ -389,14 +364,13 @@ fn refute<D: EvalDialect, C: Context>(
 }
 
 /// The forward evaluation of `expression` under the current guarantees.
-fn forward_of<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn forward_of<C: Context>(
+    state: &mut State<'_, C>,
     expression: &Expr,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     forward::evaluate_within(
         expression,
         state.dialect,
-        state.options,
         state.context,
         state.guarantees,
         state.budget,
@@ -405,8 +379,8 @@ fn forward_of<D: EvalDialect, C: Context>(
 }
 
 /// Restricts `expression`'s subject so it cannot be `NULL`.
-fn restrict_non_null<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn restrict_non_null<C: Context>(
+    state: &mut State<'_, C>,
     expression: &Expr,
 ) -> Result<(), C::Error> {
     let evaluation = forward_of(state, expression)?;
@@ -416,8 +390,8 @@ fn restrict_non_null<D: EvalDialect, C: Context>(
 /// Narrows the subject of `expression` to `evaluation`, or marks the
 /// guarantees impossible when `evaluation` admits nothing. An expression
 /// that may not key a guarantee narrows nothing else.
-fn restrict_subject<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn restrict_subject<C: Context>(
+    state: &mut State<'_, C>,
     expression: &Expr,
     mut evaluation: Evaluation<C::Type>,
 ) -> Result<(), C::Error> {
@@ -442,9 +416,7 @@ fn restrict_subject<D: EvalDialect, C: Context>(
     if let Expr::Function(call) = expression {
         restrict_null_counted(state, call, &evaluation)?;
     }
-    if let Some(subject) =
-        support::subject(state.dialect, state.options, state.context, expression)?
-    {
+    if let Some(subject) = support::subject(state.dialect, state.context, expression)? {
         state.guarantees.restrict(subject, evaluation);
     }
     Ok(())
@@ -454,8 +426,8 @@ fn restrict_subject<D: EvalDialect, C: Context>(
 /// nullness that every count `evaluation` admits forces on it. An argument
 /// is forced counted when no admitted count is reachable without it, and
 /// uncounted when none is reachable with it.
-fn restrict_null_counted<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn restrict_null_counted<C: Context>(
+    state: &mut State<'_, C>,
     call: &Function,
     evaluation: &Evaluation<C::Type>,
 ) -> Result<(), C::Error> {
@@ -515,8 +487,8 @@ fn restrict_null_counted<D: EvalDialect, C: Context>(
 /// restriction through to the operand. The operand's collation must decide
 /// equality by identity, so the restriction passes only under the column's
 /// identity collation.
-fn value_preserving_text_cast<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn value_preserving_text_cast<C: Context>(
+    state: &mut State<'_, C>,
     kind: &CastKind,
     data_type: &DataType,
     operand: &Expr,
@@ -537,30 +509,22 @@ fn value_preserving_text_cast<D: EvalDialect, C: Context>(
 }
 
 /// Restricts `expression`'s subject to hold no value.
-fn restrict_none<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
-    expression: &Expr,
-) -> Result<(), C::Error> {
+fn restrict_none<C: Context>(state: &mut State<'_, C>, expression: &Expr) -> Result<(), C::Error> {
     let evaluation = forward_of(state, expression)?;
     restrict_subject(state, expression, evaluation.with_values(Values::none()))
 }
 
 /// Narrows the guarantees for one outcome of `expression`, whose forward
 /// reading under them is `evaluation`.
-fn single_node<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn single_node<C: Context>(
+    state: &mut State<'_, C>,
     expression: &Expr,
     evaluation: &Evaluation<C::Type>,
     outcomes: Outcomes,
 ) -> Result<(), C::Error> {
     // A shape that may not narrow its inputs still takes no outcome its
     // reading rules out.
-    let operator = match crate::resolution::narrowing(
-        state.dialect,
-        state.options,
-        state.context,
-        expression,
-    )? {
+    let operator = match crate::resolution::narrowing(state.dialect, state.context, expression)? {
         crate::resolution::Narrowing::Unsupported => {
             refute(state, evaluation, outcomes);
             return Ok(());
@@ -602,8 +566,8 @@ fn single_node<D: EvalDialect, C: Context>(
 }
 
 /// The input narrowing of one boolean outcome of `expression`.
-fn shape<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn shape<C: Context>(
+    state: &mut State<'_, C>,
     expression: &Expr,
     outcomes: Outcomes,
     selected_operator: Option<&BinaryOperator>,
@@ -697,8 +661,8 @@ fn shape<D: EvalDialect, C: Context>(
 /// The inputs of `left op right` taking one outcome, other than `AND` and
 /// `OR`, `operator` being the operator the catalog selects for the written
 /// `op`.
-fn binary_input<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn binary_input<C: Context>(
+    state: &mut State<'_, C>,
     left: &Expr,
     operator: &BinaryOperator,
     op: &BinaryOperator,
@@ -713,15 +677,9 @@ fn binary_input<D: EvalDialect, C: Context>(
         return distinct_input(state, left, right, negated, outcomes);
     }
     if let Some((left_fields, right_fields)) =
-        support::row_equality_operands(state.dialect, state.options, left, op, right)
+        support::row_equality_operands(state.dialect, left, op, right)
     {
         return row_comparison(state, &left_fields, &right_fields, operator, outcomes);
-    }
-    if !state.context.has_catalog()
-        && *operator == BinaryOperator::Eq
-        && let Some(operand) = state.dialect.null_equals_operand(left, right, state.options)
-    {
-        return is_null_input(state, operand, outcomes);
     }
     let Some(op) = CmpOp::of(operator) else {
         return Ok(());
@@ -734,8 +692,8 @@ fn binary_input<D: EvalDialect, C: Context>(
 /// outcome, or no condition is true and the `ELSE` result, `NULL` without
 /// one, takes it. Under a catalog each result takes the outcome through its
 /// conversion to the `CASE`'s common type.
-fn case<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn case<C: Context>(
+    state: &mut State<'_, C>,
     occurrence: &Expr,
     operand: Option<&Expr>,
     arms: &[CaseWhen],
@@ -789,8 +747,8 @@ fn case<D: EvalDialect, C: Context>(
 /// Narrows the guarantees so that the condition of `arm`, at `position` in
 /// `occurrence`, takes one of `outcomes`. A simple `CASE` compares its
 /// operand with the arm's value under the arm's selected equality.
-fn case_condition<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn case_condition<C: Context>(
+    state: &mut State<'_, C>,
     occurrence: &Expr,
     operand: Option<&Expr>,
     arm: &CaseWhen,
@@ -824,17 +782,12 @@ type MatchPlan<C> = Option<
 /// # Errors
 ///
 /// Returns the error of `plans` or of the context.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "borrowed operands and their plans accompany the inference environment"
-)]
-pub fn implied_match<'value, D: EvalDialect, C: Context>(
+pub fn implied_match<'value, C: Context>(
     subject: &Expr,
     values: impl IntoIterator<Item = &'value Expr>,
     mut plans: impl FnMut(&mut C, usize) -> Result<MatchPlan<C>, C::Error>,
     outcomes: Outcomes,
-    dialect: &D,
-    options: &D::Options,
+    dialect: &dyn EvalDialect<C>,
     context: &mut C,
     guarantees: &Guarantees<C::Reference, C::Type>,
 ) -> Result<Guarantees<C::Reference, C::Type>, C::Error> {
@@ -850,16 +803,7 @@ pub fn implied_match<'value, D: EvalDialect, C: Context>(
             if inputs.is_impossible() {
                 return Ok(Guarantees::impossible());
             }
-            implied_comparison(
-                subject,
-                value,
-                plan.as_ref(),
-                outcomes,
-                dialect,
-                options,
-                context,
-                inputs,
-            )
+            implied_comparison(subject, value, plan.as_ref(), outcomes, dialect, context, inputs)
         };
         if outcomes.truth {
             truth = truth
@@ -888,12 +832,11 @@ pub fn implied_match<'value, D: EvalDialect, C: Context>(
 /// # Errors
 ///
 /// Returns the error of `plans` or of the context.
-pub fn may_raise_match<'value, D: EvalDialect, C: Context>(
+pub fn may_raise_match<'value, C: Context>(
     subject: &Expr,
     values: impl IntoIterator<Item = &'value Expr>,
     mut plans: impl FnMut(&mut C, usize) -> Result<MatchPlan<C>, C::Error>,
-    dialect: &D,
-    options: &D::Options,
+    dialect: &dyn EvalDialect<C>,
     context: &mut C,
     guarantees: &Guarantees<C::Reference, C::Type>,
 ) -> Result<bool, C::Error> {
@@ -908,7 +851,6 @@ pub fn may_raise_match<'value, D: EvalDialect, C: Context>(
             value,
             plan.as_ref(),
             dialect,
-            options,
             context,
             &pending,
         )?;
@@ -921,7 +863,6 @@ pub fn may_raise_match<'value, D: EvalDialect, C: Context>(
             plan.as_ref(),
             Outcomes::NOT_TRUE,
             dialect,
-            options,
             context,
             &pending,
         )?;
@@ -933,8 +874,8 @@ pub fn may_raise_match<'value, D: EvalDialect, C: Context>(
 /// Narrows the guarantees so that `result`, read through `conversion` when
 /// a catalog converts it, takes one of `outcomes`. A conversion that may
 /// change the value leaves the result's inputs unnarrowed.
-fn case_result<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn case_result<C: Context>(
+    state: &mut State<'_, C>,
     result: &Expr,
     conversion: Option<&Coercion<C::Cast, C::Type>>,
     outcomes: Outcomes,
@@ -954,8 +895,8 @@ fn case_result<D: EvalDialect, C: Context>(
 /// takes one of `outcomes`. Without a plan, a catalog-free context uses
 /// equality. A catalog context without a value-preserving operator narrows
 /// no operand.
-fn planned_comparison<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn planned_comparison<C: Context>(
+    state: &mut State<'_, C>,
     left: &Expr,
     right: &Expr,
     plan: Option<&crate::OperatorCoercions<C::Operator, C::Cast, C::Type>>,
@@ -966,7 +907,6 @@ fn planned_comparison<D: EvalDialect, C: Context>(
         right,
         plan,
         state.dialect,
-        state.options,
         state.context,
         state.guarantees,
         state.budget,
@@ -998,8 +938,8 @@ fn planned_comparison<D: EvalDialect, C: Context>(
 }
 
 /// The inputs of the flat `AND`/`OR` chain of `terms` taking one outcome.
-fn and_or<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn and_or<C: Context>(
+    state: &mut State<'_, C>,
     terms: &[&Expr],
     and: bool,
     outcomes: Outcomes,
@@ -1032,8 +972,8 @@ fn and_or<D: EvalDialect, C: Context>(
 /// One term of a flat chain takes `distributed` while the others stay
 /// within `side`, when `side` holds; `FALSE` in an `AND` and `TRUE` in an
 /// `OR` need no such read, since the outcome settles on one term alone.
-fn disjunctive<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn disjunctive<C: Context>(
+    state: &mut State<'_, C>,
     terms: &[&Expr],
     distributed: Outcomes,
     side: Option<Outcomes>,
@@ -1191,8 +1131,8 @@ fn meet_values<'a, H: Clone + Ord + Debug + 'a>(
 }
 
 /// The inputs of `value BETWEEN low AND high` taking one outcome.
-fn between<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn between<C: Context>(
+    state: &mut State<'_, C>,
     value: &Expr,
     low: &Expr,
     high: &Expr,
@@ -1230,8 +1170,8 @@ fn between<D: EvalDialect, C: Context>(
 }
 
 /// The inputs of `value IN target` taking one outcome.
-fn in_target<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn in_target<C: Context>(
+    state: &mut State<'_, C>,
     value: &Expr,
     target: &InTarget,
     negated: bool,
@@ -1246,8 +1186,8 @@ fn in_target<D: EvalDialect, C: Context>(
 }
 
 /// The inputs of `value IN (member, ...)` taking one outcome.
-fn in_list<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn in_list<C: Context>(
+    state: &mut State<'_, C>,
     value: &Expr,
     members: &[Expr],
     outcomes: Outcomes,
@@ -1286,13 +1226,13 @@ fn in_list<D: EvalDialect, C: Context>(
 }
 
 /// The inputs of `value IN (SELECT ...)` taking one outcome.
-fn in_subquery<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn in_subquery<C: Context>(
+    state: &mut State<'_, C>,
     value: &Expr,
     subquery: &Query,
     outcomes: Outcomes,
 ) -> Result<(), C::Error> {
-    if let Some(fields) = support::row_fields(state.dialect, state.options, value) {
+    if let Some(fields) = support::row_fields(state.dialect, value) {
         return row_subquery(state, &fields, subquery, CmpOp::Eq, Family::Any, outcomes);
     }
     let Some(column) = subquery_column(state, subquery, Family::Any, outcomes)? else {
@@ -1304,8 +1244,8 @@ fn in_subquery<D: EvalDialect, C: Context>(
 }
 
 /// The inputs of `(field, ...) op ANY/ALL (subquery)` taking one outcome.
-fn row_subquery<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn row_subquery<C: Context>(
+    state: &mut State<'_, C>,
     fields: &[&Expr],
     subquery: &Query,
     op: CmpOp,
@@ -1335,8 +1275,8 @@ fn row_subquery<D: EvalDialect, C: Context>(
 
 /// The only column a quantified subquery operand compares against, `None`
 /// where the subquery narrows nothing.
-fn subquery_column<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn subquery_column<C: Context>(
+    state: &mut State<'_, C>,
     subquery: &Query,
     family: Family,
     outcomes: Outcomes,
@@ -1355,8 +1295,8 @@ fn subquery_column<D: EvalDialect, C: Context>(
     clippy::type_complexity,
     reason = "optional columns retain the context's type identity and resolution error"
 )]
-fn subquery_columns<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn subquery_columns<C: Context>(
+    state: &mut State<'_, C>,
     subquery: &Query,
     family: Family,
     outcomes: Outcomes,
@@ -1375,8 +1315,8 @@ fn subquery_columns<D: EvalDialect, C: Context>(
 }
 
 /// The inputs of `left op ANY/ALL (right)` taking one outcome.
-fn any_all<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn any_all<C: Context>(
+    state: &mut State<'_, C>,
     left: &Expr,
     right: &Expr,
     op: &BinaryOperator,
@@ -1390,7 +1330,7 @@ fn any_all<D: EvalDialect, C: Context>(
     };
     let other = match syntax::unnest(right) {
         Expr::Subquery(subquery) => {
-            if let Some(fields) = support::row_fields(state.dialect, state.options, left) {
+            if let Some(fields) = support::row_fields(state.dialect, left) {
                 return row_subquery(state, &fields, subquery, op, family, outcomes);
             }
             let Some(column) = subquery_column(state, subquery, family, outcomes)? else {
@@ -1435,8 +1375,8 @@ fn any_all<D: EvalDialect, C: Context>(
 
 /// The union of the elements' values with their `NULL` possibility,
 /// unknown when an element is neither a value nor always `NULL`.
-fn listed_union<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn listed_union<C: Context>(
+    state: &mut State<'_, C>,
     elements: &[Expr],
 ) -> Result<(Values, bool), C::Error> {
     let mut union = BTreeSet::new();
@@ -1523,8 +1463,8 @@ fn typed_members<H: Clone + Ord + Debug>(values: Values, null: bool) -> Evaluati
 
 /// A branch in which `value` is non-`NULL` and restricted by `restrict` to
 /// `other`'s listed values, apart from them or among them.
-fn member_branch<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn member_branch<C: Context>(
+    state: &mut State<'_, C>,
     value: &Expr,
     other: &Evaluation<C::Type>,
     restrict: fn(BTreeSet<PgValue>) -> Restriction,
@@ -1541,8 +1481,8 @@ fn member_branch<D: EvalDialect, C: Context>(
 }
 
 /// The inputs of a call taking one outcome, by its callees' null behaviour.
-fn call_input<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn call_input<C: Context>(
+    state: &mut State<'_, C>,
     call: &Function,
     outcomes: Outcomes,
 ) -> Result<(), C::Error> {
@@ -1613,8 +1553,8 @@ fn null_sources<'a, H: Clone + Ord + Debug>(
 }
 
 /// The operand of a cast taking one outcome.
-fn cast_input<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn cast_input<C: Context>(
+    state: &mut State<'_, C>,
     operand: &Expr,
     data_type: &DataType,
     outcomes: Outcomes,
@@ -1648,8 +1588,8 @@ fn cast_text_limit(data_type: &DataType) -> Option<usize> {
 }
 
 /// The operand of an `IS [NOT] NULL` taking one outcome.
-fn is_null_input<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn is_null_input<C: Context>(
+    state: &mut State<'_, C>,
     inner: &Expr,
     outcomes: Outcomes,
 ) -> Result<(), C::Error> {
@@ -1660,8 +1600,8 @@ fn is_null_input<D: EvalDialect, C: Context>(
 
 /// The operand of an `IS [NOT] TRUE/FALSE` taking one outcome, read for the
 /// truth values that outcome leaves it.
-fn boolean_value<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn boolean_value<C: Context>(
+    state: &mut State<'_, C>,
     inner: &Expr,
     is_true_test: bool,
     negated: bool,
@@ -1681,8 +1621,8 @@ fn boolean_value<D: EvalDialect, C: Context>(
 /// The inputs of `(left, ...) op (right, ...)` taking one outcome, for `op`
 /// `=` or `<>`. Every field pair takes the outcome of a `TRUE` `=` or a
 /// `FALSE` `<>`, while any one pair may decide the other outcomes.
-fn row_comparison<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn row_comparison<C: Context>(
+    state: &mut State<'_, C>,
     left: &[&Expr],
     right: &[&Expr],
     op: &BinaryOperator,
@@ -1702,8 +1642,8 @@ fn row_comparison<D: EvalDialect, C: Context>(
 /// The inputs of `(left, ...) IS [NOT] DISTINCT FROM (right, ...)` taking
 /// one outcome. Every field pair is not distinct where the rows are not,
 /// while any one pair may make them distinct.
-fn row_distinct<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn row_distinct<C: Context>(
+    state: &mut State<'_, C>,
     left: &[&Expr],
     right: &[&Expr],
     negated: bool,
@@ -1722,14 +1662,14 @@ fn row_distinct<D: EvalDialect, C: Context>(
 /// The inputs of `x IS [NOT] DISTINCT FROM y`, or of SQLite's `x IS [NOT] y`,
 /// taking one outcome, row operands compared field by field. `negated` reads
 /// `IS NOT DISTINCT FROM`.
-fn distinct_input<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn distinct_input<C: Context>(
+    state: &mut State<'_, C>,
     left: &Expr,
     right: &Expr,
     negated: bool,
     outcomes: Outcomes,
 ) -> Result<(), C::Error> {
-    match support::row_operands(state.dialect, state.options, left, right) {
+    match support::row_operands(state.dialect, left, right) {
         Some((left_fields, right_fields)) => {
             row_distinct(state, &left_fields, &right_fields, negated, outcomes)
         }
@@ -1738,8 +1678,8 @@ fn distinct_input<D: EvalDialect, C: Context>(
 }
 
 /// The inputs of `x IS [NOT] DISTINCT FROM y` when the predicate is true.
-fn distinct<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn distinct<C: Context>(
+    state: &mut State<'_, C>,
     left: &Expr,
     right: &Expr,
     negated: bool,
@@ -1781,8 +1721,8 @@ fn distinct<D: EvalDialect, C: Context>(
 }
 
 /// The inputs of `left op right`, two single values, taking one outcome.
-fn comparison<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn comparison<C: Context>(
+    state: &mut State<'_, C>,
     left: &Expr,
     right: &Expr,
     op: CmpOp,
@@ -1837,8 +1777,8 @@ fn comparison<D: EvalDialect, C: Context>(
 /// two non-`NULL` `boolean` operands, narrowed per pair of truth values. Each
 /// side is read under both outcomes, so the caller spends the path budget on
 /// every use.
-fn boolean_equality<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn boolean_equality<C: Context>(
+    state: &mut State<'_, C>,
     (left, right): (&Expr, &Expr),
     op: CmpOp,
     is_true: bool,
@@ -1864,8 +1804,8 @@ fn boolean_equality<D: EvalDialect, C: Context>(
 /// Records the relation `left op right` taking `is_true` leaves between two
 /// operands of the types `types` that hold a value, when both are subjects
 /// compared under one total order.
-fn relate<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn relate<C: Context>(
+    state: &mut State<'_, C>,
     (left, right): (&Expr, &Expr),
     (left_type, right_type): (&Evaluation<C::Type>, &Evaluation<C::Type>),
     op: CmpOp,
@@ -1874,14 +1814,12 @@ fn relate<D: EvalDialect, C: Context>(
     if state.guarantees.is_impossible() {
         return Ok(());
     }
-    let Some(order) =
-        state.dialect.comparison_order(left_type, right_type, state.options, state.context)
-    else {
+    let Some(order) = state.dialect.comparison_order(left_type, right_type, state.context) else {
         return Ok(());
     };
     let (Some(left), Some(right)) = (
-        support::subject(state.dialect, state.options, state.context, left)?,
-        support::subject(state.dialect, state.options, state.context, right)?,
+        support::subject(state.dialect, state.context, left)?,
+        support::subject(state.dialect, state.context, right)?,
     ) else {
         return Ok(());
     };
@@ -1892,8 +1830,8 @@ fn relate<D: EvalDialect, C: Context>(
 
 /// The input narrowing of `left op right`, where `right` is evaluated
 /// already and stands under `family`'s quantification.
-fn comparison_with<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn comparison_with<C: Context>(
+    state: &mut State<'_, C>,
     left: &Expr,
     right: &Evaluation<C::Type>,
     op: CmpOp,
@@ -1928,8 +1866,8 @@ fn comparison_with<D: EvalDialect, C: Context>(
 /// A branch in which `side` is `NULL`, through its strict inputs when it
 /// is a call or a comparison, and through its reading as a condition when
 /// it is another `boolean`.
-fn side_null_branch<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn side_null_branch<C: Context>(
+    state: &mut State<'_, C>,
     side: &Expr,
 ) -> Result<Guarantees<C::Reference, C::Type>, C::Error> {
     let side = syntax::unnest(side);
@@ -2418,8 +2356,8 @@ fn ordering_labels(
 }
 
 /// Restricts `expression`'s subject by `restriction`, against its values.
-fn apply<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn apply<C: Context>(
+    state: &mut State<'_, C>,
     expression: &Expr,
     evaluation: &Evaluation<C::Type>,
     restriction: &Restriction,
@@ -2532,14 +2470,12 @@ fn apply_side<H: Clone + Ord + Debug>(
 
 /// The argument a call counts under the dialect and what it counts of it,
 /// `None` when the call does not count its argument.
-fn length_argument<'e, D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn length_argument<'e, C: Context>(
+    state: &mut State<'_, C>,
     call: &'e Function,
 ) -> Result<Option<(&'e Expr, LengthUnit)>, C::Error> {
     let callees = state.context.callees(call)?;
-    let Some((position, unit)) =
-        state.dialect.counted_length_argument(call, &callees, state.options)
-    else {
+    let Some((position, unit)) = state.dialect.counted_length_argument(call, &callees) else {
         return Ok(None);
     };
     Ok(argument_at(call, position).map(|argument| (syntax::unnest(argument), unit)))
@@ -2556,8 +2492,8 @@ fn argument_at(call: &Function, position: usize) -> Option<&Expr> {
 
 /// Restricts the argument a length-like `side` counts to the lengths that
 /// `side op other` taking `is_true` leaves it.
-fn restrict_counted_argument<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn restrict_counted_argument<C: Context>(
+    state: &mut State<'_, C>,
     side: &Expr,
     family: Family,
     op: CmpOp,
@@ -2617,8 +2553,8 @@ fn length_restriction<C: Context>(
 /// `range` admits, making the argument non-`NULL`. The other values of an
 /// untyped argument keep, and a typed argument other than text, such as
 /// `bytea` or `char(n)`, may count any length.
-fn apply_length<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn apply_length<C: Context>(
+    state: &mut State<'_, C>,
     arg: &Expr,
     range: &Interval<PgNumeric>,
 ) -> Result<(), C::Error> {
@@ -2641,8 +2577,8 @@ fn apply_length<D: EvalDialect, C: Context>(
 /// the escape is constant too and equality under the subject's collation is
 /// identity, which a nondeterministic or padding collation is not. Over a
 /// pattern and escape never `NULL`, only a `NULL` subject answers `NULL`.
-fn pattern_input<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+fn pattern_input<C: Context>(
+    state: &mut State<'_, C>,
     subject: &Expr,
     pattern: &Expr,
     escape: Option<&Expr>,
@@ -2675,7 +2611,7 @@ fn pattern_input<D: EvalDialect, C: Context>(
     let lengths = if glob {
         crate::pattern_lengths::glob_lengths(pattern)
     } else {
-        state.dialect.like_lengths(pattern, escape, state.options)
+        state.dialect.like_lengths(pattern, escape)
     };
     let Some(lengths) = lengths else {
         return Ok(());
@@ -2782,7 +2718,6 @@ mod tests {
     use super::*;
     use crate::{
         Builtin, Guarantees, NullResult, Outcomes, Rows, TextRules, Type, Values,
-        postgres::PostgreSqlOptions,
         test_context::{ColumnContext, parse, strict_callee},
     };
 
@@ -2844,15 +2779,8 @@ mod tests {
         outcomes: Outcomes,
     ) -> Guarantees<String> {
         let mut context = context;
-        implied(
-            expression,
-            outcomes,
-            &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
-            &mut context,
-            &Guarantees::new(),
-        )
-        .expect("the context resolves")
+        implied(expression, outcomes, &PostgreSqlDialect {}, &mut context, &Guarantees::new())
+            .expect("the context resolves")
     }
 
     fn column<'a>(guarantees: &'a Guarantees<String>, name: &str) -> &'a Evaluation {
@@ -3144,7 +3072,6 @@ mod tests {
                     &parse(condition),
                     outcomes,
                     &sqlparser::dialect::SQLiteDialect {},
-                    &(),
                     &mut context,
                     &Guarantees::new(),
                 )
@@ -3169,7 +3096,6 @@ mod tests {
                 &expression,
                 outcomes,
                 &PostgreSqlDialect {},
-                &PostgreSqlOptions::default(),
                 &mut context,
                 &Guarantees::new(),
             )
@@ -3181,7 +3107,6 @@ mod tests {
                     &expression,
                     outcomes,
                     &sqlparser::dialect::SQLiteDialect {},
-                    &(),
                     &mut context,
                     &Guarantees::new(),
                 )
@@ -4150,14 +4075,13 @@ mod tests {
     /// A dialect that counts the characters of any call's first argument.
     struct CountsAnyArgument;
 
-    impl EvalDialect for CountsAnyArgument {
-        type Options = ();
+    impl crate::ContextFreeDialect for CountsAnyArgument {}
 
-        fn counted_length_argument<H>(
+    impl<C: Context> EvalDialect<C> for CountsAnyArgument {
+        fn counted_length_argument(
             &self,
             _call: &Function,
-            _callees: &[crate::Callee<H>],
-            _options: &Self::Options,
+            _callees: &[crate::Callee<C::Type>],
         ) -> Option<(usize, LengthUnit)> {
             Some((0, LengthUnit::Characters))
         }
@@ -4175,7 +4099,6 @@ mod tests {
             expression,
             outcomes,
             &sqlparser::dialect::GenericDialect {},
-            &(),
             &mut context,
             &Guarantees::new(),
         )
@@ -4190,27 +4113,8 @@ mod tests {
         outcomes: Outcomes,
     ) -> Guarantees<String> {
         let mut context = context;
-        implied(expression, outcomes, &CountsAnyArgument {}, &(), &mut context, &Guarantees::new())
+        implied(expression, outcomes, &CountsAnyArgument {}, &mut context, &Guarantees::new())
             .expect("the context resolves")
-    }
-
-    /// The guarantees `expression` takes `outcomes` under with
-    /// `transform_null_equals` on.
-    fn implied_null_equals(
-        context: ColumnContext,
-        expression: &Expr,
-        outcomes: Outcomes,
-    ) -> Guarantees<String> {
-        let mut context = context;
-        implied(
-            expression,
-            outcomes,
-            &PostgreSqlDialect {},
-            &PostgreSqlOptions { transform_null_equals: true },
-            &mut context,
-            &Guarantees::new(),
-        )
-        .expect("the context resolves")
     }
 
     /// The guarantees `sql` takes `outcomes` under over `x` and a query
@@ -4760,29 +4664,14 @@ mod tests {
     }
 
     #[test]
-    fn a_null_equality_reads_as_an_is_null_under_transform_null_equals() {
-        // `x = NULL` is `NULL` everywhere in default PostgreSQL, so `TRUE`
-        // admits nothing.
-        let expression = parse("x = NULL");
+    fn a_null_equality_admits_no_true_row() {
+        // `x = NULL` is `NULL` whatever `x` holds, so `TRUE` admits nothing.
         let guarantees = implied_with(
             ColumnContext::new().with_column("x", unknown_column(None)),
-            &expression,
+            &parse("x = NULL"),
             Outcomes::TRUE,
         );
         assert!(guarantees.is_impossible());
-        // Under `transform_null_equals` the form reads as `x IS NULL`.
-        let guarantees = implied_null_equals(
-            ColumnContext::new().with_column("x", unknown_column(None)),
-            &expression,
-            Outcomes::TRUE,
-        );
-        assert!(column(&guarantees, "x").is_always_null());
-        let guarantees = implied_null_equals(
-            ColumnContext::new().with_column("x", unknown_column(None)),
-            &expression,
-            Outcomes::FALSE,
-        );
-        assert!(!column(&guarantees, "x").may_be_null());
     }
 
     #[test]
@@ -6996,7 +6885,6 @@ mod tests {
             &parse("x::text"),
             Outcomes::TRUE,
             &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
             &mut context,
             &Guarantees::new(),
         )
@@ -7065,7 +6953,6 @@ mod tests {
                     &expression,
                     Outcomes::NOT_FALSE,
                     &PostgreSqlDialect {},
-                    &PostgreSqlOptions::default(),
                     &mut context,
                     &Guarantees::new(),
                 );
@@ -7248,7 +7135,6 @@ mod tests {
             &parse("mystery(x) IS NULL"),
             Outcomes::TRUE,
             &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
             &mut CatalogColumn,
             &Guarantees::new(),
         )
@@ -7262,7 +7148,6 @@ mod tests {
             &parse("x::text"),
             Outcomes::NULL,
             &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
             &mut CatalogColumn,
             &Guarantees::new(),
         )
@@ -7276,7 +7161,6 @@ mod tests {
             &parse("x::text"),
             Outcomes::TRUE,
             &sqlparser::dialect::GenericDialect,
-            &(),
             &mut CatalogColumn,
             &Guarantees::new(),
         )
@@ -7290,7 +7174,6 @@ mod tests {
             &parse("x::text = 'a'"),
             Outcomes::TRUE,
             &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
             &mut CatalogColumn,
             &Guarantees::new(),
         )
@@ -7380,13 +7263,13 @@ mod tests {
     }
 
     /// The guarantees `expression` takes `outcomes` under `dialect`.
-    fn implied_under<D: EvalDialect<Options = ()>>(
-        dialect: &D,
+    fn implied_under(
+        dialect: &dyn EvalDialect<ColumnContext>,
         context: ColumnContext,
         expression: &str,
     ) -> Guarantees<String> {
         let mut context = context;
-        implied(&parse(expression), Outcomes::TRUE, dialect, &(), &mut context, &Guarantees::new())
+        implied(&parse(expression), Outcomes::TRUE, dialect, &mut context, &Guarantees::new())
             .expect("the context resolves")
     }
 
@@ -7550,7 +7433,6 @@ mod tests {
                 &parse(condition),
                 outcomes,
                 &PostgreSqlDialect {},
-                &PostgreSqlOptions::default(),
                 &mut context,
                 &Guarantees::new(),
             )
@@ -7595,8 +7477,8 @@ mod tests {
 
     /// The guarantees `expression`, parsed by SQLite, takes when true under
     /// `dialect`.
-    fn implied_sqlite_syntax<D: EvalDialect<Options = ()>>(
-        dialect: &D,
+    fn implied_sqlite_syntax(
+        dialect: &dyn EvalDialect<ColumnContext>,
         expression: &str,
     ) -> Guarantees<String> {
         let mut context = text_x();
@@ -7604,7 +7486,6 @@ mod tests {
             &parse_sqlite(expression),
             Outcomes::TRUE,
             dialect,
-            &(),
             &mut context,
             &Guarantees::new(),
         )
@@ -7640,7 +7521,6 @@ mod tests {
             crate::evaluate(
                 &parse(call),
                 &sqlparser::dialect::SQLiteDialect {},
-                &(),
                 &mut context,
                 &Guarantees::new(),
             )
@@ -7678,7 +7558,6 @@ mod tests {
             let evaluation = crate::evaluate(
                 &parse_sqlite(expression),
                 &sqlparser::dialect::SQLiteDialect {},
-                &(),
                 &mut context,
                 &Guarantees::new(),
             )
@@ -7704,7 +7583,6 @@ mod tests {
                     &parse_sqlite(condition),
                     Outcomes::NOT_FALSE,
                     &sqlparser::dialect::SQLiteDialect {},
-                    &(),
                     &mut context,
                     &Guarantees::new(),
                 )
@@ -7713,7 +7591,6 @@ mod tests {
                     &parse(condition),
                     Outcomes::NOT_FALSE,
                     &PostgreSqlDialect {},
-                    &PostgreSqlOptions::default(),
                     &mut context,
                     &Guarantees::new(),
                 )
@@ -7745,7 +7622,6 @@ mod tests {
                 &parse_sqlite(condition),
                 Outcomes::NOT_FALSE,
                 &sqlparser::dialect::SQLiteDialect {},
-                &(),
                 &mut context,
                 &Guarantees::new(),
             )
@@ -7760,7 +7636,6 @@ mod tests {
         let evaluation = crate::evaluate(
             &parse_sqlite("x IS 'a'"),
             &sqlparser::dialect::SQLiteDialect {},
-            &(),
             &mut context,
             &Guarantees::new(),
         )
@@ -7820,7 +7695,6 @@ mod tests {
                 &parse("x = y"),
                 Outcomes::TRUE,
                 &PostgreSqlDialect {},
-                &PostgreSqlOptions::default(),
                 &mut context,
                 &prior,
             )
@@ -7848,7 +7722,6 @@ mod tests {
             },
             outcomes,
             &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
             &mut context,
             &Guarantees::new(),
         )
@@ -7922,7 +7795,6 @@ mod tests {
                     Ok(None)
                 },
                 &PostgreSqlDialect {},
-                &PostgreSqlOptions::default(),
                 &mut context,
                 &Guarantees::new(),
             )

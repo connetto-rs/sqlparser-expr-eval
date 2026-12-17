@@ -18,14 +18,8 @@ use common::{Ctx, builtin_callee, column, parse};
 
 /// Reads `sql` under the conservative generic dialect, with no settings.
 fn read(mut context: Ctx, sql: &str) -> Evaluation<String> {
-    evaluate(
-        &parse(sql),
-        &sqlparser::dialect::GenericDialect,
-        &(),
-        &mut context,
-        &Guarantees::new(),
-    )
-    .expect("the context resolves")
+    evaluate(&parse(sql), &sqlparser::dialect::GenericDialect, &mut context, &Guarantees::new())
+        .expect("the context resolves")
 }
 
 /// A context with a nullable integer `x`.
@@ -40,7 +34,6 @@ fn imply(mut context: Ctx, sql: &str, outcomes: Outcomes) -> Guarantees<String, 
         &parse(sql),
         outcomes,
         &sqlparser::dialect::GenericDialect,
-        &(),
         &mut context,
         &Guarantees::new(),
     )
@@ -327,7 +320,6 @@ fn a_form_the_reading_models_no_further_still_types_as_boolean() {
         let evaluation = evaluate(
             &parse_mysql(sql),
             &sqlparser::dialect::MySqlDialect {},
-            &(),
             &mut context(),
             &Guarantees::new(),
         )

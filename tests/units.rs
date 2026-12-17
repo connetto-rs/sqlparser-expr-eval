@@ -10,8 +10,7 @@ use sqlparser::{
 use sqlparser_expr_eval::{
     ArrayCoercions, Builtin, CallCoercions, CallResolution, Callee, Coercion, Context, EvalDialect,
     Measure, MembershipCoercions, MembershipElement, OperatorCoercions, OperatorDescription,
-    PostgreSqlOptions, RangeCoercions, Resolved, Type, UnitAlgebra, UnitFact, UnitRefusal, Units,
-    infer_units,
+    RangeCoercions, Resolved, Type, UnitAlgebra, UnitFact, UnitRefusal, Units, infer_units,
     sql_values::postgres::{BuiltinType, IntervalTypmod},
 };
 
@@ -859,9 +858,8 @@ fn refusal_text(refusal: &UnitRefusal<'_, Unit, String>) -> String {
     }
 }
 
-fn check_rows<D: Dialect + EvalDialect>(
+fn check_rows<D: Dialect + EvalDialect<Lab>>(
     dialect: &D,
-    options: &D::Options,
     postgres: bool,
     rows: &[Row],
     catalog: bool,
@@ -870,7 +868,7 @@ fn check_rows<D: Dialect + EvalDialect>(
         let expression = parse(dialect, row.sql);
         let mut context = Lab::new(catalog);
         let inference =
-            infer_units(&expression, dialect, options, &mut context).expect("the context resolves");
+            infer_units(&expression, dialect, &mut context).expect("the context resolves");
         let sql = row.sql;
         assert_eq!(
             format!("{:?}", inference.fact(&expression)),
@@ -889,17 +887,17 @@ fn check_rows<D: Dialect + EvalDialect>(
 
 #[test]
 fn rows_read_under_postgres() {
-    check_rows(&PostgreSqlDialect {}, &PostgreSqlOptions::default(), true, ROWS, false);
+    check_rows(&PostgreSqlDialect {}, true, ROWS, false);
 }
 
 #[test]
 fn rows_read_under_sqlite() {
-    check_rows(&SQLiteDialect {}, &(), false, ROWS, false);
+    check_rows(&SQLiteDialect {}, false, ROWS, false);
 }
 
 #[test]
 fn catalog_rows_read_under_postgres() {
-    check_rows(&PostgreSqlDialect {}, &PostgreSqlOptions::default(), true, CATALOG_ROWS, true);
+    check_rows(&PostgreSqlDialect {}, true, CATALOG_ROWS, true);
 }
 
 #[test]
@@ -907,8 +905,7 @@ fn every_numeric_node_has_a_fact() {
     let dialect = PostgreSqlDialect {};
     let expression = common::parse("(wet_mass - dry_mass) / wet_mass > 0.15");
     let mut context = Lab::new(false);
-    let inference = infer_units(&expression, &dialect, &PostgreSqlOptions::default(), &mut context)
-        .expect("the context resolves");
+    let inference = infer_units(&expression, &dialect, &mut context).expect("the context resolves");
     let Expr::BinaryOp { left: ratio, right: threshold, .. } = &expression else {
         panic!("a comparison");
     };
@@ -965,8 +962,7 @@ fn a_call_converts_no_unit_unless_the_context_says_so() {
     let dialect = PostgreSqlDialect {};
     let expression = parse(&dialect, "ucum_convert(tissue_mass, 'g', 'kg')");
     let mut context = Unconverting(Lab::new(false));
-    let inference = infer_units(&expression, &dialect, &PostgreSqlOptions::default(), &mut context)
-        .expect("the context resolves");
+    let inference = infer_units(&expression, &dialect, &mut context).expect("the context resolves");
     assert_eq!(inference.fact(&expression), Some(&UnitFact::Unknown));
     assert_eq!(inference.refusals().len(), 0, "no refusal");
 }

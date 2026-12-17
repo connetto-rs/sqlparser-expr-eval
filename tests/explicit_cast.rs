@@ -11,8 +11,8 @@ use sqlparser::{
 };
 use sqlparser_expr_eval::{
     Callee, CalleeKind, CastDescription, CastFunctionArity, CastResolution, Coercion, CoercionStep,
-    Context, Evaluation, Guarantees, NullInput, NullResult, PostgreSqlOptions, Raises, Resolved,
-    Type, Volatility, evaluate, sqlstate::pg,
+    Context, Evaluation, Guarantees, NullInput, NullResult, Raises, Resolved, Type, Volatility,
+    evaluate, sqlstate::pg,
 };
 
 #[derive(Clone, Copy)]
@@ -211,21 +211,14 @@ fn read(text: &str, mode: Mode) -> Evaluation<u32> {
         .parse_expr()
         .expect("expression parses");
     let mut context = Catalog(mode, false);
-    let evaluation = evaluate(
-        &expression,
-        &dialect,
-        &PostgreSqlOptions::default(),
-        &mut context,
-        &Guarantees::new(),
-    )
-    .expect("infallible catalog");
+    let evaluation = evaluate(&expression, &dialect, &mut context, &Guarantees::new())
+        .expect("infallible catalog");
     if matches!(mode, Mode::Length) {
         assert!(context.1);
     }
     let facts = sqlparser_expr_eval::evaluate_with_facts(
         &expression,
         &dialect,
-        &PostgreSqlOptions::default(),
         &mut context,
         &Guarantees::new(),
         sqlparser_expr_eval::EvaluationSettings::default(),

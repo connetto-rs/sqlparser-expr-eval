@@ -10,8 +10,8 @@ use sqlparser::{
 use sqlparser_expr_eval::{
     Callee, CalleeKind, CastDescription, CastFunctionArity, Coercion, CoercionStep, CommonType,
     CommonTypeKind, Context, Evaluation, EvaluationSettings, Guarantees, NullInput, NullResult,
-    OperatorCoercions, OperatorDescription, Outcomes, PostgreSqlOptions, Raises, Resolved, Type,
-    Volatility, evaluate, evaluate_with_facts, implied,
+    OperatorCoercions, OperatorDescription, Outcomes, Raises, Resolved, Type, Volatility, evaluate,
+    evaluate_with_facts, implied,
     sql_values::postgres::{BuiltinType, PgValue},
 };
 
@@ -194,14 +194,8 @@ fn simple_case_uses_arm_plans_and_preserves_operand_plans() {
         let expression = common::parse(sql);
         let mut context = Catalog::new(&expression);
         context.comparison = Some(operator);
-        let value = evaluate(
-            &expression,
-            &PostgreSqlDialect {},
-            &PostgreSqlOptions::default(),
-            &mut context,
-            &Guarantees::new(),
-        )
-        .expect("catalog resolves");
+        let value = evaluate(&expression, &PostgreSqlDialect {}, &mut context, &Guarantees::new())
+            .expect("catalog resolves");
         assert_eq!(value.constant(), Some(&PgValue::Integer(expected)), "{sql}");
         assert_eq!(context.arms[0], 0);
         if sql.contains("WHEN 0") {
@@ -215,14 +209,8 @@ fn missing_case_comparison_is_unknown() {
     let expression = common::parse("CASE 2 WHEN 1 + 1 THEN 7 ELSE 9 END");
     let mut context = Catalog::new(&expression);
     context.comparison = None;
-    let value = evaluate(
-        &expression,
-        &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
-        &mut context,
-        &Guarantees::new(),
-    )
-    .expect("catalog resolves");
+    let value = evaluate(&expression, &PostgreSqlDialect {}, &mut context, &Guarantees::new())
+        .expect("catalog resolves");
     assert!(value.constant().is_none());
 }
 
@@ -235,20 +223,13 @@ fn root_cast_function_is_applied_once_and_blocks_narrowing() {
         steps: vec![CoercionStep::Function(1)],
     });
     let guarantees = Guarantees::new();
-    let expected = evaluate(
-        &expression,
-        &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
-        &mut context,
-        &guarantees,
-    )
-    .expect("catalog resolves");
+    let expected = evaluate(&expression, &PostgreSqlDialect {}, &mut context, &guarantees)
+        .expect("catalog resolves");
     assert!(!expected.may_be_false());
     assert_eq!(context.root_lookups, 1);
     let facts = evaluate_with_facts(
         &expression,
         &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
         &mut context,
         &guarantees,
         EvaluationSettings::default(),
@@ -257,15 +238,9 @@ fn root_cast_function_is_applied_once_and_blocks_narrowing() {
     assert_eq!(facts.evaluation(), &expected);
     assert_eq!(facts.get(&expression).expect("root facts").base(), &expected);
     assert_eq!(context.root_lookups, 2);
-    let narrowed = implied(
-        &expression,
-        Outcomes::NOT_FALSE,
-        &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
-        &mut context,
-        &guarantees,
-    )
-    .expect("catalog resolves");
+    let narrowed =
+        implied(&expression, Outcomes::NOT_FALSE, &PostgreSqlDialect {}, &mut context, &guarantees)
+            .expect("catalog resolves");
     assert!(narrowed.reference(&"x".to_owned()).is_none());
     assert_eq!(context.root_lookups, 3);
 }
@@ -282,7 +257,6 @@ fn root_relabel_preserves_null_inference() {
         &expression,
         Outcomes::NULL,
         &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
         &mut context,
         &Guarantees::new(),
     )
@@ -306,33 +280,20 @@ fn no_root_conversion_preserves_builtin_inference() {
         ),
     );
     let guarantees = Guarantees::new();
-    let expected = evaluate(
-        &expression,
-        &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
-        &mut context,
-        &guarantees,
-    )
-    .expect("context resolves");
+    let expected = evaluate(&expression, &PostgreSqlDialect {}, &mut context, &guarantees)
+        .expect("context resolves");
     let facts = evaluate_with_facts(
         &expression,
         &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
         &mut context,
         &guarantees,
         EvaluationSettings::default(),
     )
     .expect("context resolves");
     assert_eq!(facts.evaluation(), &expected);
-    let narrowed = implied(
-        &expression,
-        Outcomes::NOT_FALSE,
-        &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
-        &mut context,
-        &guarantees,
-    )
-    .expect("context resolves");
+    let narrowed =
+        implied(&expression, Outcomes::NOT_FALSE, &PostgreSqlDialect {}, &mut context, &guarantees)
+            .expect("context resolves");
     assert_eq!(
         narrowed.reference(&"s".to_owned()).expect("reference narrowed").constant(),
         Some(&PgValue::Text("x".to_owned())),

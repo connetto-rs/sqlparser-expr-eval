@@ -5,7 +5,7 @@ use sqlparser::{
     dialect::{Dialect, GenericDialect, PostgreSqlDialect, SQLiteDialect},
     parser::Parser,
 };
-use sqlparser_expr_eval::{ClockReading, DateTimeText, EvalDialect};
+use sqlparser_expr_eval::{ClockReading, ContextFreeDialect, DateTimeText};
 
 /// Parses one expression.
 fn expression(dialect: &dyn Dialect, text: &str) -> Expr {

@@ -9,8 +9,8 @@ use sqlparser::{
 };
 use sqlparser_expr_eval::{
     Callee, CalleeKind, CastDescription, CastFunctionArity, CastResolution, Coercion, CoercionStep,
-    Context, Evaluation, Guarantees, NullInput, NullResult, PostgreSqlOptions, Raises, Resolved,
-    Type, Values, Volatility, coerce, evaluate,
+    Context, Evaluation, Guarantees, NullInput, NullResult, Raises, Resolved, Type, Values,
+    Volatility, coerce, evaluate,
 };
 
 #[derive(Default)]
@@ -282,8 +282,7 @@ fn array_conversion_preserves_nulls_and_propagates_unresolved_elements() {
 fn read(text: &str, catalog: &mut Catalog) -> Evaluation<u32> {
     let dialect = PostgreSqlDialect {};
     let expression = Parser::new(&dialect).try_with_sql(text).unwrap().parse_expr().unwrap();
-    evaluate(&expression, &dialect, &PostgreSqlOptions::default(), catalog, &Guarantees::new())
-        .unwrap()
+    evaluate(&expression, &dialect, catalog, &Guarantees::new()).unwrap()
 }
 
 #[test]
@@ -355,7 +354,6 @@ fn try_cast_is_not_an_identity_fact() {
     let facts = sqlparser_expr_eval::evaluate_with_facts(
         &expression,
         &dialect,
-        &PostgreSqlOptions::default(),
         &mut Catalog::default(),
         &Guarantees::new(),
         sqlparser_expr_eval::EvaluationSettings::default(),

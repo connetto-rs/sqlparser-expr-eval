@@ -172,23 +172,16 @@ pub fn parse_statement_in(dialect: &dyn Dialect, statement: &str) -> Expr {
     expr.clone()
 }
 
-/// Reads `sql` under PostgreSQL with no settings.
+/// Reads `sql` under PostgreSQL.
 pub fn read(mut context: ColumnContext, sql: &str) -> Evaluation {
-    let options = crate::postgres::PostgreSqlOptions::default();
-    crate::forward::evaluate(
-        &parse(sql),
-        &PostgreSqlDialect {},
-        &options,
-        &mut context,
-        &Guarantees::new(),
-    )
-    .expect("the context resolves")
+    crate::forward::evaluate(&parse(sql), &PostgreSqlDialect {}, &mut context, &Guarantees::new())
+        .expect("the context resolves")
 }
 
-/// Reads `sql` under the conservative generic dialect, with no settings.
+/// Reads `sql` under the conservative generic dialect.
 pub fn read_default(mut context: ColumnContext, sql: &str) -> Evaluation {
     let dialect = sqlparser::dialect::GenericDialect {};
-    crate::forward::evaluate(&parse(sql), &dialect, &(), &mut context, &Guarantees::new())
+    crate::forward::evaluate(&parse(sql), &dialect, &mut context, &Guarantees::new())
         .expect("the context resolves")
 }
 
@@ -276,7 +269,6 @@ mod tests {
         let evaluation = crate::forward::evaluate(
             &Expr::CompoundIdentifier(vec![sqlparser::ast::Ident::new("x")]),
             &sqlparser::dialect::GenericDialect,
-            &(),
             &mut context,
             &Guarantees::new(),
         )
@@ -298,7 +290,6 @@ mod tests {
                 sqlparser::ast::Ident::new("x"),
             ]),
             &sqlparser::dialect::GenericDialect,
-            &(),
             &mut ColumnContext::new(),
             &Guarantees::new(),
         )
@@ -331,7 +322,6 @@ mod tests {
         let evaluation = crate::forward::evaluate(
             &call,
             &sqlparser::dialect::GenericDialect,
-            &(),
             &mut ColumnContext::new(),
             &Guarantees::new(),
         )

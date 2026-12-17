@@ -6,7 +6,7 @@ use sqlparser::ast::{BinaryOperator, Expr};
 use sqlstate::pg;
 
 use super::{State, fold, forward, functions, resolved};
-use crate::{Context, EvalDialect, Evaluation, Outcomes, Raises, Type, support};
+use crate::{Context, Evaluation, Outcomes, Raises, Type, support};
 
 /// The field readings of a row comparison combined under `AND` or `OR`.
 struct Chain {
@@ -41,8 +41,8 @@ impl Chain {
 
 /// `(left, ...) op (right, ...)` for `op` `=` or `<>`, each field pair
 /// compared by `op`, under `AND` for `=` and `OR` for `<>`.
-pub(super) fn comparison<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn comparison<C: Context>(
+    state: &mut State<'_, C>,
     left: &[&Expr],
     op: &BinaryOperator,
     right: &[&Expr],
@@ -62,8 +62,8 @@ pub(super) fn comparison<D: EvalDialect, C: Context>(
 
 /// [`comparison`] through the operator and the conversions the catalog
 /// resolves for each field pair of `occurrence`.
-pub(super) fn resolved<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn resolved<C: Context>(
+    state: &mut State<'_, C>,
     occurrence: &Expr,
     left: &[&Expr],
     op: &BinaryOperator,
@@ -98,8 +98,8 @@ pub(super) fn resolved<D: EvalDialect, C: Context>(
 
 /// `(left, ...) IS [NOT] DISTINCT FROM (right, ...)`, each field pair read
 /// `IS DISTINCT FROM` under `OR`, which `IS NOT DISTINCT FROM` negates.
-pub(super) fn distinct<D: EvalDialect, C: Context>(
-    state: &mut State<'_, D, C>,
+pub(super) fn distinct<C: Context>(
+    state: &mut State<'_, C>,
     left: &[&Expr],
     right: &[&Expr],
     negated: bool,

@@ -305,9 +305,8 @@ pub(crate) enum Narrowing {
     Operator(BinaryOperator),
 }
 
-pub(crate) fn narrowing<D: crate::EvalDialect, C: crate::Context>(
-    dialect: &D,
-    options: &D::Options,
+pub(crate) fn narrowing<C: crate::Context>(
+    dialect: &dyn crate::ContextFreeDialect,
     context: &mut C,
     expression: &sqlparser::ast::Expr,
 ) -> Result<Narrowing, C::Error> {
@@ -320,7 +319,7 @@ pub(crate) fn narrowing<D: crate::EvalDialect, C: crate::Context>(
             if !matches!(op, BinaryOperator::And | BinaryOperator::Or) =>
         {
             if let Some((fields, other)) =
-                crate::support::row_equality_operands(dialect, options, left, op, right)
+                crate::support::row_equality_operands(dialect, left, op, right)
             {
                 if fields.len() == other.len() {
                     row_operator(context, expression, op, fields.len())?
@@ -783,9 +782,8 @@ pub(crate) mod tests {
 
     /// Checks whether a predicate can narrow its inputs.
     fn safe(context: &mut Catalog, text: &str) -> bool {
-        let options = crate::PostgreSqlOptions::default();
         !matches!(
-            narrowing(&PostgreSqlDialect {}, &options, context, &parse(text)).expect("catalog"),
+            narrowing(&PostgreSqlDialect {}, context, &parse(text)).expect("catalog"),
             Narrowing::Unsupported
         )
     }

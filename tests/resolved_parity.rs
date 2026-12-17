@@ -15,8 +15,8 @@ use sqlparser::{
 use sqlparser_expr_eval::{
     Builtin, CallArgument, CallCoercions, CallResolution, Callee, CalleeKind, Coercion,
     CoercionStep, Context, Evaluation, Guarantees, MembershipCoercions, MembershipElement,
-    NullInput, NullResult, OperatorCoercions, OperatorDescription, PostgreSqlOptions, Raises,
-    RangeCoercions, Resolved, TextRules, Type, Volatility, evaluate,
+    NullInput, NullResult, OperatorCoercions, OperatorDescription, Raises, RangeCoercions,
+    Resolved, TextRules, Type, Volatility, evaluate,
 };
 
 struct Catalog(bool, BTreeSet<usize>, [String; 3]);
@@ -290,18 +290,11 @@ fn read_spelled(spelling: &dyn Dialect, text: &str, catalog: bool) -> Evaluation
     });
     let mut context =
         Catalog(catalog, occurrences, ["project".into(), "note".into(), "folder".into()]);
-    let evaluation = evaluate(
-        &expression,
-        &dialect,
-        &PostgreSqlOptions::default(),
-        &mut context,
-        &Guarantees::new(),
-    )
-    .expect("infallible catalog");
+    let evaluation = evaluate(&expression, &dialect, &mut context, &Guarantees::new())
+        .expect("infallible catalog");
     let facts = sqlparser_expr_eval::evaluate_with_facts(
         &expression,
         &dialect,
-        &PostgreSqlOptions::default(),
         &mut context,
         &Guarantees::new(),
         sqlparser_expr_eval::EvaluationSettings::default(),
@@ -435,7 +428,6 @@ fn current_user_compares_under_its_c_collation() {
 #[test]
 fn borrowed_comparisons_share_forward_and_backward_rules() {
     let dialect = PostgreSqlDialect {};
-    let options = PostgreSqlOptions::default();
     for text in ["a = 1", "a = c", "a / 0 = c", "a <> c", "a < c", "c = NULL"] {
         let expression = Parser::new(&dialect)
             .try_with_sql(text)
@@ -453,8 +445,8 @@ fn borrowed_comparisons_share_forward_and_backward_rules() {
         let mut context = Catalog(true, occurrences, Default::default());
         let plan = OperatorCoercions { operator: op.clone(), left: None, right: None };
         let guarantees = Guarantees::new();
-        let expected = evaluate(&expression, &dialect, &options, &mut context, &guarantees)
-            .expect("infallible catalog");
+        let expected =
+            evaluate(&expression, &dialect, &mut context, &guarantees).expect("infallible catalog");
         for outcomes in [
             sqlparser_expr_eval::Outcomes::TRUE,
             sqlparser_expr_eval::Outcomes::FALSE,
@@ -466,7 +458,6 @@ fn borrowed_comparisons_share_forward_and_backward_rules() {
                 &expression,
                 outcomes,
                 &dialect,
-                &options,
                 &mut context,
                 &guarantees,
             )
@@ -477,7 +468,6 @@ fn borrowed_comparisons_share_forward_and_backward_rules() {
                 Some(&plan),
                 outcomes,
                 &dialect,
-                &options,
                 &mut context,
                 &guarantees,
             )
@@ -485,9 +475,8 @@ fn borrowed_comparisons_share_forward_and_backward_rules() {
             assert_eq!(actual.is_impossible(), expected.is_impossible(), "{text} {outcomes:?}");
             for operand in [left.as_ref(), right.as_ref()] {
                 assert_eq!(
-                    evaluate(operand, &dialect, &options, &mut context, &actual)
-                        .expect("infallible catalog"),
-                    evaluate(operand, &dialect, &options, &mut context, &expected)
+                    evaluate(operand, &dialect, &mut context, &actual).expect("infallible catalog"),
+                    evaluate(operand, &dialect, &mut context, &expected)
                         .expect("infallible catalog"),
                     "{text} {outcomes:?}",
                 );
@@ -498,7 +487,6 @@ fn borrowed_comparisons_share_forward_and_backward_rules() {
                     right,
                     Some(&plan),
                     &dialect,
-                    &options,
                     &mut context,
                     &actual,
                 )
@@ -508,7 +496,6 @@ fn borrowed_comparisons_share_forward_and_backward_rules() {
                     right,
                     Some(&plan),
                     &dialect,
-                    &options,
                     &mut context,
                     &expected,
                 )
@@ -523,7 +510,6 @@ fn borrowed_comparisons_share_forward_and_backward_rules() {
                 right,
                 Some(&plan),
                 &dialect,
-                &options,
                 &mut context,
                 &guarantees,
             )
@@ -550,7 +536,6 @@ fn borrowed_comparison_without_plan_respects_catalog_boundary() {
             right,
             None,
             &dialect,
-            &PostgreSqlOptions::default(),
             &mut context,
             &guarantees,
         )
@@ -566,7 +551,6 @@ fn borrowed_comparison_without_plan_respects_catalog_boundary() {
             None,
             sqlparser_expr_eval::Outcomes::FALSE,
             &dialect,
-            &PostgreSqlOptions::default(),
             &mut context,
             &guarantees,
         )
@@ -587,7 +571,6 @@ fn type_name_call_uses_catalog_coercion_or_exact_function() {
         let evaluation = evaluate(
             &expression,
             &dialect,
-            &PostgreSqlOptions::default(),
             &mut Catalog(true, BTreeSet::new(), Default::default()),
             &Guarantees::new(),
         )
