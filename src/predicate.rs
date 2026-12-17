@@ -24,8 +24,8 @@ use sqlparser::{
 use sqlparser_walk::{Walk, WalkMut, walk, walk_expressions, walk_expressions_mut, walk_mut};
 
 use crate::{
-    Callee, Context, Evaluation, PostgreSqlOptions, Resolved, forward::evaluate,
-    guarantees::Guarantees, syntax::unnest,
+    Callee, Context, Evaluation, Resolved, forward::evaluate, guarantees::Guarantees,
+    syntax::unnest,
 };
 
 /// What a name a filter writes like a column's stands for.
@@ -1321,13 +1321,8 @@ fn keeps_value(cast: &Expr, operand: &Expr) -> bool {
 
 /// What `expression` folds to with no reference or call resolved.
 fn folded(expression: &Expr) -> Evaluation {
-    let Ok(folded) = evaluate(
-        expression,
-        &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
-        &mut Unresolved,
-        &Guarantees::new(),
-    );
+    let Ok(folded) =
+        evaluate(expression, &PostgreSqlDialect {}, &mut Unresolved, &Guarantees::new());
     folded
 }
 
