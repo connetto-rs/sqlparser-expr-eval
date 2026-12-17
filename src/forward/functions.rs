@@ -1550,15 +1550,18 @@ pub(super) fn case<C: Context>(
     conditions: &[CaseWhen],
     else_result: Option<&Expr>,
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    // PostgreSQL reads an untyped operand as `text` before any comparison.
+    // PostgreSQL reads an untyped operand as `text` before any comparison,
+    // and compares a placeholder carrying its collation implicitly.
     let operand_evaluation = match operand {
         Some(operand) => {
             let evaluation = forward(state, operand)?;
-            Some(if evaluation.is_untyped() {
+            let evaluation = if evaluation.is_untyped() {
                 coerce_to(evaluation, Some(&Type::Builtin(BuiltinType::Text)), state.context)
             } else {
                 evaluation
-            })
+            };
+            let collation = evaluation.collation().implicit();
+            Some(evaluation.with_collation(collation))
         }
         None => None,
     };

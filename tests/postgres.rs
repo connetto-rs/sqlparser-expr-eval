@@ -2825,6 +2825,51 @@ fn two_explicit_collations_meeting_always_raise() {
     assert!(!row.always_raises());
 }
 
+/// PostgreSQL 18.7 compares a simple `CASE` operand with each `WHEN` value
+/// under the operand's collation carried implicitly, and the operand meets
+/// no result.
+#[test]
+fn a_simple_case_operand_meets_no_other_collation() {
+    for sql in [
+        r#"CASE 'a' COLLATE "C" WHEN 'b' COLLATE "POSIX" THEN 1 ELSE 0 END"#,
+        r#"CASE 'a' COLLATE "C" WHEN 'b' COLLATE "POSIX" THEN 'x' COLLATE "POSIX" ELSE 'y' END"#,
+        r#"CASE 'a' WHEN 'b' COLLATE "C" THEN 1 WHEN 'c' COLLATE "POSIX" THEN 2 END"#,
+        r#"(CASE 'a' COLLATE "C" WHEN 'b' THEN 'x' END) || 'y' COLLATE "POSIX""#,
+    ] {
+        assert!(!read(conflicting_texts(), sql).may_raise(), "{sql}");
+    }
+    let result = read(
+        conflicting_texts(),
+        r#"(CASE 'a' WHEN 'b' THEN 'x' COLLATE "C" END) || 'y' COLLATE "POSIX""#,
+    );
+    assert_eq!(result.raises(), Raises::Only(pg::COLLATION_MISMATCH));
+    assert!(result.always_raises());
+}
+
+/// PostgreSQL 18.7 casts text to a collatable type under the operand's
+/// collation, explicit or implicit, and a type without one drops it.
+#[test]
+fn a_cast_to_text_keeps_the_collation_of_its_operand() {
+    for sql in [
+        r#"CAST('a' COLLATE "C" AS text) || 'b' COLLATE "POSIX""#,
+        r#"('a' COLLATE "C")::varchar || 'b' COLLATE "POSIX""#,
+        r#"(('a' COLLATE "C")::text)::varchar(3) || 'b' COLLATE "POSIX""#,
+        r#"CAST(NULL COLLATE "C" AS text) || 'b' COLLATE "POSIX""#,
+    ] {
+        let evaluation = read(conflicting_texts(), sql);
+        assert!(evaluation.always_raises(), "{sql}");
+        assert_eq!(evaluation.raises(), Raises::Only(pg::COLLATION_MISMATCH), "{sql}");
+    }
+    for sql in [
+        r#"CAST('a' COLLATE "C" AS text) COLLATE "POSIX" || 'b' COLLATE "POSIX""#,
+        r#"CAST(CAST('1' COLLATE "C" AS integer) AS text) || 'b' COLLATE "POSIX""#,
+    ] {
+        assert!(!read(conflicting_texts(), sql).may_raise(), "{sql}");
+    }
+    let implicit = read(conflicting_texts(), "CAST(icu AS text) < bytes");
+    assert_eq!(implicit.raises(), Raises::Only(pg::INDETERMINATE_COLLATION));
+}
+
 /// PostgreSQL 18.7 reads a subquery's output under an implicit collation, so
 /// `(SELECT 'a' COLLATE "C") || 'b' COLLATE "POSIX"` is `'ab'`.
 #[test]

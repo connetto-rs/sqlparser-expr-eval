@@ -153,11 +153,11 @@ pub(super) fn comparison<C: Context>(
         // compares, and it refuses two different explicit ones outright.
         PairRule::ConflictingCollations => {
             let conflict = if left.collation().explicit && right.collation().explicit {
-                pg::COLLATION_MISMATCH
+                ComparisonError::CollationMismatch
             } else {
-                ComparisonError::IndeterminateCollation.sqlstate()
+                ComparisonError::IndeterminateCollation
             };
-            Comparison::new(RowKinds::NONE, raises | Raises::Only(conflict))
+            Comparison::new(RowKinds::NONE, raises | Raises::Only(conflict.sqlstate()))
         }
         // An unmodelled type may have the operator, with any outcome.
         PairRule::Open { raises: true } => {
