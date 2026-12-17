@@ -362,6 +362,13 @@ fn row_conditions<C: Columns>(columns: &C, clause: &Expr, context: &[&Expr]) -> 
         .collect()
 }
 
+/// Whether casting `label` to `data_type` writes a string literal as a
+/// label of an enum type.
+fn is_enum_label<C: Columns>(columns: &C, label: &Expr, data_type: &DataType) -> bool {
+    matches!(label, Expr::Value(value) if string_value(&value.value).is_some())
+        && columns.is_enum(data_type)
+}
+
 /// `expression` with each string literal cast to an enum type and compared
 /// with a column or parameter, or tested in a row against a subquery,
 /// written as the bare literal. The comparison resolves only where the
@@ -374,8 +381,7 @@ fn untyped_labels<C: Columns>(mut expression: Expr, columns: &C) -> Expr {
             cast = inner;
         }
         if let Expr::Cast { expr, data_type, format: None, .. } = cast
-            && matches!(expr.as_ref(), Expr::Value(value) if string_value(&value.value).is_some())
-            && columns.is_enum(data_type)
+            && is_enum_label(columns, expr, data_type)
         {
             let label = mem::replace(expr.as_mut(), Expr::Value(Value::Null.into()));
             *operand = label;
@@ -1479,7 +1485,8 @@ impl<E> Columns for Flattened<'_, E> {
 /// Whether `row`, tested against a set by a clause, holds the values each
 /// of `operands` asks of a condition's row, a column matching a column the
 /// condition tests, a value matching it as written, and a column `context`
-/// fixes to a literal matching that literal either way.
+/// fixes to a literal matching that literal either way, each read through
+/// the casts that keep its value.
 fn row_meets<C: Columns>(
     columns: &C,
     row: &[Expr],
@@ -1492,34 +1499,51 @@ fn row_meets<C: Columns>(
                 if is_column(value) {
                     columns.tests(value, tested)
                 } else {
-                    literal(value).is_some_and(|fixed| {
-                        pinned(context, |column| columns.tests(column, tested), fixed)
-                    })
+                    pinnable(columns, value)
+                        .is_some_and(|fixed| pinned(columns, context, tested, fixed))
                 }
             }
             Operand::Value(stated) => {
                 unnest(value) == unnest(stated)
                     || is_column(value)
                         && columns.tested(value).is_some_and(|tested| {
-                            literal(stated).is_some_and(|fixed| {
-                                pinned(context, |column| columns.tests(column, &tested), fixed)
-                            })
+                            pinnable(columns, stated)
+                                .is_some_and(|fixed| pinned(columns, context, &tested, fixed))
                         })
             }
         }
     })
 }
 
-/// Whether a conjunct of `context` fixes a column `tested` accepts to the
-/// literal `fixed` with `=`, written on either side, alone or as a field of
-/// a row value.
-fn pinned(context: &[&Expr], tested: impl Fn(&Expr) -> bool, fixed: &Value) -> bool {
+/// Whether a conjunct of `context` fixes a column `columns` reads as
+/// `tested` to the literal `fixed` with `=`, written on either side, alone
+/// or as a field of a row value, its value read as [`pinnable`] reads it.
+fn pinned<C: Columns>(columns: &C, context: &[&Expr], tested: &C::Tested, fixed: &Expr) -> bool {
     context
         .iter()
         .copied()
         .flat_map(equated)
         .flat_map(|(left, right)| [(left, right), (right, left)])
-        .any(|(column, value)| is_column(column) && tested(column) && literal(value) == Some(fixed))
+        .any(|(column, value)| {
+            is_column(column)
+                && columns.tests(column, tested)
+                && pinnable(columns, value) == Some(fixed)
+        })
+}
+
+/// The literal `expression` stands for through [`through_kept_casts`] and
+/// through a cast of a string literal to an enum type, so `'a'::text` and
+/// `'a'::mood` read as `'a'` and `'abc'::varchar(1)` reads as no literal.
+fn pinnable<'e, C: Columns>(columns: &C, expression: &'e Expr) -> Option<&'e Expr> {
+    let literal = match through_kept_casts(expression) {
+        Expr::Cast { expr: label, data_type, format: None, .. }
+            if is_enum_label(columns, label, data_type) =>
+        {
+            label
+        }
+        literal => literal,
+    };
+    matches!(literal, Expr::Value(_) | Expr::TypedString(_)).then_some(literal)
 }
 
 /// Whether every value `narrower` yields is one `wider` yields, whatever
