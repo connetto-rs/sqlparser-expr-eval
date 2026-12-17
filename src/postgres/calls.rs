@@ -486,6 +486,7 @@ pub(crate) fn extremum<C: Context>(
         return Evaluation::null(ty).with_raises(raises);
     }
     let collation = Evaluation::derived_collation(non_null.iter().copied(), context)
+        .rules
         .unwrap_or(TextRules::DEFAULT);
     let evaluation = Evaluation::impossible(ty).with_collation(collation);
     // The extremum requires constants with a modelled order.

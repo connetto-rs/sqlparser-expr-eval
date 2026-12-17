@@ -200,6 +200,60 @@ fn tuple_membership_uses_neighboring_equalities() {
 }
 
 #[test]
+fn a_neighboring_equality_fixes_the_value_its_casts_yield() {
+    for (condition, clause, expected) in [
+        (
+            "(id, 'note') IN (SELECT * FROM allowed())",
+            "(id, kind) IN (SELECT * FROM allowed()) AND kind = 'note'::varchar(3)",
+            false,
+        ),
+        (
+            "(id, 'note') IN (SELECT * FROM allowed())",
+            "(id, kind) IN (SELECT * FROM allowed()) AND kind = VARCHAR(3) 'note'",
+            false,
+        ),
+        (
+            "(id, 'note'::varchar(3)) IN (SELECT * FROM allowed())",
+            "(id, kind) IN (SELECT * FROM allowed()) AND kind = 'note'",
+            false,
+        ),
+        (
+            "(id, kind) IN (SELECT * FROM allowed())",
+            "(id, 'note'::varchar(3)) IN (SELECT * FROM allowed()) AND kind = 'note'",
+            false,
+        ),
+        (
+            "(id, 'note') IN (SELECT * FROM allowed())",
+            "(id, kind) IN (SELECT * FROM allowed()) AND kind = ('note')",
+            true,
+        ),
+        (
+            "(id, 'note') IN (SELECT * FROM allowed())",
+            "(id, kind) IN (SELECT * FROM allowed()) AND kind = 'note'::text",
+            true,
+        ),
+        (
+            "(id, 'note'::text) IN (SELECT * FROM allowed())",
+            "(id, kind) IN (SELECT * FROM allowed()) AND kind = 'note'",
+            true,
+        ),
+        (
+            "(id, 'note') IN (SELECT * FROM allowed())",
+            "(id, kind) IN (SELECT * FROM allowed()) AND kind = 'note'::kind",
+            true,
+        ),
+    ] {
+        let names = Names::default();
+        let target = expression(condition);
+        assert_eq!(
+            clause_implies(&names, &expression(clause), &Condition::new(&names, &target), &[]),
+            Ok(expected),
+            "{condition} / {clause}"
+        );
+    }
+}
+
+#[test]
 fn membership_reads_equivalent_row_sources() {
     for source in [
         "id IN (SELECT allowed())",
