@@ -124,6 +124,7 @@ pub(super) fn evaluate_comparison_within<C: Context>(
         facts: None,
         volatility: crate::Volatility::Immutable,
         last_volatility: crate::Volatility::Immutable,
+        parsing: crate::raises::Parsing::default(),
     };
     let left_value = forward(&mut state, left)?;
     let right_value = forward(&mut state, right)?;
@@ -184,6 +185,7 @@ pub fn evaluate_with_facts<'expression, C: Context>(
         facts: Some(&mut facts),
         volatility: crate::Volatility::Immutable,
         last_volatility: crate::Volatility::Immutable,
+        parsing: crate::raises::Parsing::default(),
     };
     let mut evaluation = forward(&mut state, expression)?;
     if let Some(conversion) = state.context.root_conversion(expression)? {
@@ -218,6 +220,7 @@ pub(super) fn pushed_cast_volatility<C: Context>(
         facts: Some(&mut facts),
         volatility: crate::Volatility::Immutable,
         last_volatility: crate::Volatility::Immutable,
+        parsing: crate::raises::Parsing::default(),
     };
     Ok(arrays::pushed_cast(&mut state, occurrence, operand, data_type)?.map(|_| state.volatility))
 }
@@ -242,6 +245,7 @@ pub(super) fn evaluate_within<C: Context>(
         facts: None,
         volatility: crate::Volatility::Immutable,
         last_volatility: crate::Volatility::Immutable,
+        parsing: crate::raises::Parsing::default(),
     };
     forward(&mut state, expression)
 }
@@ -260,12 +264,29 @@ pub(super) struct State<'a, C: Context> {
     facts: Option<&'a mut facts::Collector<C::Type, C::Cast>>,
     volatility: crate::Volatility,
     last_volatility: crate::Volatility,
+    /// What PostgreSQL may raise while it parses the node being read.
+    parsing: crate::raises::Parsing,
 }
 
 impl<C: Context> State<'_, C> {
     /// The collation `operands` derive, clashing only where the dialect
-    /// refuses two different explicit collations.
+    /// refuses two different explicit collations, a clash recorded for the
+    /// node being read.
     pub(super) fn derived_collation<'o>(
+        &mut self,
+        operands: impl IntoIterator<Item = &'o Evaluation<C::Type>>,
+    ) -> crate::scalar::Derived
+    where
+        C::Type: 'o,
+    {
+        let derived = self.row_collation(operands);
+        self.parsing |= derived.mismatch.parsing();
+        derived
+    }
+
+    /// The collation `operands` derive where they need not meet, as the
+    /// fields of a row, so that no clash is recorded.
+    pub(super) fn row_collation<'o>(
         &self,
         operands: impl IntoIterator<Item = &'o Evaluation<C::Type>>,
     ) -> crate::scalar::Derived
@@ -274,6 +295,25 @@ impl<C: Context> State<'_, C> {
     {
         let derived = Evaluation::derived_collation(operands, self.context);
         if self.dialect.refuses_collation_mismatch() { derived } else { derived.admitted() }
+    }
+
+    /// Records what PostgreSQL may raise while it parses the node being
+    /// read.
+    pub(super) fn parse(&mut self, parsing: crate::raises::Parsing) {
+        self.parsing |= parsing;
+    }
+
+    /// `term` read by a pass of its own under `guarantees`, what it raises
+    /// while PostgreSQL parses it recorded for the node being read.
+    pub(super) fn within(
+        &mut self,
+        term: &Expr,
+        guarantees: &Guarantees<C::Reference, C::Type>,
+    ) -> Result<Evaluation<C::Type>, C::Error> {
+        let evaluation =
+            evaluate_within(term, self.dialect, self.context, guarantees, self.budget, self.cache)?;
+        self.parsing |= evaluation.parsing();
+        Ok(evaluation)
     }
 }
 
@@ -286,7 +326,9 @@ fn forward<C: Context>(
     let original = expression;
     let expression = syntax::unnest(expression);
     if !state.cache.enabled() && state.facts.is_none() {
-        return forward_read(state, expression).map(|(evaluation, _)| evaluation);
+        let (evaluation, _) = forward_read(state, expression)?;
+        state.parsing |= evaluation.parsing();
+        return Ok(evaluation);
     }
     let inherited_volatility =
         core::mem::replace(&mut state.volatility, crate::Volatility::Immutable);
@@ -295,6 +337,7 @@ fn forward<C: Context>(
     } else {
         forward_read(state, expression)?
     };
+    state.parsing |= evaluation.parsing();
     state.last_volatility = state.volatility;
     state.volatility = inherited_volatility.max(state.volatility);
     if recorded && let Some(facts) = state.facts.as_mut() {
@@ -385,7 +428,19 @@ fn read_reference<C: Context>(
     Ok((evaluation, true))
 }
 
+/// The reading of a node that is no reference, carrying what PostgreSQL may
+/// raise while it parses the node and every node beneath it.
 fn read_expression<C: Context>(
+    state: &mut State<'_, C>,
+    expression: &Expr,
+) -> Result<(Evaluation<C::Type>, bool), C::Error> {
+    let inherited = core::mem::take(&mut state.parsing);
+    let (evaluation, recorded) = read_node(state, expression)?;
+    let parsing = core::mem::replace(&mut state.parsing, inherited);
+    Ok((evaluation.with_parsing(parsing), recorded))
+}
+
+fn read_node<C: Context>(
     state: &mut State<'_, C>,
     expression: &Expr,
 ) -> Result<(Evaluation<C::Type>, bool), C::Error> {
@@ -1636,6 +1691,7 @@ mod tests {
             facts: None,
             volatility: crate::Volatility::Immutable,
             last_volatility: crate::Volatility::Immutable,
+            parsing: crate::raises::Parsing::default(),
         };
         let limited = super::forward(&mut state, &expression).expect("context resolves");
         assert_eq!(limited.constant(), None);

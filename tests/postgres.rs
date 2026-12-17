@@ -2798,18 +2798,14 @@ fn two_explicit_collations_meeting_always_raise() {
         r#"'a' LIKE 'b' COLLATE "C" ESCAPE '#' COLLATE "POSIX""#,
         r#"'a' IN ('b' COLLATE "C", 'c' COLLATE "POSIX")"#,
         r#"'a' = ANY(ARRAY['b' COLLATE "C", 'c' COLLATE "POSIX"])"#,
+        r#"coalesce('a' COLLATE "C", 'b' COLLATE "POSIX")"#,
+        r#"greatest('a' COLLATE "C", 'b' COLLATE "POSIX")"#,
+        r#"'a' COLLATE "C" ~ 'b' COLLATE "POSIX""#,
+        r#"(1 / 0)::text COLLATE "C" || 'b' COLLATE "POSIX""#,
     ] {
         let evaluation = read(conflicting_texts(), sql);
         assert!(evaluation.always_raises(), "{sql}");
         assert_eq!(evaluation.raises(), Raises::Only(pg::COLLATION_MISMATCH), "{sql}");
-    }
-    // These read text under two collations as raising errors of any SQLSTATE.
-    for sql in [
-        r#"coalesce('a' COLLATE "C", 'b' COLLATE "POSIX")"#,
-        r#"greatest('a' COLLATE "C", 'b' COLLATE "POSIX")"#,
-        r#"'a' COLLATE "C" ~ 'b' COLLATE "POSIX""#,
-    ] {
-        assert!(read(conflicting_texts(), sql).always_raises(), "{sql}");
     }
     // A comparison's result carries no collation, and an `IN` compares a
     // member that reads a column by itself.
@@ -2923,6 +2919,26 @@ fn a_deciding_constant_folds_the_chain_before_it_runs() {
     assert!(!read(context(), "true OR 1 / 0 = 1").may_raise());
     // A term that reads a column is not folded, whatever it evaluates to.
     assert!(read(conflicting_texts(), "icu < bytes OR plain = plain").may_raise());
+}
+
+/// PostgreSQL 18.7 raises what it raises while it parses a term, whichever
+/// term decides the chain.
+#[test]
+fn a_deciding_constant_keeps_what_parsing_raises() {
+    for sql in [
+        r#"false AND ('a' COLLATE "C" = 'b' COLLATE "POSIX")"#,
+        r#"true OR ('a' COLLATE "C" = 'b' COLLATE "POSIX")"#,
+        r#"('a' COLLATE "C" = 'b' COLLATE "POSIX") AND false"#,
+        r#"plain = 'a' AND false AND ('a' COLLATE "C" || 'b' COLLATE "POSIX") = 'ab'"#,
+        r#"plain = 'a' OR ('a' COLLATE "C" = 'b' COLLATE "POSIX")"#,
+    ] {
+        let evaluation = read(conflicting_texts(), sql);
+        assert!(evaluation.always_raises(), "{sql}");
+        assert_eq!(evaluation.raises(), Raises::Only(pg::COLLATION_MISMATCH), "{sql}");
+    }
+    let unidentified = read(conflicting_texts(), r#"false AND ('a' COLLATE "nope" = 'b')"#);
+    assert_eq!(unidentified.outcomes(), Outcomes::FALSE);
+    assert_eq!(unidentified.raises(), Raises::Only(pg::UNDEFINED_OBJECT));
 }
 
 /// A catalog function the context declares to raise wherever it runs, such

@@ -178,7 +178,7 @@ impl Compared {
 
 /// The comparison of two already-evaluated operands under the dialect.
 pub(super) fn comparison_evals<C: Context>(
-    state: &State<'_, C>,
+    state: &mut State<'_, C>,
     left: Evaluation<C::Type>,
     op: &BinaryOperator,
     right: Evaluation<C::Type>,
@@ -982,17 +982,8 @@ pub(super) fn and_or<C: Context>(
                 if single.intersection(outcomes).is_empty() {
                     continue;
                 }
-                let evaluation = support::as_condition(
-                    super::evaluate_within(
-                        term,
-                        state.dialect,
-                        state.context,
-                        guarantee,
-                        state.budget,
-                        state.cache,
-                    )?,
-                    state.context,
-                );
+                let evaluation =
+                    support::as_condition(state.within(term, guarantee)?, state.context);
                 let evaluation_outcomes = evaluation.outcomes();
                 deciding |=
                     if and { evaluation_outcomes.falsity } else { evaluation_outcomes.truth };
@@ -1006,17 +997,8 @@ pub(super) fn and_or<C: Context>(
             }
             outcomes = next_outcomes;
         } else {
-            let evaluation = support::as_condition(
-                super::evaluate_within(
-                    term,
-                    state.dialect,
-                    state.context,
-                    state.guarantees,
-                    state.budget,
-                    state.cache,
-                )?,
-                state.context,
-            );
+            let guarantees = state.guarantees;
+            let evaluation = support::as_condition(state.within(term, guarantees)?, state.context);
             let evaluation_outcomes = evaluation.outcomes();
             deciding |= if and { evaluation_outcomes.falsity } else { evaluation_outcomes.truth };
             outcomes = combine(outcomes, evaluation_outcomes);
@@ -1290,6 +1272,13 @@ pub(super) fn folded_chain<C: Context>(
     let Some(deciding) = deciding else {
         return Ok(None);
     };
+    // The planner never runs a term it skips, but PostgreSQL parses it.
+    let guarantees = state.guarantees;
+    for (term, visited) in &flat {
+        if !visited {
+            state.within(term, guarantees)?;
+        }
+    }
     if state.facts.is_some() {
         for (term, visited) in &flat {
             if !visited {
@@ -1536,7 +1525,7 @@ fn left_deep<C: Context>(
             raises &= raises_through((&acc, left_planned), (&right, right_planned));
             planned = Some(left_planned.joined(right_planned));
         }
-        let combine = |left: Evaluation<C::Type>, right: Evaluation<C::Type>| {
+        let mut combine = |left: Evaluation<C::Type>, right: Evaluation<C::Type>| {
             match class {
                 Class::Additive | Class::Multiplicative => {
                     arithmetic_combine(state, left, o, right)

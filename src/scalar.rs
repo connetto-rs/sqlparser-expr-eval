@@ -196,6 +196,16 @@ impl CollationMismatch {
             Self::Possible | Self::Certain => Raises::Only(pg::COLLATION_MISMATCH),
         }
     }
+
+    /// What PostgreSQL raises for the mismatch while it parses the
+    /// expression.
+    #[must_use]
+    pub(crate) const fn parsing(self) -> crate::raises::Parsing {
+        match self {
+            Self::Never | Self::Possible => crate::raises::Parsing::may(self.raises()),
+            Self::Certain => crate::raises::Parsing::refusing(self.raises()),
+        }
+    }
 }
 
 /// Which collation a text value carries.

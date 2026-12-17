@@ -98,6 +98,42 @@ impl BitOrAssign for Raises {
     }
 }
 
+/// What PostgreSQL may raise while it parses an expression, before the
+/// planner folds any of it or a row runs, so that no fold skips it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub(crate) struct Parsing {
+    /// The errors it may raise.
+    pub(crate) raises: Raises,
+    /// Whether it raises one of them whatever the rows.
+    pub(crate) refused: bool,
+}
+
+impl Parsing {
+    /// Parsing that may raise `raises`.
+    pub(crate) const fn may(raises: Raises) -> Self {
+        Self { raises, refused: false }
+    }
+
+    /// Parsing that always raises one of `raises`.
+    pub(crate) const fn refusing(raises: Raises) -> Self {
+        Self { raises, refused: true }
+    }
+}
+
+impl BitOr for Parsing {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        Self { raises: self.raises | other.raises, refused: self.refused || other.refused }
+    }
+}
+
+impl BitOrAssign for Parsing {
+    fn bitor_assign(&mut self, other: Self) {
+        *self = *self | other;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use sqlstate::pg;
