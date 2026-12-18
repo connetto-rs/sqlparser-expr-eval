@@ -58,6 +58,15 @@ fn postgres_clock_readings() {
 }
 
 #[test]
+fn national_literal_clock_unit() {
+    let dialect = PostgreSqlDialect {};
+    assert_eq!(
+        dialect.clock_reading(&expression(&dialect, "date_trunc(N'day ', now())")),
+        ClockReading::Day
+    );
+}
+
+#[test]
 fn sqlite_clock_readings() {
     use ClockReading::{Day, Moving, Unread};
     for (text, expected) in [

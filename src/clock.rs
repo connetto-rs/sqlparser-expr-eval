@@ -134,8 +134,8 @@ pub(crate) fn text_literal(mut expression: &Expr) -> Option<&str> {
     match value {
         Value::SingleQuotedString(text)
         | Value::EscapedStringLiteral(text)
-        | Value::UnicodeStringLiteral(text)
-        | Value::NationalStringLiteral(text) => Some(text),
+        | Value::UnicodeStringLiteral(text) => Some(text),
+        Value::NationalStringLiteral(text) => Some(text.trim_end_matches(' ')),
         Value::DollarQuotedString(quoted) => Some(&quoted.value),
         _ => None,
     }

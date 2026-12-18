@@ -2006,13 +2006,12 @@ fn stored_name(expression: &Expr) -> Option<Cow<'_, str>> {
     Some(normalize_identifier(&name.value, name.quote_style.is_some()))
 }
 
-/// The text of a string literal, in any quoting PostgreSQL accepts.
+/// The text of an untyped string literal.
 fn string_value(value: &Value) -> Option<&str> {
     match value {
         Value::SingleQuotedString(text)
         | Value::EscapedStringLiteral(text)
-        | Value::UnicodeStringLiteral(text)
-        | Value::NationalStringLiteral(text) => Some(text),
+        | Value::UnicodeStringLiteral(text) => Some(text),
         Value::DollarQuotedString(quoted) => Some(&quoted.value),
         _ => None,
     }

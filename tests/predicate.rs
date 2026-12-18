@@ -477,6 +477,12 @@ fn enum_labels_cast_to_their_type_compare_as_the_bare_label() {
 }
 
 #[test]
+fn national_literal_enum_cast_is_required() {
+    assert_eq!(implies("kind = N'note'::kind", "kind = N'note'"), Ok(false));
+    assert_eq!(implies("kind = N'note'", "kind = N'note'::kind"), Ok(false));
+}
+
+#[test]
 fn a_limit_keeps_existence_when_its_count_folds_positive_or_null() {
     for (limit, expected) in [
         ("", true),
