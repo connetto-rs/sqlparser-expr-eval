@@ -252,13 +252,6 @@ impl PreparedComparison {
         if left.is_untyped() || right.is_untyped() {
             return None;
         }
-        let holds = Holds::of(operator);
-        let differing = || {
-            Differing::of(
-                TextRules::resolved(left_collation, right_collation).unwrap_or(TextRules::UNKNOWN),
-                holds,
-            )
-        };
         let rule = match PairRule::of(&left, &operator.binary(), &right, context) {
             PairRule::Refused => return None,
             PairRule::ConflictingCollations => {
@@ -275,9 +268,11 @@ impl PreparedComparison {
             }
             PairRule::Float8 => Rule::Float8,
             PairRule::TimeInterval => Rule::Intervals,
-            PairRule::Bpchar => Rule::Bpchar(differing()),
-            PairRule::BpcharText | PairRule::Category(Category::Text(..)) => {
-                Rule::Text(differing())
+            PairRule::Bpchar(_) => {
+                return Some(Self::for_text(operator, left_collation, right_collation, true));
+            }
+            PairRule::BpcharText(_) | PairRule::Category(Category::Text(..)) => {
+                return Some(Self::for_text(operator, left_collation, right_collation, false));
             }
             PairRule::Category(Category::Enum(labels)) => Rule::Labels(labels.to_vec()),
             // Text elements order under their collation, which decides only
@@ -299,7 +294,24 @@ impl PreparedComparison {
                 }
             }
         };
-        Some(Self { operator, holds, rule })
+        Some(Self { operator, holds: Holds::of(operator), rule })
+    }
+
+    /// Builds a resolved text comparison, trimming both sides when
+    /// `blank_padded`.
+    pub(super) fn for_text(
+        operator: ComparisonOperator,
+        left_collation: TextRules,
+        right_collation: TextRules,
+        blank_padded: bool,
+    ) -> Self {
+        let holds = Holds::of(operator);
+        let differing = Differing::of(
+            TextRules::resolved(left_collation, right_collation).unwrap_or(TextRules::UNKNOWN),
+            holds,
+        );
+        let rule = if blank_padded { Rule::Bpchar(differing) } else { Rule::Text(differing) };
+        Self { operator, holds, rule }
     }
 
     /// What PostgreSQL answers for `left` against `right`, `None` standing

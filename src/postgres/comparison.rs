@@ -11,8 +11,8 @@ use crate::{
     Context, Raises, Type,
     domain::{Evaluation, Values},
     forward::fold::{
-        Category, Comparison, RowKinds, comparison_category, ordered_truth, ordered_values,
-        pair_analysis, pair_certainties, reinterpret_unknown,
+        Category, Comparison, RowKinds, comparison_category, ordered_values, pair_analysis,
+        pair_certainties, reinterpret_unknown,
     },
     scalar::{self, ScalarType, TextRules, ValueOrder},
 };
@@ -38,10 +38,10 @@ pub(crate) enum PairRule<'catalog> {
     /// Two `char(n)` values, or a `char(n)` and a `varchar` read as one,
     /// compared as text without trailing spaces under the collation the two
     /// sides resolve to.
-    Bpchar,
+    Bpchar(ComparisonOperator),
     /// A `char(n)` and a `text` or a `name`, compared as text once the cast
     /// of the `char(n)` side to `text` drops its trailing spaces.
-    BpcharText,
+    BpcharText(ComparisonOperator),
     /// A `time` and an `interval`, compared as two intervals once the `time`
     /// side is cast to `interval`.
     TimeInterval,
@@ -67,9 +67,12 @@ impl<'catalog> PairRule<'catalog> {
         }
         let modelled =
             !left.scalar(context).is_unmodelled() && !right.scalar(context).is_unmodelled();
-        let valid_op = ordered_truth(op, core::cmp::Ordering::Equal).is_some();
+        let operator = ComparisonOperator::from_binary(op);
+        let valid_op = operator.is_some();
         if !modelled {
-            if valid_op && let Some(rule) = cast_rule(left.ty(), right.ty()) {
+            if let Some(operator) = operator
+                && let Some(rule) = cast_rule(left.ty(), right.ty(), operator)
+            {
                 if TextRules::conflicting(left.collation(), right.collation()) {
                     return Self::ConflictingCollations;
                 }
@@ -177,9 +180,11 @@ pub(super) fn comparison<C: Context>(
         PairRule::Open { raises: false } | PairRule::TimeInterval => {
             Comparison::new(RowKinds::ANY, raises)
         }
-        PairRule::Bpchar | PairRule::BpcharText => {
-            let rows = prepared_rows(&left, op, &right, context).unwrap_or(RowKinds::ANY);
-            Comparison::new(rows, raises)
+        PairRule::Bpchar(operator) => {
+            Comparison::new(prepared_rows(&left, operator, &right, true), raises)
+        }
+        PairRule::BpcharText(operator) => {
+            Comparison::new(prepared_rows(&left, operator, &right, false), raises)
         }
         PairRule::CrossType { raises: converted } => {
             Comparison::new(RowKinds::ANY, raises | converted)
@@ -224,30 +229,24 @@ fn float8_comparison<C: Context>(
     Comparison::new(rows, raises)
 }
 
-fn prepared_rows<C: Context>(
-    left: &Evaluation<C::Type>,
-    operator: &BinaryOperator,
-    right: &Evaluation<C::Type>,
-    context: &C,
-) -> Option<RowKinds> {
+fn prepared_rows<Handle: Clone + Ord + core::fmt::Debug>(
+    left: &Evaluation<Handle>,
+    operator: ComparisonOperator,
+    right: &Evaluation<Handle>,
+    blank_padded: bool,
+) -> RowKinds {
     let (Values::Listed(left_values), Values::Listed(right_values)) =
         (left.values(), right.values())
     else {
-        return None;
+        return RowKinds::ANY;
     };
-    let comparison = PreparedComparison::new(
-        left.ty()?,
-        left.collation(),
-        ComparisonOperator::from_binary(operator)?,
-        right.ty()?,
-        right.collation(),
-        context,
-    )?;
-    Some(pair_certainties(left_values.iter(), &right_values.iter(), |left, right| {
+    let comparison =
+        PreparedComparison::for_text(operator, left.collation(), right.collation(), blank_padded);
+    pair_certainties(left_values.iter(), &right_values.iter(), |left, right| {
         let truth =
             comparison.apply(Some(&PgValueRef::from(*left)), Some(&PgValueRef::from(*right)));
         (truth == Truth::True, truth == Truth::False)
-    }))
+    })
 }
 
 /// The listed values of `side` read as `double precision`, `None` when they
@@ -322,11 +321,12 @@ fn cross_type_raises<H: Clone + Ord + core::fmt::Debug>(
 fn cast_rule<'catalog, H: Clone + Ord + core::fmt::Debug>(
     left: Option<&Type<H>>,
     right: Option<&Type<H>>,
+    operator: ComparisonOperator,
 ) -> Option<PairRule<'catalog>> {
     use BuiltinType as B;
     match (left.and_then(Type::builtin)?, right.and_then(Type::builtin)?) {
         (B::Bpchar(_), B::Bpchar(_) | B::Varchar(_)) | (B::Varchar(_), B::Bpchar(_)) => {
-            Some(PairRule::Bpchar)
+            Some(PairRule::Bpchar(operator))
         }
         (B::Bpchar(_), other) | (other, B::Bpchar(_))
             if matches!(
@@ -340,7 +340,7 @@ fn cast_rule<'catalog, H: Clone + Ord + core::fmt::Debug>(
                     | B::PgMcvList
             ) =>
         {
-            Some(PairRule::BpcharText)
+            Some(PairRule::BpcharText(operator))
         }
         (B::Time(_), B::Interval(_)) | (B::Interval(_), B::Time(_)) => Some(PairRule::TimeInterval),
         _ => None,
