@@ -567,7 +567,7 @@ fn booleans_held<Handle: Clone + Ord + Debug>(
 /// The kinds of answer a left value may give against the right values.
 /// `judge` answers whether a pair certainly satisfies and whether it
 /// certainly fails, which an undecidable pair answers with neither.
-fn pair_certainties<A, B>(
+pub(crate) fn pair_certainties<A, B>(
     lefts: impl Iterator<Item = A>,
     rights: &(impl Iterator<Item = B> + Clone),
     judge: impl Fn(&A, &B) -> (bool, bool),

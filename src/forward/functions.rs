@@ -458,7 +458,7 @@ pub(crate) fn builtin_settles<C: Context>(
             numeric && exact(value) && count(scale)
         }
         (Builtin::Mod, [left, right]) => exact(left) && exact(right),
-        (Builtin::Length | Builtin::OctetLength, [argument]) => text(argument),
+        (Builtin::Length | Builtin::OctetLength, [argument]) => text_argument(argument, context),
         (Builtin::Lower | Builtin::Upper, [argument]) => {
             matches!(argument.scalar(context), ScalarType::Text(rules) if rules.byte_order)
         }
@@ -556,7 +556,12 @@ fn fold_numeric_sqrt<C: Context>(
 /// Whether a `length` argument holds text or a not-yet-typed literal.
 fn text_argument<C: Context>(evaluation: &Evaluation<C::Type>, context: &C) -> bool {
     let scalar = evaluation.scalar(context);
-    scalar.is_text() || scalar == ScalarType::UnknownLiteral
+    scalar.is_text()
+        || scalar == ScalarType::UnknownLiteral
+        || matches!(
+            evaluation.ty().and_then(|ty| ty.base(context).builtin()),
+            Some(BuiltinType::Bpchar(_))
+        )
 }
 
 /// The `length` and `octet_length` folds, counting bytes instead of
@@ -572,6 +577,11 @@ fn fold_length<C: Context>(
         return None;
     }
     let count = single_value(argument).and_then(|value| {
+        if let PgValue::Bpchar(character) = &value {
+            let count =
+                if bytes { character.as_str().len() } else { character.as_text().chars().count() };
+            return u64::try_from(count).ok();
+        }
         if bytes {
             value.as_text().and_then(|text| u64::try_from(text.len()).ok())
         } else {
