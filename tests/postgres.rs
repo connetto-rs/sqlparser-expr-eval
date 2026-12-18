@@ -12,8 +12,8 @@ use sqlparser_expr_eval::{
     NullResult, Order, Outcomes, Planning, QueryEvaluation, Raises, Relation, Rows, Subject,
     TextRules, Type, Values, Volatility, evaluate, implied,
     sql_values::postgres::{
-        BuiltinType, CharLength, IntervalTypmod, PgArray, PgFloat4, PgFloat8, PgNumeric, PgValue,
-        TimePrecision,
+        BuiltinType, CharLength, IntervalTypmod, PgArray, PgFloat4, PgFloat8, PgJsonb, PgNumeric,
+        PgValue, TimePrecision,
     },
     sqlstate::pg,
 };
@@ -458,6 +458,79 @@ fn postgres_builtin_names_resolve_without_a_catalog() {
     for name in ["unknown_function", "ABS", "public.abs", "pg_catalog.abs", "coalesce"] {
         assert_eq!(Builtin::from_postgres_name(name), None, "{name}");
     }
+}
+
+#[test]
+fn national_literal_implicit_text_casts_admit_postgres_answers() {
+    assert!(read(context(), "'a'::\"char\" = N'a '").may_be_true());
+    let expected = PgValue::Jsonb(PgJsonb::parse("{}").expect("json object"));
+    for expression in ["'{\"a\":1}'::jsonb - N'a'", "'{\"a\":1}' - N'a'"] {
+        assert!(read(context(), expression).values().admits(&expected), "{expression}");
+    }
+}
+
+#[test]
+fn national_literal_type() {
+    assert_eq!(read(context(), "N'x'").ty(), Some(&Type::Builtin(BuiltinType::Bpchar(None))));
+}
+
+#[test]
+fn national_literal_comparison() {
+    for expression in ["N'a ' = 'a'", "N'a ' = 'a'::text", "N'a ' = 'a '::varchar"] {
+        let evaluation = read(context(), expression);
+        assert_eq!(evaluation.constant(), Some(&PgValue::Boolean(true)), "{expression}");
+        assert_eq!(evaluation.raises(), Raises::Never, "{expression}");
+    }
+}
+
+#[test]
+fn national_literal_concatenation() {
+    let evaluation = read(context(), "N'a ' || 'b'");
+    assert_eq!(evaluation.constant(), Some(&PgValue::Text("ab".into())));
+    assert_eq!(evaluation.ty(), Some(&Type::Builtin(BuiltinType::Text)));
+    assert_eq!(evaluation.raises(), Raises::Never);
+}
+
+#[test]
+fn national_literal_lengths() {
+    for (expression, builtin, expected) in
+        [("length(N'a ')", Builtin::Length, 1), ("octet_length(N'ab ')", Builtin::OctetLength, 3)]
+    {
+        let name = expression.split('(').next().expect("function name");
+        let context = context()
+            .with_callee(name, builtin_callee(builtin, Type::Builtin(BuiltinType::Integer)));
+        let evaluation = read(context, expression);
+        assert_eq!(evaluation.constant(), Some(&PgValue::Integer(expected)), "{expression}");
+        assert_eq!(evaluation.raises(), Raises::Never, "{expression}");
+    }
+}
+
+#[test]
+fn national_literal_casts() {
+    let date = read(context(), "N'2024-01-01'::date");
+    assert_eq!(date.constant(), read(context(), "DATE '2024-01-01'").constant());
+    assert_eq!(date.ty(), Some(&Type::Builtin(BuiltinType::Date)));
+    assert_eq!(date.raises(), Raises::Never);
+    let varchar = read(context(), "CAST(N'ab' AS varchar(1))");
+    assert_eq!(varchar.constant(), Some(&PgValue::Text("a".into())));
+    assert_eq!(varchar.raises(), Raises::Never);
+    let invalid = read(context(), "N'x'::int");
+    assert!(invalid.always_raises());
+    assert_eq!(invalid.raises(), Raises::Only(pg::INVALID_TEXT_REPRESENTATION));
+}
+
+#[test]
+fn national_literal_arithmetic_refuses() {
+    let evaluation = read(context(), "N'1' + 1");
+    assert!(evaluation.always_raises());
+    assert_eq!(evaluation.raises(), Raises::Only(pg::UNDEFINED_FUNCTION));
+}
+
+#[test]
+fn national_literal_clock_comparison_refuses() {
+    let evaluation = read(context(), "now() = N'2024-01-01'");
+    assert!(evaluation.always_raises());
+    assert_eq!(evaluation.raises(), Raises::Only(pg::UNDEFINED_FUNCTION));
 }
 
 #[test]

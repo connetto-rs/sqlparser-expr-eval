@@ -1,7 +1,7 @@
 //! Literals, typed string literals, and the casts and collations applied
 //! to an expression, forward.
 
-use sql_values::postgres::{BuiltinType, PgValue};
+use sql_values::postgres::{BuiltinType, PgBpchar, PgValue};
 use sqlparser::ast::{CastKind, DataType, Expr, ObjectName, TypedString, Value, ValueWithSpan};
 use sqlstate::pg;
 
@@ -34,10 +34,14 @@ pub(super) fn value<H: Clone + Ord + core::fmt::Debug>(value: &ValueWithSpan) ->
         Value::Boolean(false) => {
             Evaluation::known(PgValue::Boolean(false), Type::Builtin(BuiltinType::Boolean))
         }
-        Value::SingleQuotedString(text)
-        | Value::EscapedStringLiteral(text)
-        | Value::NationalStringLiteral(text) => {
+        Value::SingleQuotedString(text) | Value::EscapedStringLiteral(text) => {
             Evaluation::known(PgValue::Text(text.clone()), Type::Builtin(BuiltinType::Unknown))
+        }
+        Value::NationalStringLiteral(text) => {
+            Evaluation::known(
+                PgValue::Bpchar(PgBpchar::new(text.clone())),
+                Type::Builtin(BuiltinType::Bpchar(None)),
+            )
         }
         Value::DollarQuotedString(dollar) => {
             Evaluation::known(

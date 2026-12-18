@@ -383,6 +383,7 @@ impl<C: Context> EvalDialect<C> for PostgreSqlDialect {
 fn concat_text(value: &PgValue) -> Option<alloc::string::String> {
     match value {
         PgValue::Boolean(flag) => Some(if *flag { "true" } else { "false" }.into()),
+        PgValue::Bpchar(character) => Some(character.as_text().into()),
         _ => value.output().map(|output| format!("{output}")),
     }
 }

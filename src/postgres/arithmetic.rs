@@ -32,6 +32,24 @@ pub(crate) fn arithmetic<C: Context>(
 ) -> Evaluation<C::Type> {
     let raises = left.raises() | right.raises();
     let null = left.may_be_null() || right.may_be_null();
+    let operand_types = (
+        left.ty().and_then(|ty| ty.base(context).builtin()),
+        right.ty().and_then(|ty| ty.base(context).builtin()),
+    );
+    let character_operand = matches!(
+        operand_types,
+        (Some(BuiltinType::Bpchar(_)), Some(_)) | (Some(_), Some(BuiltinType::Bpchar(_)))
+    );
+    let text_subtraction = matches!(
+        (operand_types, op),
+        (
+            (Some(BuiltinType::Jsonb | BuiltinType::Unknown), Some(BuiltinType::Bpchar(_))),
+            BinaryOperator::Minus
+        )
+    );
+    if character_operand && !text_subtraction {
+        return Evaluation::raising(None, Some(pg::UNDEFINED_FUNCTION));
+    }
     if let Some(result) = date_days(left, right, op, null, raises, context) {
         return result;
     }

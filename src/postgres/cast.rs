@@ -103,6 +103,7 @@ pub(super) fn cast<C: Context>(
             // A modifier on an unmodelled type may refuse a value of the type
             // itself, as `geometry(Point)` refuses a polygon.
             if matches!(evaluation.scalar(context), ScalarType::Other | ScalarType::Unknown)
+                && !matches!(evaluation.ty().and_then(Type::builtin), Some(BuiltinType::Bpchar(_)))
                 && states_modifier(data_type)
                 && !source.is_always_null()
             {

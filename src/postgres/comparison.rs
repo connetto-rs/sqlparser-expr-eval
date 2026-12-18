@@ -2,17 +2,17 @@
 
 use alloc::collections::BTreeSet;
 
-use sql_values::postgres::{BuiltinType, PgValue};
+use sql_values::postgres::{BuiltinType, PgValue, PgValueRef};
 use sqlparser::ast::BinaryOperator;
 use sqlstate::pg;
 
-use super::ComparisonError;
+use super::{ComparisonError, ComparisonOperator, PreparedComparison, Truth};
 use crate::{
     Context, Raises, Type,
     domain::{Evaluation, Values},
     forward::fold::{
-        Category, Comparison, RowKinds, comparison_category, ordered_truth, ordered_values,
-        pair_analysis, reinterpret_unknown,
+        Category, Comparison, RowKinds, comparison_category, ordered_values, pair_analysis,
+        pair_certainties, reinterpret_unknown,
     },
     scalar::{self, ScalarType, TextRules, ValueOrder},
 };
@@ -38,10 +38,10 @@ pub(crate) enum PairRule<'catalog> {
     /// Two `char(n)` values, or a `char(n)` and a `varchar` read as one,
     /// compared as text without trailing spaces under the collation the two
     /// sides resolve to.
-    Bpchar,
+    Bpchar(ComparisonOperator),
     /// A `char(n)` and a `text` or a `name`, compared as text once the cast
     /// of the `char(n)` side to `text` drops its trailing spaces.
-    BpcharText,
+    BpcharText(ComparisonOperator),
     /// A `time` and an `interval`, compared as two intervals once the `time`
     /// side is cast to `interval`.
     TimeInterval,
@@ -67,13 +67,27 @@ impl<'catalog> PairRule<'catalog> {
         }
         let modelled =
             !left.scalar(context).is_unmodelled() && !right.scalar(context).is_unmodelled();
-        let valid_op = ordered_truth(op, core::cmp::Ordering::Equal).is_some();
+        let operator = ComparisonOperator::from_binary(op);
+        let valid_op = operator.is_some();
         if !modelled {
-            if valid_op && let Some(rule) = cast_rule(left.ty(), right.ty()) {
+            if let Some(operator) = operator
+                && let Some(rule) = cast_rule(left.ty(), right.ty(), operator)
+            {
                 if TextRules::conflicting(left.collation(), right.collation()) {
                     return Self::ConflictingCollations;
                 }
                 return rule;
+            }
+            if [left, right].iter().any(|side| {
+                matches!(
+                    side.ty().and_then(|ty| ty.base(context).builtin()),
+                    Some(BuiltinType::Bpchar(_))
+                )
+            }) && [left, right]
+                .iter()
+                .all(|side| side.ty().and_then(|ty| ty.base(context).builtin()).is_some())
+            {
+                return Self::Refused;
             }
             if valid_op && let Some(raises) = cross_type_raises(left.ty(), right.ty()) {
                 if TextRules::conflicting(left.collation(), right.collation()) {
@@ -163,10 +177,15 @@ pub(super) fn comparison<C: Context>(
         PairRule::Open { raises: true } => {
             crate::forward::fold::standard_comparison(&left, op, &right, Raises::Any, context)
         }
-        PairRule::Open { raises: false }
-        | PairRule::Bpchar
-        | PairRule::BpcharText
-        | PairRule::TimeInterval => Comparison::new(RowKinds::ANY, raises),
+        PairRule::Open { raises: false } | PairRule::TimeInterval => {
+            Comparison::new(RowKinds::ANY, raises)
+        }
+        PairRule::Bpchar(operator) => {
+            Comparison::new(prepared_rows(&left, operator, &right, true), raises)
+        }
+        PairRule::BpcharText(operator) => {
+            Comparison::new(prepared_rows(&left, operator, &right, false), raises)
+        }
         PairRule::CrossType { raises: converted } => {
             Comparison::new(RowKinds::ANY, raises | converted)
         }
@@ -208,6 +227,26 @@ fn float8_comparison<C: Context>(
         _ => pair_analysis(left, right, &Category::Number, op),
     };
     Comparison::new(rows, raises)
+}
+
+fn prepared_rows<Handle: Clone + Ord + core::fmt::Debug>(
+    left: &Evaluation<Handle>,
+    operator: ComparisonOperator,
+    right: &Evaluation<Handle>,
+    blank_padded: bool,
+) -> RowKinds {
+    let (Values::Listed(left_values), Values::Listed(right_values)) =
+        (left.values(), right.values())
+    else {
+        return RowKinds::ANY;
+    };
+    let comparison =
+        PreparedComparison::for_text(operator, left.collation(), right.collation(), blank_padded);
+    pair_certainties(left_values.iter(), &right_values.iter(), |left, right| {
+        let truth =
+            comparison.apply(Some(&PgValueRef::from(*left)), Some(&PgValueRef::from(*right)));
+        (truth == Truth::True, truth == Truth::False)
+    })
 }
 
 /// The listed values of `side` read as `double precision`, `None` when they
@@ -278,20 +317,30 @@ fn cross_type_raises<H: Clone + Ord + core::fmt::Debug>(
     one_way(left, right).or_else(|| one_way(right, left))
 }
 
-/// The rule for a `char(n)` against a `char(n)`, a `varchar`, a `text` or a
-/// `name`, and for a `time` against an `interval`, `None` for another pair of
-/// types.
+/// Comparisons reached through implicit text or interval casts.
 fn cast_rule<'catalog, H: Clone + Ord + core::fmt::Debug>(
     left: Option<&Type<H>>,
     right: Option<&Type<H>>,
+    operator: ComparisonOperator,
 ) -> Option<PairRule<'catalog>> {
     use BuiltinType as B;
     match (left.and_then(Type::builtin)?, right.and_then(Type::builtin)?) {
         (B::Bpchar(_), B::Bpchar(_) | B::Varchar(_)) | (B::Varchar(_), B::Bpchar(_)) => {
-            Some(PairRule::Bpchar)
+            Some(PairRule::Bpchar(operator))
         }
-        (B::Bpchar(_), B::Text | B::Name) | (B::Text | B::Name, B::Bpchar(_)) => {
-            Some(PairRule::BpcharText)
+        (B::Bpchar(_), other) | (other, B::Bpchar(_))
+            if matches!(
+                other,
+                B::Text
+                    | B::Name
+                    | B::InternalChar
+                    | B::PgNodeTree
+                    | B::PgNdistinct
+                    | B::PgDependencies
+                    | B::PgMcvList
+            ) =>
+        {
+            Some(PairRule::BpcharText(operator))
         }
         (B::Time(_), B::Interval(_)) | (B::Interval(_), B::Time(_)) => Some(PairRule::TimeInterval),
         _ => None,
@@ -1072,7 +1121,7 @@ mod tests {
     }
 
     #[test]
-    fn bpchar_without_collation_rules_stays_undecided() {
+    fn bpchar_equality_under_the_default_collation_is_deterministic() {
         use sql_values::postgres::PgBpchar;
 
         let operand = |input: &str| {
@@ -1082,7 +1131,7 @@ mod tests {
             )
         };
         let result = comparison(operand("a"), &BinaryOperator::Eq, operand("A"));
-        assert!(result.rows.may_be_true());
+        assert!(!result.rows.may_be_true());
         assert!(result.rows.may_be_false());
     }
 
