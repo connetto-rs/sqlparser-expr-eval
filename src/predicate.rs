@@ -638,21 +638,24 @@ pub struct StoredRelation {
 /// `(SELECT auth.uid())`, replaced by the value it projects, and every
 /// comparison with `TRUE` or `FALSE` written as its operand or `NOT` of it,
 /// whichever agrees with it on every row, `NULL` included. A subquery
-/// reading stored tables, which `relation` resolves, reads each under its
-/// resolved name and the alias `"depth.position"`, names their columns
-/// through that alias and the columns of the tested row through `"0"`, so
-/// that two spellings of one subquery rename alike and renaming the result
-/// again yields it unchanged. A subquery yielding every row of a `WITH`
-/// item, whose body `item` resolves its name to, is written as that body,
-/// renamed alike, when no query around it inside `node` declares a `WITH`
-/// of its own and the body reads no column from outside itself and only
-/// stored tables `relation` resolves or calls, which name the same
-/// relations where the subquery stands. `rename` is called on the
-/// references resolving to no relation of a subquery. `None` when `rename`
-/// resolves a reference to nothing, a reference is ambiguous, or a
-/// reference other than a parameter is read inside a subquery that reads
-/// anything but stored tables or may name its output where a column is
-/// expected.
+/// reading stored tables, which `relation` resolves, and calls under an
+/// alias listing their columns reads each under its resolved name and the
+/// alias `"depth.position"`, names their columns through that alias and the
+/// columns of the tested row through `"0"`, so that two spellings of one
+/// subquery rename alike and renaming the result again yields it unchanged.
+/// The arguments of a call see only the relations before it. A bare
+/// reference to no column of a query reading such a call does not resolve,
+/// since the list may name fewer columns than the call returns. A subquery
+/// yielding every row of a `WITH` item, whose body `item` resolves its name
+/// to, is written as that body, renamed alike, when no query around it
+/// inside `node` declares a `WITH` of its own and the body reads no column
+/// from outside itself and only stored tables `relation` resolves or calls,
+/// which name the same relations where the subquery stands. `rename` is
+/// called on the references resolving to no relation of a subquery. `None`
+/// when `rename` resolves a reference to nothing, a reference is ambiguous,
+/// or a reference other than a parameter is read inside a subquery that
+/// reads anything but stored tables and such calls or may name its output
+/// where a column is expected.
 pub fn renamed<'q, N: Walk + WalkMut + Clone>(
     node: &N,
     rename: impl Fn(&Expr) -> Option<Term>,
@@ -709,6 +712,9 @@ struct Scope {
     bound: Option<Vec<Bound>>,
     /// How many of `bound` the walk has met.
     met: usize,
+    /// The position in `bound` of the call whose arguments the walk is in,
+    /// which see only the relations before it.
+    calling: Option<usize>,
     /// Whether the query is a scalar subquery reading nothing, which renames
     /// to the value it projects.
     inlined: bool,
@@ -717,19 +723,24 @@ struct Scope {
     declares_with: bool,
 }
 
-/// A stored table a subquery reads.
+/// A stored table or a call a subquery reads.
 struct Bound {
     /// The alias, or the table's own name without its schema, normalized.
     name: String,
-    relation: StoredRelation,
-    /// The alias the renamed subquery reads the table under.
+    /// The resolved name of the stored table, `None` for a call.
+    stored: Option<ObjectName>,
+    /// The stored names of the table's columns, or those the alias of a
+    /// call lists.
+    columns: Vec<String>,
+    /// The alias the renamed subquery reads the relation under.
     alias: Ident,
 }
 
-/// The stored tables `query`, nested `depth` queries deep, reads in its
-/// `FROM` list, when it reads nothing else, has no `WITH`, names no output
-/// column where PostgreSQL also looks for a column, as `ORDER BY`,
-/// `GROUP BY` and `DISTINCT ON` do, and reads no table under [`KEPT`].
+/// The stored tables and the calls under an alias listing their columns
+/// `query`, nested `depth` queries deep, reads in its `FROM` list, when it
+/// reads nothing else, has no `WITH`, names no output column where
+/// PostgreSQL also looks for a column, as `ORDER BY`, `GROUP BY` and
+/// `DISTINCT ON` do, and reads no relation under [`KEPT`].
 fn bound(
     query: &Query,
     depth: usize,
@@ -752,39 +763,66 @@ fn bound(
     for from in &select.from {
         for factor in iter::once(&from.relation).chain(from.joins.iter().map(|join| &join.relation))
         {
-            let TableFactor::Table {
-                name,
-                alias,
-                args: None,
-                with_hints,
-                version: None,
-                with_ordinality: false,
-                partitions,
-                json_path: None,
-                sample: None,
-                index_directives,
-                ..
-            } = factor
-            else {
-                return None;
+            let (alias, stored) = match factor {
+                TableFactor::Table {
+                    name,
+                    alias,
+                    args,
+                    with_hints,
+                    version: None,
+                    with_ordinality: false,
+                    partitions,
+                    json_path: None,
+                    sample: None,
+                    index_directives,
+                    ..
+                } if with_hints.is_empty()
+                    && partitions.is_empty()
+                    && index_directives.is_empty()
+                    && args.as_ref().is_none_or(|args| args.settings.is_none()) =>
+                {
+                    (alias.as_ref(), args.is_none().then_some(name))
+                }
+                TableFactor::Function { with_ordinality: false, alias, .. } => {
+                    (alias.as_ref(), None)
+                }
+                _ => return None,
             };
-            if !with_hints.is_empty()
-                || !partitions.is_empty()
-                || !index_directives.is_empty()
-                || alias.as_ref().is_some_and(|alias| {
-                    !alias.columns.is_empty()
-                        || (alias.name.quote_style == Some('"') && alias.name.value == KEPT)
-                })
-            {
+            if alias.is_some_and(|alias| {
+                alias.columns.is_empty() == stored.is_none()
+                    || (alias.name.quote_style == Some('"') && alias.name.value == KEPT)
+            }) {
                 return None;
             }
-            let named = match alias {
-                Some(alias) => &alias.name,
-                None => name.0.last()?.as_ident()?,
+            let (named, stored, columns) = match (stored, alias) {
+                (Some(name), _) => {
+                    let StoredRelation { name: stored, columns } = relation(name)?;
+                    let named = match alias {
+                        Some(alias) => &alias.name,
+                        None => name.0.last()?.as_ident()?,
+                    };
+                    (named, Some(stored), columns)
+                }
+                (None, Some(alias)) => {
+                    let columns = alias
+                        .columns
+                        .iter()
+                        .map(|column| {
+                            normalize_identifier(
+                                &column.name.value,
+                                column.name.quote_style.is_some(),
+                            )
+                            .into_owned()
+                        })
+                        .collect();
+                    (&alias.name, None, columns)
+                }
+                (None, None) => return None,
             };
             bound.push(Bound {
                 name: normalize_identifier(&named.value, named.quote_style.is_some()).into_owned(),
-                relation: relation(name)?,
+                stored,
+                columns,
                 alias: Ident::with_quote('"', format!("{depth}.{}", bound.len())),
             });
         }
@@ -811,9 +849,9 @@ struct Resolver<'r, 'q> {
     /// renames to the value it projects.
     inlining: Option<*const Query>,
     resolved: Vec<Expr>,
-    /// The name and alias each table factor renames to, `None` for one left
-    /// as written.
-    relations: Vec<Option<(ObjectName, Ident)>>,
+    /// The stored name and alias each table factor renames to, with no
+    /// stored name for a call, `None` for one left as written.
+    relations: Vec<Option<(Option<ObjectName>, Ident)>>,
     /// The value each call returns, `None` for one left as written.
     inlined: Vec<Option<Expr>>,
     /// The renamed body of the `WITH` item each query yields every row of,
@@ -902,21 +940,25 @@ impl<'r, 'q> Resolver<'r, 'q> {
                     Term::Column(_) => None,
                 };
             };
-            let mut found = bound.iter().filter(|bound| {
+            let visible = &bound[..scope.calling.unwrap_or(bound.len())];
+            let mut found = visible.iter().filter(|bound| {
                 match &qualifier {
                     Some(qualifier) => bound.name == *qualifier,
-                    None => bound.relation.columns.iter().any(|stored| *stored == column),
+                    None => bound.columns.iter().any(|stored| *stored == column),
                 }
             });
             if let Some(bound) = found.next() {
                 return (found.next().is_none()
-                    && bound.relation.columns.iter().any(|stored| *stored == column))
+                    && bound.columns.iter().any(|stored| *stored == column))
                 .then(|| {
                     Expr::CompoundIdentifier(vec![
                         bound.alias.clone(),
                         Ident::with_quote('"', column.into_owned()),
                     ])
                 });
+            }
+            if qualifier.is_none() && visible.iter().any(|bound| bound.stored.is_none()) {
+                return None;
             }
         }
         self.outer(reference)
@@ -964,7 +1006,13 @@ impl Visitor for Resolver<'_, '_> {
         let substituted = self.substituted(query, depth);
         self.substituted.push(substituted);
         let bound = bound(query, depth, self.relation);
-        self.scopes.push(Scope { bound, met: 0, inlined, declares_with: query.with.is_some() });
+        self.scopes.push(Scope {
+            bound,
+            met: 0,
+            calling: None,
+            inlined,
+            declares_with: query.with.is_some(),
+        });
         ControlFlow::Continue(())
     }
 
@@ -982,10 +1030,22 @@ impl Visitor for Resolver<'_, '_> {
         }
         let renamed = self.scopes.last_mut().and_then(|scope| {
             let bound = scope.bound.as_ref()?.get(scope.met)?;
+            if bound.stored.is_none() {
+                scope.calling = Some(scope.met);
+            }
             scope.met += 1;
-            Some((bound.relation.name.clone(), bound.alias.clone()))
+            Some((bound.stored.clone(), bound.alias.clone()))
         });
         self.relations.push(renamed);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_table_factor(&mut self, _factor: &TableFactor) -> ControlFlow<()> {
+        if let Some(scope) = self.scopes.last_mut()
+            && scope.calling.is_some()
+        {
+            scope.calling = None;
+        }
         ControlFlow::Continue(())
     }
 
@@ -1022,7 +1082,7 @@ struct Renamer<E, T, C, S> {
 
 impl<
     E: Iterator<Item = Expr>,
-    T: Iterator<Item = Option<(ObjectName, Ident)>>,
+    T: Iterator<Item = Option<(Option<ObjectName>, Ident)>>,
     C: Iterator<Item = Option<Expr>>,
     S: Iterator<Item = Option<Query>>,
 > VisitorMut for Renamer<E, T, C, S>
@@ -1042,12 +1102,26 @@ impl<
     }
 
     fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<Infallible> {
-        if let Some(Some((stored, renamed))) = self.relations.next()
-            && let TableFactor::Table { name, alias, .. } = factor
+        let Some(Some((stored, renamed))) = self.relations.next() else {
+            return ControlFlow::Continue(());
+        };
+        if let TableFactor::Table { name, alias, .. } = factor
+            && let Some(stored) = stored
         {
             *name = stored;
             *alias =
                 Some(TableAlias { explicit: true, name: renamed, columns: Vec::new(), at: None });
+        } else if let TableFactor::Table { alias: Some(alias), .. }
+        | TableFactor::Function { alias: Some(alias), .. } = factor
+        {
+            alias.explicit = true;
+            alias.name = renamed;
+            for column in &mut alias.columns {
+                let listed =
+                    normalize_identifier(&column.name.value, column.name.quote_style.is_some())
+                        .into_owned();
+                column.name = Ident::with_quote('"', listed);
+            }
         }
         ControlFlow::Continue(())
     }
@@ -1636,7 +1710,9 @@ fn value_members(value: &Expr) -> Option<Cow<'_, Expr>> {
 
 /// The expression yielding the rows of `query`, when the query projects it
 /// alone, selects every column of one call, one column of one call or a row
-/// of several, and filters and limits nothing.
+/// of several, and filters and limits nothing. Every column of one call may
+/// be selected through an alias list naming them, as [`select_members`]
+/// reads it.
 #[must_use]
 pub fn query_members(query: &Query) -> Option<Cow<'_, Expr>> {
     match query.body.as_ref() {
@@ -1649,7 +1725,9 @@ pub fn query_members(query: &Query) -> Option<Cow<'_, Expr>> {
 
 /// The expression yielding the rows of `select`, when it projects it alone,
 /// selects every column of one call or one column of one call, and filters
-/// nothing.
+/// nothing. Projecting each column an alias list names, once and in list
+/// order, selects every column of the call, as PostgreSQL prints `SELECT *`
+/// of a call with the complete list.
 #[must_use]
 pub fn select_members(select: &Select) -> Option<Cow<'_, Expr>> {
     if !filters_nothing(select) {
@@ -1657,7 +1735,12 @@ pub fn select_members(select: &Select) -> Option<Cow<'_, Expr>> {
     }
     match sole_item(select) {
         Some(value) => value_members(value),
-        None => sole_call(select).or_else(|| sole_column(select)).map(Cow::Owned),
+        None => {
+            sole_call(select)
+                .or_else(|| listed_outputs(select))
+                .or_else(|| sole_column(select))
+                .map(Cow::Owned)
+        }
     }
 }
 
@@ -1719,6 +1802,22 @@ fn sole_call(select: &Select) -> Option<Expr> {
     sole_relation_call(select).map(|(call, _)| Expr::Function(call))
 }
 
+/// The call `select` reads alone under an alias list, written as an
+/// expression, when it projects each column the list names through the
+/// alias once and in list order. The list names the outputs of the call by
+/// position, so the projection yields every row of the call when the list
+/// names each output.
+fn listed_outputs(select: &Select) -> Option<Expr> {
+    let (call, alias, columns) = projected_columns(select)?;
+    (!alias.columns.is_empty()
+        && alias.columns.len() == columns.len()
+        && alias.columns.iter().zip(&columns).all(|(listed, projected)| {
+            normalize_identifier(&listed.name.value, listed.name.quote_style.is_some())
+                == projected.as_str()
+        }))
+    .then_some(Expr::Function(call))
+}
+
 /// The column of one call `select` projects, written `(call).column`, when
 /// it reads that call alone under an alias renaming no column and names the
 /// column through the alias, so it yields every value of the column.
@@ -1754,6 +1853,13 @@ pub fn projected_row(select: &Select) -> Option<Expr> {
 /// another row's value.
 #[must_use]
 pub fn aliased_columns(select: &Select) -> Option<(Function, &TableAlias, Vec<String>)> {
+    projected_columns(select).filter(|(call, ..)| !reads_column_or_parameter(call))
+}
+
+/// The call `select` reads alone, with its alias and the stored name of
+/// each column it projects through that alias, when it projects nothing
+/// else.
+fn projected_columns(select: &Select) -> Option<(Function, &TableAlias, Vec<String>)> {
     let mut relations = Vec::with_capacity(select.projection.len());
     let mut columns = Vec::with_capacity(select.projection.len());
     for item in &select.projection {
@@ -1773,13 +1879,12 @@ pub fn aliased_columns(select: &Select) -> Option<(Function, &TableAlias, Vec<St
         return None;
     };
     let exposed = normalize_identifier(&alias.name.value, alias.name.quote_style.is_some());
-    if relations.iter().any(|relation| {
-        normalize_identifier(&relation.value, relation.quote_style.is_some()) != exposed
-    }) || reads_column_or_parameter(&call)
-    {
-        return None;
-    }
-    Some((call, alias, columns))
+    relations
+        .iter()
+        .all(|relation| {
+            normalize_identifier(&relation.value, relation.quote_style.is_some()) == exposed
+        })
+        .then_some((call, alias, columns))
 }
 
 /// Projects a stored column name from a call's rows.

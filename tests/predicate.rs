@@ -277,6 +277,95 @@ fn membership_reads_equivalent_row_sources() {
 }
 
 #[test]
+fn a_call_projected_through_its_alias_list_yields_the_unaliased_call() {
+    let printed = "NOT (id IN (SELECT hidden_keys.id FROM hidden_keys() hidden_keys(id)))";
+    let written = expression("NOT (id IN (SELECT * FROM hidden_keys()))");
+    let printed = expression(printed);
+    assert_eq!(exclusion(&printed), exclusion(&written));
+    assert_eq!(exclusion(&printed).unwrap().1.as_ref(), &expression("hidden_keys()"));
+    for (source, expected) in [
+        ("SELECT f.a FROM f() f(a)", "f()"),
+        ("SELECT f.a, f.b FROM f(1) AS f(a, b)", "f(1)"),
+        ("SELECT F.\"A\" FROM f(owner.id) f(\"A\")", "f(owner.id)"),
+        ("SELECT f.a FROM f() AS f(a integer)", "f()"),
+    ] {
+        assert_eq!(
+            query_members(&query(source)).as_deref(),
+            Some(&expression(expected)),
+            "{source}"
+        );
+    }
+    for source in [
+        "SELECT f.a FROM f() f(a, b)",
+        "SELECT f.b FROM f() f(a, b)",
+        "SELECT f.b, f.a FROM f() f(a, b)",
+        "SELECT f.a, f.a FROM f() f(a, b)",
+        "SELECT f.\"A\" FROM f() f(a)",
+        "SELECT g.a FROM f() f(a)",
+        "SELECT f.a FROM f() f(a) WHERE f.a > 0",
+        "SELECT f.a FROM f() WITH ORDINALITY f(a)",
+    ] {
+        assert_eq!(query_members(&query(source)), None, "{source}");
+    }
+    for (condition, clause) in [
+        (
+            "NOT (id IN (SELECT hidden_keys.id FROM hidden_keys() hidden_keys(id)))",
+            "NOT (id IN (SELECT hidden_keys.id FROM hidden_keys() hidden_keys(id)))",
+        ),
+        ("id IN (SELECT * FROM allowed())", "id IN (SELECT a.id FROM allowed() a(id))"),
+        ("id IN (SELECT a.id FROM allowed() a(id))", "id IN (SELECT * FROM allowed())"),
+    ] {
+        assert_eq!(implies(condition, clause), Ok(true), "{condition} / {clause}");
+    }
+}
+
+#[test]
+fn renaming_binds_the_columns_a_call_lists_under_its_alias() {
+    let rename = |column: &Expr| {
+        match column.to_string().as_str() {
+            "item.id" | "other.id" => Some(Term::Column("key".into())),
+            "input" => Some(Term::Parameter(0)),
+            _ => None,
+        }
+    };
+    for (source, expected) in [
+        (
+            "item.id IN (SELECT f.id FROM f() f(id))",
+            Some("\"key\" IN (SELECT \"1.0\".\"id\" FROM f() AS \"1.0\" (\"id\"))"),
+        ),
+        (
+            "item.id IN (SELECT ID FROM f(other.id, input) AS F(Id) WHERE f.id > 0)",
+            Some(
+                "\"key\" IN (SELECT \"1.0\".\"id\" FROM f(\"0\".\"key\", $1) AS \"1.0\" (\"id\") \
+                 WHERE \"1.0\".\"id\" > 0)",
+            ),
+        ),
+        (
+            "item.id IN (SELECT f.id FROM grants g, f(g.user_id) f(id))",
+            Some(
+                "\"key\" IN (SELECT \"1.1\".\"id\" FROM public.grants AS \"1.0\", \
+                 f(\"1.0\".\"user_id\") AS \"1.1\" (\"id\"))",
+            ),
+        ),
+        (
+            "item.id IN (SELECT f.id FROM LATERAL f() AS f(id))",
+            Some("\"key\" IN (SELECT \"1.0\".\"id\" FROM LATERAL f() AS \"1.0\" (\"id\"))"),
+        ),
+        ("item.id IN (SELECT f.id FROM f() f(id), (SELECT 1 AS id) d)", None),
+        ("item.id IN (SELECT f.id FROM f(f.id) f(id))", None),
+        ("item.id IN (SELECT f.id FROM f() f(id) WHERE input)", None),
+        ("item.id IN (SELECT f.other FROM f() f(id))", None),
+        ("item.id IN (SELECT f.id FROM f() f)", None),
+    ] {
+        assert_eq!(
+            renamed(&expression(source), rename, stored, |_| None, |_| None),
+            expected.map(expression),
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn renaming_resolves_columns_and_parameters_without_capture() {
     let rename = |column: &Expr| {
         match column.to_string().as_str() {
