@@ -20,7 +20,7 @@ use super::{
     scalar::{ScalarType, Type},
     syntax::{argument_expression, is_reference, plain_arguments, unnest},
 };
-use crate::{ContextFreeDialect, Raises};
+use crate::{ContextFreeDialect, Raises, predicate::is_row_call};
 
 /// Resolves `expression` through the context when it is a reference,
 /// `None` otherwise.
@@ -536,16 +536,22 @@ pub(crate) fn spelled_row_comparison(expression: &Expr) -> bool {
     }
 }
 
-/// Whether `expression` is spelled `ROW(...)`, which may build a row in a
-/// dialect that does not say how it reads the call.
-pub(crate) fn is_row_call(expression: &Expr) -> bool {
-    matches!(unnest(expression), Expr::Function(call) if row_call_fields(call).is_some())
+/// The fields of an unquoted, unqualified `ROW(...)` call passing plain
+/// expressions alone.
+fn row_call_fields(call: &Function) -> Option<Vec<&Expr>> {
+    Some(row_call_arguments(call)?.iter().filter_map(argument_expression).collect())
 }
 
 /// The arguments of an unquoted, unqualified `ROW(...)` call passing plain
 /// expressions alone.
-fn row_call_fields(call: &Function) -> Option<Vec<&Expr>> {
-    if simple_name(&call.name).as_deref() != Some("row")
+pub(crate) fn row_call_arguments(call: &Function) -> Option<&[FunctionArg]> {
+    let [name] = call.name.0.as_slice() else {
+        return None;
+    };
+    let named_row = name
+        .as_ident()
+        .is_some_and(|name| name.quote_style.is_none() && name.value.eq_ignore_ascii_case("row"));
+    if !named_row
         || call.filter.is_some()
         || call.keep.is_some()
         || call.over.is_some()
@@ -560,17 +566,12 @@ fn row_call_fields(call: &Function) -> Option<Vec<&Expr>> {
     else {
         return None;
     };
-    if args.is_empty() || !clauses.is_empty() {
-        return None;
-    }
-    args.iter()
-        .map(|argument| {
-            match argument {
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(field)) => Some(field),
-                _ => None,
-            }
-        })
-        .collect()
+    let plain = !args.is_empty()
+        && clauses.is_empty()
+        && args
+            .iter()
+            .all(|argument| matches!(argument, FunctionArg::Unnamed(FunctionArgExpr::Expr(_))));
+    plain.then_some(args)
 }
 
 /// The evaluation narrowed to the values and the `NULL` possibility that

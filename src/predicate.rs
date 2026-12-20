@@ -25,7 +25,7 @@ use sqlparser_walk::{Walk, WalkMut, walk, walk_expressions, walk_expressions_mut
 
 use crate::{
     Callee, Context, Evaluation, Resolved, forward::evaluate, guarantees::Guarantees,
-    syntax::unnest,
+    support::row_call_arguments, syntax::unnest,
 };
 
 /// What a name a filter writes like a column's stands for.
@@ -585,6 +585,17 @@ impl<'e> QuantifiedPatternMatch<'e> {
     pub fn elements(&self) -> Option<&'e [Expr]> {
         array_elements(self.array)
     }
+}
+
+/// Whether `expression`, through its parentheses, is `ROW(...)` passing one
+/// or more plain expressions, which PostgreSQL reads as a row constructor
+/// and never as a function call, as it prints the row in `(a, b) < (1, 2)`.
+/// A quoted `"row"(...)` or a qualified `pg_catalog.row(...)` names a routine
+/// and answers `false`. `ROW()`, `ROW(t.*)` and a bare `(a, b)`, rows with
+/// no plain field list, answer `false` too.
+#[must_use]
+pub fn is_row_call(expression: &Expr) -> bool {
+    matches!(unnest(expression), Expr::Function(call) if row_call_arguments(call).is_some())
 }
 
 /// The quantified pattern match `expression` is, when it is

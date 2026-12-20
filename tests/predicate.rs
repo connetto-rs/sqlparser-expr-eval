@@ -12,8 +12,9 @@ use sqlparser::{
 };
 use sqlparser_expr_eval::predicate::{
     Columns, Condition, KEPT, Matching, ParameterValues, Quantifier, StoredRelation, Term,
-    clause_implies, erroring_setting, every_row_of, exclusion, keeps_existence, membership,
-    pattern_match, quantified_pattern_match, query_members, renamed, unlisted, witnessed,
+    clause_implies, erroring_setting, every_row_of, exclusion, is_row_call, keeps_existence,
+    membership, pattern_match, quantified_pattern_match, query_members, renamed, unlisted,
+    witnessed,
 };
 
 #[derive(Default)]
@@ -272,6 +273,30 @@ fn quantified_pattern_matches_read_their_arrays() {
         "x LIKE 'a%'",
     ] {
         assert_eq!(quantified_parts(unread), None, "{unread}");
+    }
+}
+
+#[test]
+fn printed_row_comparisons_read_row_constructors() {
+    let Expr::Nested(comparison) = expression("(ROW(a, b) < ROW(1, 2))") else {
+        panic!("PostgreSQL prints the row comparison parenthesized");
+    };
+    let Expr::BinaryOp { left, right, .. } = *comparison else {
+        panic!("the printed row comparison is a binary operation");
+    };
+    assert!(is_row_call(&left));
+    assert!(is_row_call(&right));
+    assert!(is_row_call(&expression("(row(1))")));
+    for call in [
+        "(1, 2)",
+        "row_to_json(t)",
+        "\"row\"(1, 2)",
+        "pg_catalog.row(1, 2)",
+        "ROW(t.*)",
+        "ROW()",
+        "ROW(1) FILTER (WHERE true)",
+    ] {
+        assert!(!is_row_call(&expression(call)), "{call}");
     }
 }
 
