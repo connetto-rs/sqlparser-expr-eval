@@ -3187,6 +3187,41 @@ fn an_enum_column_narrowed_to_one_label_decides_an_equality() {
 }
 
 #[test]
+fn an_exclusion_decides_every_spelling_of_its_text_value() {
+    let spellings = ["'v'", "'v'::text", "CAST('v' AS text)", "'v'::varchar"];
+    let exclusions = spellings
+        .iter()
+        .flat_map(|value| {
+            [
+                format!("x <> {value}"),
+                format!("{value} <> x"),
+                format!("NOT (x = {value})"),
+                format!("x NOT IN ({value})"),
+                format!("x <> ALL (ARRAY[{value}])"),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let equalities = spellings.map(|value| format!("x = {value}"));
+    let mut cases = Vec::new();
+    for assumed in &exclusions {
+        cases.extend(exclusions.iter().map(|read| (assumed, read, Outcomes::TRUE)));
+        cases.extend(equalities.iter().map(|read| (assumed, read, Outcomes::FALSE)));
+    }
+    for assumed in &equalities {
+        cases.extend(exclusions.iter().map(|read| (assumed, read, Outcomes::FALSE)));
+    }
+    let misread = cases
+        .into_iter()
+        .filter(|(assumed, read, decided)| {
+            let guarantees = restrict(context(), assumed, Outcomes::TRUE);
+            outcomes_under(context(), read, &guarantees) != *decided
+        })
+        .map(|(assumed, read, _)| format!("{assumed} then {read}"))
+        .collect::<Vec<_>>();
+    assert_eq!(misread, Vec::<String>::new());
+}
+
+#[test]
 fn an_enum_check_narrows_the_column_to_its_labels() {
     for check in ["kind = 'project'", "kind IN ('project', 'folder')", "kind <> 'note'"] {
         let guarantees = restrict(kinds(None), check, Outcomes::NOT_FALSE);
