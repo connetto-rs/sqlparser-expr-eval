@@ -16,6 +16,7 @@ use sqlparser_expr_eval::{
 };
 
 const PAIR: u32 = 1;
+const SCALAR: u32 = 2;
 const BUILTIN_OPERATOR: u32 = 1;
 const STABLE_OPERATOR: u32 = 2;
 const STABLE_FUNCTION: u32 = 3;
@@ -24,6 +25,7 @@ const STABLE_CAST: u32 = 4;
 struct Catalog {
     pair: Vec<(String, Type<u32>)>,
     last_field: Option<u32>,
+    answers_rows: bool,
 }
 
 impl Default for Catalog {
@@ -32,6 +34,7 @@ impl Default for Catalog {
         Self {
             pair: vec![("a".to_owned(), integer.clone()), ("b".to_owned(), integer)],
             last_field: Some(BUILTIN_OPERATOR),
+            answers_rows: true,
         }
     }
 }
@@ -125,11 +128,21 @@ impl Context for Catalog {
         Ok(CastResolution::Coercion(Coercion { target: target.clone(), steps }))
     }
 
+    fn operator_coercions(
+        &mut self,
+        _: &Expr,
+    ) -> Result<Option<OperatorCoercions<u32, u32, u32>>, Self::Error> {
+        Ok(Some(OperatorCoercions { operator: BUILTIN_OPERATOR, left: None, right: None }))
+    }
+
     fn row_coercions(
         &mut self,
         expression: &Expr,
     ) -> Result<Option<Vec<Option<OperatorCoercions<u32, u32, u32>>>>, Self::Error> {
         let Expr::BinaryOp { left, .. } = expression else { return Ok(None) };
+        if !self.answers_rows {
+            return Ok(None);
+        }
         let width = match left.as_ref() {
             Expr::Tuple(fields) => fields.len(),
             Expr::Function(_) => 2,
@@ -168,6 +181,11 @@ impl Context for Catalog {
                 if modifiers.is_empty() && name.to_string() == "pair" =>
             {
                 Some(Type::Catalog(PAIR))
+            }
+            DataType::Custom(name, modifiers)
+                if modifiers.is_empty() && name.to_string() == "scalar" =>
+            {
+                Some(Type::Catalog(SCALAR))
             }
             _ => builtin_type(data_type).map(Type::Builtin),
         }
@@ -212,11 +230,27 @@ fn row_ordering_reads_the_operator_of_each_field() {
     assert_eq!(volatility(&mut context, "(a, b) < (1, 2)"), Ok(Volatility::Volatile));
 }
 
+/// A context that answers no field comparison for a row comparison is read
+/// through the one operator it resolves for it.
+#[test]
+fn row_comparison_without_field_comparisons_reads_its_operator() {
+    let mut context = Catalog { answers_rows: false, ..Catalog::default() };
+    for sql in ["ROW(a) < ROW(1)", "ROW(a) = ROW(1)"] {
+        assert_eq!(volatility(&mut context, sql), Ok(Volatility::Immutable), "{sql}");
+    }
+}
+
 #[test]
 fn row_cast_reads_the_conversion_of_each_field() {
     let mut context = Catalog::default();
     assert_eq!(volatility(&mut context, "CAST(ROW(a, months) AS pair)"), Ok(Volatility::Stable));
-    for sql in ["(a, b, n)::pair", "(a, 'x'::text)::pair"] {
+    for sql in [
+        "(a, b, n)::pair",
+        "(a, 'x'::text)::pair",
+        "(a, unread)::pair",
+        "(a, b)::scalar",
+        "(a, b)::integer",
+    ] {
         assert_eq!(volatility(&mut context, sql), Ok(Volatility::Volatile), "{sql}");
     }
 }

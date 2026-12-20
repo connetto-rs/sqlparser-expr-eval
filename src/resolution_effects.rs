@@ -20,18 +20,15 @@ pub(crate) fn volatility<C: Context>(
             expr,
         } if crate::syntax::signed_number(expr, true).is_some() => Volatility::Immutable,
         _ if crate::support::spelled_row_comparison(expression) => {
-            context
-                .row_coercions(expression)?
-                .map_or(Ok(Volatility::Volatile), |comparisons| fields(context, &comparisons))?
+            match context.row_coercions(expression)? {
+                Some(comparisons) => fields(context, &comparisons)?,
+                None => single_operator(context, expression)?,
+            }
         }
         Expr::BinaryOp { .. }
         | Expr::UnaryOp { .. }
         | Expr::IsDistinctFrom(_, _)
-        | Expr::IsNotDistinctFrom(_, _) => {
-            context
-                .operator_coercions(expression)?
-                .map_or(Ok(Volatility::Volatile), |resolution| operator(context, &resolution))?
-        }
+        | Expr::IsNotDistinctFrom(_, _) => single_operator(context, expression)?,
         Expr::Function(call) if matches!(call.args, sqlparser::ast::FunctionArguments::None) => {
             Volatility::Stable
         }
@@ -50,13 +47,7 @@ pub(crate) fn volatility<C: Context>(
                     };
                     common(context, kind, &inputs)?
                 }
-                Some("nullif") => {
-                    context
-                        .operator_coercions(expression)?
-                        .map_or(Ok(Volatility::Volatile), |resolution| {
-                            operator(context, &resolution)
-                        })?
-                }
+                Some("nullif") => single_operator(context, expression)?,
                 _ => {
                     match context.call_resolution(expression)? {
                         Some(crate::CallResolution::Function(resolution)) => {
@@ -176,6 +167,14 @@ pub(crate) fn volatility<C: Context>(
         _ => Volatility::Immutable,
     };
     Ok(result)
+}
+
+/// The volatility of the one operator the context resolves for `expression`,
+/// `Volatile` when it resolves none.
+fn single_operator<C: Context>(context: &mut C, expression: &Expr) -> Result<Volatility, C::Error> {
+    context
+        .operator_coercions(expression)?
+        .map_or(Ok(Volatility::Volatile), |resolution| operator(context, &resolution))
 }
 
 fn function<C: Context>(context: &mut C, handle: &C::Function) -> Result<Volatility, C::Error> {
@@ -406,7 +405,7 @@ mod tests {
 
     #[test]
     fn row_comparison_effects_include_every_field() {
-        let mut context = Catalog { operator: Some(comparison()), ..Catalog::default() };
+        let mut context = Catalog::default();
         for (row, expected) in [
             (None, Volatility::Volatile),
             (Some(vec![Some(comparison()), Some(comparison())]), Volatility::Immutable),
@@ -426,6 +425,7 @@ mod tests {
             ),
             (Some(vec![Some(comparison()), None]), Volatility::Volatile),
         ] {
+            context.operator = row.is_some().then(comparison);
             context.row = row;
             for expression in [
                 "(1, 2) = (3, 4)",
