@@ -626,9 +626,6 @@ fn unlisted_text_pairs(
         (Values::Listed(listed), Values::Unlisted(unlisted)) => (unlisted, listed, false),
         _ => return RowKinds::ANY,
     };
-    if listed.is_empty() || unlisted.length.is_empty() {
-        return RowKinds::ANY;
-    }
     let equality = match op {
         BinaryOperator::Eq => true,
         BinaryOperator::NotEq => false,
