@@ -24,6 +24,7 @@ use super::{
         fold::{Category, comparison_category},
     },
     guarantees::{Guarantees, Subject},
+    predicate::{self, Matching},
     relation::Relation,
     resolution::{Coercion, CommonTypeKind},
     scalar::{ScalarType, Type},
@@ -669,15 +670,11 @@ fn binary_input<C: Context>(
     right: &Expr,
     outcomes: Outcomes,
 ) -> Result<(), C::Error> {
-    match operator {
-        BinaryOperator::Glob => {
-            return pattern_input(state, left, right, None, false, true, outcomes);
-        }
-        BinaryOperator::PGLikeMatch | BinaryOperator::PGNotLikeMatch => {
-            let negated = *operator == BinaryOperator::PGNotLikeMatch;
-            return pattern_input(state, left, right, None, negated, false, outcomes);
-        }
-        _ => {}
+    if *operator == BinaryOperator::Glob {
+        return pattern_input(state, left, right, None, false, true, outcomes);
+    }
+    if let Some((Matching::Like, negated)) = predicate::like_operator(operator) {
+        return pattern_input(state, left, right, None, negated, false, outcomes);
     }
     if matches!(operator, BinaryOperator::Is | BinaryOperator::IsNot) {
         let negated = *operator == BinaryOperator::Is;

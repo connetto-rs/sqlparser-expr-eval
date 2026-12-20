@@ -919,10 +919,7 @@ pub(super) fn binary<C: Context>(
         BinaryOperator::Is | BinaryOperator::IsNot => {
             super::functions::is_distinct(state, left, right, *op == BinaryOperator::Is)
         }
-        BinaryOperator::PGLikeMatch
-        | BinaryOperator::PGILikeMatch
-        | BinaryOperator::PGNotLikeMatch
-        | BinaryOperator::PGNotILikeMatch => {
+        _ if crate::predicate::like_operator(op).is_some() => {
             super::functions::like(state, left, right, None, false)
         }
         _ => {

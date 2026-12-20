@@ -11,9 +11,9 @@ use sqlparser::{
     parser::Parser,
 };
 use sqlparser_expr_eval::predicate::{
-    Columns, Condition, KEPT, ParameterValues, StoredRelation, Term, clause_implies,
-    erroring_setting, every_row_of, exclusion, keeps_existence, membership, query_members, renamed,
-    witnessed,
+    Columns, Condition, KEPT, Matching, ParameterValues, StoredRelation, Term, clause_implies,
+    erroring_setting, every_row_of, exclusion, keeps_existence, membership, pattern_match,
+    query_members, renamed, unlisted, witnessed,
 };
 
 #[derive(Default)]
@@ -137,6 +137,74 @@ fn implies(condition: &str, clause: &str) -> Result<bool, &'static str> {
 fn implies_for(names: &Names, condition: &str, clause: &str) -> Result<bool, &'static str> {
     let condition = expression(condition);
     clause_implies(names, &expression(clause), &Condition::new(names, &condition), &[])
+}
+
+/// The parts of the pattern match `source` reads as, rendered.
+fn pattern_parts(source: &str) -> Option<(String, Matching, bool, String, Option<String>)> {
+    let expression = expression(source);
+    pattern_match(&expression).map(|reading| {
+        (
+            reading.subject.to_string(),
+            reading.matching,
+            reading.negated,
+            reading.pattern.to_string(),
+            reading.escape.map(ToString::to_string),
+        )
+    })
+}
+
+#[test]
+fn printed_pattern_matches_read_as_their_written_forms() {
+    for (printed, written) in [
+        ("x ~~ 'a%'::text", "x LIKE 'a%'::text"),
+        ("x ~~* 'a%'", "x ILIKE 'a%'"),
+        ("x !~~ 'a%'", "x NOT LIKE 'a%'"),
+        ("x !~~* 'a%'", "x NOT ILIKE 'a%'"),
+        ("x ~~ like_escape('a#%'::text, '#'::text)", "x LIKE 'a#%'::text ESCAPE '#'::text"),
+        ("x !~~* pg_catalog.like_escape('a#%', '#')", "x NOT ILIKE 'a#%' ESCAPE '#'"),
+        ("x ~ similar_to_escape('a%'::text)", "x SIMILAR TO 'a%'::text"),
+        ("x ~ (similar_to_escape('a#%', '#'))", "x SIMILAR TO 'a#%' ESCAPE '#'"),
+        ("x !~ similar_to_escape('a%')", "x NOT SIMILAR TO 'a%'"),
+    ] {
+        assert!(pattern_parts(printed).is_some(), "{printed}");
+        assert_eq!(pattern_parts(printed), pattern_parts(written), "{printed}");
+    }
+    assert_eq!(
+        pattern_parts("x ~~ app.like_escape('a#%', '#')"),
+        Some((
+            String::from("x"),
+            Matching::Like,
+            false,
+            String::from("app.like_escape('a#%', '#')"),
+            None
+        )),
+    );
+    for unread in ["x ~ 'a.*'", "x ~* similar_to_escape('a%')", "x ~ app.similar_to_escape('a%')"] {
+        assert_eq!(pattern_parts(unread), None, "{unread}");
+    }
+}
+
+#[test]
+fn printed_not_in_reads_as_its_written_form() {
+    let parts = |source: &str| {
+        let expression = expression(source);
+        unlisted(&expression).map(|(operand, values)| {
+            (operand.to_string(), values.iter().map(ToString::to_string).collect::<Vec<_>>())
+        })
+    };
+    for (printed, written) in [
+        ("x <> ALL (ARRAY[1, 2])", "x NOT IN (1, 2)"),
+        (
+            "(x)::text <> ALL ((ARRAY['a'::character varying, 'b'::character varying])::text[])",
+            "(x)::text NOT IN ('a'::character varying, 'b'::character varying)",
+        ),
+    ] {
+        assert!(parts(printed).is_some(), "{printed}");
+        assert_eq!(parts(printed), parts(written), "{printed}");
+    }
+    for unread in ["x <> ALL (ARRAY[1.5]::int[])", "x = ALL (ARRAY[1])", "x IN (1, 2)"] {
+        assert_eq!(parts(unread), None, "{unread}");
+    }
 }
 
 #[test]

@@ -15,9 +15,9 @@ use sqlparser::{
     ast::{
         AccessExpr, BinaryOperator, CastKind, DataType, Distinct, Expr, Function, FunctionArg,
         FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, InTarget,
-        JoinConstraint, JoinOperator, LimitClause, ObjectName, ObjectNamePart, Query, Select,
-        SelectFlavor, SelectItem, SetExpr, TableAlias, TableFactor, UnaryOperator, Value, Visitor,
-        VisitorMut, WildcardAdditionalOptions,
+        JoinConstraint, JoinOperator, LikeKind, LimitClause, ObjectName, ObjectNamePart, Query,
+        Select, SelectFlavor, SelectItem, SetExpr, TableAlias, TableFactor, UnaryOperator, Value,
+        Visitor, VisitorMut, WildcardAdditionalOptions,
     },
     dialect::{Dialect, PostgreSqlDialect},
 };
@@ -432,13 +432,166 @@ pub fn listed(expression: &Expr) -> Option<(&Expr, &[Expr])> {
             Some((expr, values))
         }
         Expr::AnyOp { left, compare_op: BinaryOperator::Eq, right, .. } => {
-            match through_kept_casts(right) {
-                Expr::Array(array) => Some((left, &array.elem)),
-                _ => None,
-            }
+            Some((left, array_elements(right)?))
         }
         _ => None,
     }
+}
+
+/// The operand `expression` tests and the values it lists, when it is
+/// `x NOT IN (v, ...)` or `x <> ALL (ARRAY[v, ...])`, the array read through
+/// [`through_kept_casts`], either of which holds, fails or is `NULL` where
+/// the `AND` of `x <> v` over the values does.
+#[must_use]
+pub fn unlisted(expression: &Expr) -> Option<(&Expr, &[Expr])> {
+    match expression {
+        Expr::In { expr, target: InTarget::List(values), negated: true, .. } => {
+            Some((expr, values))
+        }
+        Expr::AllOp { left, compare_op: BinaryOperator::NotEq, right, .. } => {
+            Some((left, array_elements(right)?))
+        }
+        _ => None,
+    }
+}
+
+/// The elements of `array` read through [`through_kept_casts`], when it is
+/// written `ARRAY[...]`.
+fn array_elements(array: &Expr) -> Option<&[Expr]> {
+    match through_kept_casts(array) {
+        Expr::Array(array) => Some(&array.elem),
+        _ => None,
+    }
+}
+
+/// The language a pattern match reads its pattern in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Matching {
+    /// `LIKE`, which PostgreSQL stores as `~~`.
+    Like,
+    /// `ILIKE`, which PostgreSQL stores as `~~*`.
+    ILike,
+    /// `SIMILAR TO`, which PostgreSQL stores as `~` over `similar_to_escape`.
+    SimilarTo,
+}
+
+/// The matching `operator` reads its pattern in and whether it is negated,
+/// when it is `~~`, `~~*`, `!~~` or `!~~*`, the operators PostgreSQL stores
+/// `LIKE`, `ILIKE`, `NOT LIKE` and `NOT ILIKE` as.
+#[must_use]
+pub fn like_operator(operator: &BinaryOperator) -> Option<(Matching, bool)> {
+    Some(match operator {
+        BinaryOperator::PGLikeMatch => (Matching::Like, false),
+        BinaryOperator::PGILikeMatch => (Matching::ILike, false),
+        BinaryOperator::PGNotLikeMatch => (Matching::Like, true),
+        BinaryOperator::PGNotILikeMatch => (Matching::ILike, true),
+        _ => return None,
+    })
+}
+
+/// A pattern match read as its written form.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PatternMatch<'e> {
+    /// The text matched.
+    pub subject: &'e Expr,
+    /// The language of the pattern.
+    pub matching: Matching,
+    /// Whether the match is written with `NOT`.
+    pub negated: bool,
+    /// The pattern.
+    pub pattern: &'e Expr,
+    /// The escape character, `None` for the default backslash.
+    pub escape: Option<&'e Expr>,
+}
+
+/// The pattern match `expression` is, when it is `x [NOT] LIKE p`,
+/// `x [NOT] ILIKE p` or `x [NOT] SIMILAR TO p`, each with or without
+/// `ESCAPE e`, or one of the forms PostgreSQL prints them as. Those are
+/// `x ~~ p`, `x ~~* p`, `x !~~ p` and `x !~~* p` with `like_escape(p, e)` as
+/// the pattern of an `ESCAPE` clause, and `x ~ similar_to_escape(p[, e])` or
+/// `x !~ similar_to_escape(p[, e])`.
+#[must_use]
+pub fn pattern_match(expression: &Expr) -> Option<PatternMatch<'_>> {
+    let (subject, matching, negated, pattern, escape) = match expression {
+        Expr::Like { negated, any: false, kind: LikeKind::Like, expr, pattern, escape_char } => {
+            (expr, Matching::Like, negated, pattern, escape_char)
+        }
+        Expr::ILike { negated, any: false, expr, pattern, escape_char } => {
+            (expr, Matching::ILike, negated, pattern, escape_char)
+        }
+        Expr::SimilarTo { negated, expr, pattern, escape_char } => {
+            (expr, Matching::SimilarTo, negated, pattern, escape_char)
+        }
+        Expr::BinaryOp { left, op, right } => return printed_pattern_match(left, op, right),
+        _ => return None,
+    };
+    Some(PatternMatch { subject, matching, negated: *negated, pattern, escape: escape.as_deref() })
+}
+
+/// The pattern match `left op right` is when PostgreSQL prints a `LIKE`,
+/// `ILIKE` or `SIMILAR TO` as it.
+fn printed_pattern_match<'e>(
+    left: &'e Expr,
+    op: &BinaryOperator,
+    right: &'e Expr,
+) -> Option<PatternMatch<'e>> {
+    let (matching, negated, pattern, escape) = match op {
+        BinaryOperator::PGRegexMatch | BinaryOperator::PGRegexNotMatch => {
+            let (pattern, escape) = escape_call(right, "similar_to_escape")?;
+            let negated = *op == BinaryOperator::PGRegexNotMatch;
+            (Matching::SimilarTo, negated, pattern, escape)
+        }
+        _ => {
+            let (matching, negated) = like_operator(op)?;
+            match escape_call(right, "like_escape") {
+                Some((pattern, Some(escape))) => (matching, negated, pattern, Some(escape)),
+                _ => (matching, negated, right, None),
+            }
+        }
+    };
+    Some(PatternMatch { subject: left, matching, negated, pattern, escape })
+}
+
+/// The pattern and the escape, when passed, of a call of the `pg_catalog`
+/// function `name` under parentheses taking a pattern and an optional escape.
+fn escape_call<'e>(expression: &'e Expr, name: &str) -> Option<(&'e Expr, Option<&'e Expr>)> {
+    let Expr::Function(call) = unnest(expression) else {
+        return None;
+    };
+    let FunctionArguments::List(list) = &call.args else {
+        return None;
+    };
+    if !calls_catalog_function(call, name)
+        || list.duplicate_treatment.is_some()
+        || !list.clauses.is_empty()
+    {
+        return None;
+    }
+    let positional = |argument: &'e FunctionArg| {
+        match argument {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) => Some(value),
+            _ => None,
+        }
+    };
+    match list.args.as_slice() {
+        [pattern] => Some((positional(pattern)?, None)),
+        [pattern, escape] => Some((positional(pattern)?, Some(positional(escape)?))),
+        _ => None,
+    }
+}
+
+/// Whether `call` names the `pg_catalog` function `name`, bare or qualified.
+fn calls_catalog_function(call: &Function, name: &str) -> bool {
+    let names = |part: &ObjectNamePart, expected: &str| {
+        part.as_ident().is_some_and(|ident| {
+            normalize_identifier(&ident.value, ident.quote_style.is_some()) == expected
+        })
+    };
+    call.name.0.split_last().is_some_and(|(function, schema)| {
+        names(function, name)
+            && schema.len() <= 1
+            && schema.iter().all(|part| names(part, "pg_catalog"))
+    })
 }
 
 /// `operand = value` for each of `values`.
@@ -462,16 +615,7 @@ fn setting_read(expression: &Expr) -> Option<(&Expr, Option<&Expr>)> {
     let Expr::Function(call) = expression else {
         return None;
     };
-    let names = |part: &ObjectNamePart, expected: &str| {
-        part.as_ident().is_some_and(|ident| {
-            normalize_identifier(&ident.value, ident.quote_style.is_some()) == expected
-        })
-    };
-    if !call.name.0.split_last().is_some_and(|(function, schema)| {
-        names(function, "current_setting")
-            && schema.len() <= 1
-            && schema.iter().all(|part| names(part, "pg_catalog"))
-    }) {
+    if !calls_catalog_function(call, "current_setting") {
         return None;
     }
     let arguments = listed_arguments(call)?;
