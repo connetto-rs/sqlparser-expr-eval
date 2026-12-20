@@ -558,13 +558,12 @@ fn escape_call<'e>(expression: &'e Expr, name: &str) -> Option<(&'e Expr, Option
     let Expr::Function(call) = unnest(expression) else {
         return None;
     };
-    let FunctionArguments::List(list) = &call.args else {
+    let FunctionArguments::List(FunctionArgumentList { duplicate_treatment: None, args, clauses }) =
+        &call.args
+    else {
         return None;
     };
-    if !calls_catalog_function(call, name)
-        || list.duplicate_treatment.is_some()
-        || !list.clauses.is_empty()
-    {
+    if !calls_catalog_function(call, name) || !clauses.is_empty() {
         return None;
     }
     let positional = |argument: &'e FunctionArg| {
@@ -573,7 +572,7 @@ fn escape_call<'e>(expression: &'e Expr, name: &str) -> Option<(&'e Expr, Option
             _ => None,
         }
     };
-    match list.args.as_slice() {
+    match args.as_slice() {
         [pattern] => Some((positional(pattern)?, None)),
         [pattern, escape] => Some((positional(pattern)?, Some(positional(escape)?))),
         _ => None,

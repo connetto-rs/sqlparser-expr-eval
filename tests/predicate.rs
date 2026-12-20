@@ -179,7 +179,15 @@ fn printed_pattern_matches_read_as_their_written_forms() {
             None
         )),
     );
-    for unread in ["x ~ 'a.*'", "x ~* similar_to_escape('a%')", "x ~ app.similar_to_escape('a%')"] {
+    for unread in [
+        "x ~ 'a.*'",
+        "x ~* similar_to_escape('a%')",
+        "x ~ app.similar_to_escape('a%')",
+        "x ~ similar_to_escape(DISTINCT 'a%')",
+        "x ~ similar_to_escape(pattern => 'a%')",
+        "x ~ similar_to_escape('a%', '#', '!')",
+        "x IS NULL",
+    ] {
         assert_eq!(pattern_parts(unread), None, "{unread}");
     }
 }
