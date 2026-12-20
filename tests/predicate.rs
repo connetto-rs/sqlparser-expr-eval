@@ -11,9 +11,9 @@ use sqlparser::{
     parser::Parser,
 };
 use sqlparser_expr_eval::predicate::{
-    Columns, Condition, KEPT, Matching, ParameterValues, StoredRelation, Term, clause_implies,
-    erroring_setting, every_row_of, exclusion, keeps_existence, membership, pattern_match,
-    query_members, renamed, unlisted, witnessed,
+    Columns, Condition, KEPT, Matching, ParameterValues, Quantifier, StoredRelation, Term,
+    clause_implies, erroring_setting, every_row_of, exclusion, keeps_existence, membership,
+    pattern_match, quantified_pattern_match, query_members, renamed, unlisted, witnessed,
 };
 
 #[derive(Default)]
@@ -189,6 +189,89 @@ fn printed_pattern_matches_read_as_their_written_forms() {
         "x IS NULL",
     ] {
         assert_eq!(pattern_parts(unread), None, "{unread}");
+    }
+}
+
+type QuantifiedParts = (String, Matching, bool, Quantifier, String, Option<Vec<String>>);
+
+/// The parts of the quantified pattern match `source` reads as, rendered.
+fn quantified_parts(source: &str) -> Option<QuantifiedParts> {
+    let expression = expression(source);
+    quantified_pattern_match(&expression).map(|reading| {
+        (
+            reading.subject.to_string(),
+            reading.matching,
+            reading.negated,
+            reading.quantifier,
+            reading.array.to_string(),
+            reading.elements().map(|elements| elements.iter().map(ToString::to_string).collect()),
+        )
+    })
+}
+
+/// Each printed form is how PostgreSQL 18.7 prints the written one in a
+/// check constraint.
+#[test]
+fn quantified_pattern_matches_read_their_arrays() {
+    for (printed, written) in [
+        ("x ~~ ANY (ARRAY['a%'::text, 'b%'::text])", "x LIKE ANY (ARRAY['a%'::text, 'b%'::text])"),
+        ("x !~~ ANY (ARRAY['a%'::text])", "x NOT LIKE ANY (ARRAY['a%'::text])"),
+        ("x ~~* ANY (ARRAY['a%'::text])", "x ILIKE ANY (ARRAY['a%'::text])"),
+        ("x !~~* ANY (ARRAY['a%'::text])", "x NOT ILIKE ANY (ARRAY['a%'::text])"),
+        ("x ~~ ANY (arr)", "x LIKE ANY (arr)"),
+        ("x ~~ SOME (ARRAY['a%'::text])", "x LIKE ANY (ARRAY['a%'::text])"),
+    ] {
+        assert!(quantified_parts(printed).is_some(), "{printed}");
+        assert_eq!(quantified_parts(printed), quantified_parts(written), "{printed}");
+    }
+    let text = |parts: &[&str]| parts.iter().map(|part| (*part).to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        quantified_parts("x !~~* ALL (ARRAY['a%'::text])"),
+        Some((
+            String::from("x"),
+            Matching::ILike,
+            true,
+            Quantifier::All,
+            String::from("ARRAY['a%'::TEXT]"),
+            Some(text(&["'a%'::TEXT"])),
+        )),
+    );
+    assert_eq!(
+        quantified_parts(
+            "(v)::text ~~ ANY ((ARRAY['a%'::character varying, 'b%'::character varying])::text[])"
+        ),
+        Some((
+            String::from("(v)::TEXT"),
+            Matching::Like,
+            false,
+            Quantifier::Any,
+            String::from("(ARRAY['a%'::CHARACTER VARYING, 'b%'::CHARACTER VARYING])::TEXT[]"),
+            Some(text(&["'a%'::CHARACTER VARYING", "'b%'::CHARACTER VARYING"])),
+        )),
+    );
+    assert_eq!(
+        quantified_parts("x ~~ ANY ('{a%,b%}'::text[])"),
+        Some((
+            String::from("x"),
+            Matching::Like,
+            false,
+            Quantifier::Any,
+            String::from("'{a%,b%}'::TEXT[]"),
+            None,
+        )),
+    );
+    for unread in [
+        "x LIKE ANY (SELECT 'a%')",
+        "x ~~ ANY (SELECT 'a%')",
+        "x LIKE ANY (ARRAY['a%']) ESCAPE '#'",
+        "x LIKE ANY ('a%', 'b%')",
+        "x LIKE ANY 'a%'",
+        "x = ANY (ARRAY['a%'])",
+        "x ~ ANY (ARRAY['a%'])",
+        "x ~~ 'a%'",
+        "x LIKE 'a%'",
+    ] {
+        assert_eq!(quantified_parts(unread), None, "{unread}");
     }
 }
 

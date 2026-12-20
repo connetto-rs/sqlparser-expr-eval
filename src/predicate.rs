@@ -552,6 +552,86 @@ fn printed_pattern_match<'e>(
     Some(PatternMatch { subject: left, matching, negated, pattern, escape })
 }
 
+/// Whether a quantified pattern match holds when one pattern matches or
+/// when every one does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quantifier {
+    /// `ANY`, also written `SOME`.
+    Any,
+    /// `ALL`.
+    All,
+}
+
+/// A match of one subject against each pattern of an array, read as its
+/// written form.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QuantifiedPatternMatch<'e> {
+    /// The text matched.
+    pub subject: &'e Expr,
+    /// The language of the patterns.
+    pub matching: Matching,
+    /// Whether each match is written with `NOT`, as in `x NOT LIKE ANY (a)`.
+    pub negated: bool,
+    /// Whether one match or every match must hold.
+    pub quantifier: Quantifier,
+    /// The array of patterns.
+    pub array: &'e Expr,
+}
+
+impl<'e> QuantifiedPatternMatch<'e> {
+    /// The patterns, when [`Self::array`] is written `ARRAY[...]`, the array
+    /// read through [`through_kept_casts`].
+    #[must_use]
+    pub fn elements(&self) -> Option<&'e [Expr]> {
+        array_elements(self.array)
+    }
+}
+
+/// The quantified pattern match `expression` is, when it is
+/// `x [NOT] LIKE ANY (a)`, `x [NOT] ILIKE ANY (a)` or one of the forms
+/// PostgreSQL prints these and `LIKE ALL` and `ILIKE ALL` as, which are
+/// `x ~~ ANY (a)`, `x ~~* ANY (a)`, `x !~~ ANY (a)` and `x !~~* ANY (a)`, the
+/// same under `SOME` and under `ALL`. A subquery in place of the array is
+/// not read.
+#[must_use]
+pub fn quantified_pattern_match(expression: &Expr) -> Option<QuantifiedPatternMatch<'_>> {
+    let (subject, (matching, negated), quantifier, array) = match expression {
+        Expr::Like {
+            negated,
+            any: true,
+            kind: LikeKind::Like,
+            expr,
+            pattern,
+            escape_char: None,
+        } => (expr, (Matching::Like, *negated), Quantifier::Any, parenthesised(pattern)?),
+        Expr::ILike { negated, any: true, expr, pattern, escape_char: None } => {
+            (expr, (Matching::ILike, *negated), Quantifier::Any, parenthesised(pattern)?)
+        }
+        Expr::AnyOp { left, compare_op, right, .. } => {
+            (left, like_operator(compare_op)?, Quantifier::Any, &**right)
+        }
+        Expr::AllOp { left, compare_op, right } => {
+            (left, like_operator(compare_op)?, Quantifier::All, &**right)
+        }
+        _ => return None,
+    };
+    (!matches!(array, Expr::Subquery(_))).then_some(QuantifiedPatternMatch {
+        subject,
+        matching,
+        negated,
+        quantifier,
+        array,
+    })
+}
+
+/// The expression `expression` holds in parentheses.
+fn parenthesised(expression: &Expr) -> Option<&Expr> {
+    match expression {
+        Expr::Nested(inner) => Some(inner),
+        _ => None,
+    }
+}
+
 /// The pattern and the escape, when passed, of a call of the `pg_catalog`
 /// function `name` under parentheses taking a pattern and an optional escape.
 fn escape_call<'e>(expression: &'e Expr, name: &str) -> Option<(&'e Expr, Option<&'e Expr>)> {
