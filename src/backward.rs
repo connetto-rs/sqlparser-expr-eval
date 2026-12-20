@@ -669,8 +669,15 @@ fn binary_input<C: Context>(
     right: &Expr,
     outcomes: Outcomes,
 ) -> Result<(), C::Error> {
-    if *operator == BinaryOperator::Glob {
-        return pattern_input(state, left, right, None, false, true, outcomes);
+    match operator {
+        BinaryOperator::Glob => {
+            return pattern_input(state, left, right, None, false, true, outcomes);
+        }
+        BinaryOperator::PGLikeMatch | BinaryOperator::PGNotLikeMatch => {
+            let negated = *operator == BinaryOperator::PGNotLikeMatch;
+            return pattern_input(state, left, right, None, negated, false, outcomes);
+        }
+        _ => {}
     }
     if matches!(operator, BinaryOperator::Is | BinaryOperator::IsNot) {
         let negated = *operator == BinaryOperator::Is;
@@ -7473,6 +7480,51 @@ mod tests {
                 None => assert!(x_lengths(&guarantees).is_unbounded()),
             }
         }
+    }
+
+    /// `~~`, `~~*`, `!~~` and `!~~*`, the operators PostgreSQL stores for
+    /// `LIKE`, `ILIKE`, `NOT LIKE` and `NOT ILIKE`, read as the keyword forms
+    /// read and leave their subject what the keyword forms leave it under
+    /// every outcome.
+    #[test]
+    fn a_like_operator_bounds_its_subject_as_its_keyword_form() {
+        for (operator, keyword) in [
+            ("x ~~ 'https://%'::text", "x LIKE 'https://%'"),
+            ("x ~~ 'https://%'", "x LIKE 'https://%'"),
+            (r"x ~~ 'a\_b'", r"x LIKE 'a\_b'"),
+            ("x !~~ '__'", "x NOT LIKE '__'"),
+            ("x ~~* '__'", "x ILIKE '__'"),
+            ("x !~~* '__'", "x NOT ILIKE '__'"),
+            ("x ~~ NULL", "x LIKE NULL"),
+            (r"x ~~ 'a\'", r"x LIKE 'a\'"),
+        ] {
+            let reading = |condition| {
+                crate::evaluate(
+                    &parse(condition),
+                    &PostgreSqlDialect {},
+                    &mut text_x(),
+                    &Guarantees::new(),
+                )
+                .expect("the context resolves")
+            };
+            assert_eq!(reading(operator), reading(keyword), "{operator}");
+            for outcomes in [Outcomes::TRUE, Outcomes::FALSE, Outcomes::NOT_FALSE] {
+                let subject = |condition| {
+                    let guarantees = implied(
+                        &parse(condition),
+                        outcomes,
+                        &PostgreSqlDialect {},
+                        &mut text_x(),
+                        &Guarantees::new(),
+                    )
+                    .expect("the context resolves");
+                    guarantees.reference(&String::from("x")).cloned()
+                };
+                assert_eq!(subject(operator), subject(keyword), "{operator} {outcomes:?}");
+            }
+        }
+        let guarantees = implied_under(&PostgreSqlDialect {}, text_x(), "x ~~ 'https://%'::text");
+        assert_eq!(x_lengths(&guarantees), lengths(8, None));
     }
 
     /// The guarantees `expression`, parsed by SQLite, takes when true under
