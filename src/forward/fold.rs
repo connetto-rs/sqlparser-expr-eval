@@ -605,29 +605,45 @@ fn text_pairs(
     let rules = TextRules::resolved(rules_left, rules_right).unwrap_or(TextRules::UNKNOWN);
     let identity = rules.identity_equality;
     let (Values::Listed(l), Values::Listed(r)) = (left, right) else {
-        // An unlisted left side admits values the listed right side cannot
-        // exclude, so its rows take the kinds the listed values alone
-        // admit, and every pair may satisfy and may fail.
-        if let (Values::Unlisted(l), Values::Listed(r)) = (left, right)
-            && !r.is_empty()
-            && !l.length.is_empty()
-        {
-            let admits_member =
-                r.len() == 1 && r.iter().next().is_some_and(|value| l.admits(value));
-            // Identity equality alone stops one value matching two members.
-            let (all_true, all_false) = match op {
-                BinaryOperator::Eq => (!identity || admits_member, true),
-                BinaryOperator::NotEq => (true, !identity || admits_member),
-                _ => (true, true),
-            };
-            return RowKinds { all_true, all_false, mixed: false }.with_pairs(true, true);
-        }
-        return RowKinds::ANY;
+        return unlisted_text_pairs(left, right, identity, op);
     };
     let rights = r.iter().filter_map(PgValue::as_text);
     pair_certainties(l.iter().filter_map(PgValue::as_text), &rights, |a, b| {
         certainties(text_truth(rules, op, a, b))
     })
+}
+
+/// The kinds of answer a text comparison with an unlisted side takes, decided
+/// under identity equality where that side excludes every listed value.
+fn unlisted_text_pairs(
+    left: &Values,
+    right: &Values,
+    identity: bool,
+    op: &BinaryOperator,
+) -> RowKinds {
+    let (unlisted, listed, unlisted_left) = match (left, right) {
+        (Values::Unlisted(unlisted), Values::Listed(listed)) => (unlisted, listed, true),
+        (Values::Listed(listed), Values::Unlisted(unlisted)) => (unlisted, listed, false),
+        _ => return RowKinds::ANY,
+    };
+    let equality = match op {
+        BinaryOperator::Eq => true,
+        BinaryOperator::NotEq => false,
+        _ if unlisted_left => return RowKinds { all_true: true, all_false: true, mixed: false },
+        _ => return RowKinds::ANY,
+    };
+    if identity && listed.iter().all(|value| !unlisted.admits(value)) {
+        return RowKinds { all_true: !equality, all_false: equality, mixed: false };
+    }
+    // An unlisted right side may hold values one left value meets and misses.
+    if !unlisted_left {
+        return RowKinds::ANY;
+    }
+    if listed.len() == 1 {
+        return RowKinds { all_true: true, all_false: true, mixed: false };
+    }
+    // Identity equality alone stops one value matching two members.
+    RowKinds { all_true: !(equality && identity), all_false: equality || !identity, mixed: true }
 }
 
 /// Whether two texts under the resolved `rules` satisfy `op`, `None` when
