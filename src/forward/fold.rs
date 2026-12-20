@@ -919,6 +919,12 @@ pub(super) fn binary<C: Context>(
         BinaryOperator::Is | BinaryOperator::IsNot => {
             super::functions::is_distinct(state, left, right, *op == BinaryOperator::Is)
         }
+        BinaryOperator::PGLikeMatch
+        | BinaryOperator::PGILikeMatch
+        | BinaryOperator::PGNotLikeMatch
+        | BinaryOperator::PGNotILikeMatch => {
+            super::functions::like(state, left, right, None, false)
+        }
         _ => {
             // An operator the reading does not model may raise or answer
             // `NULL`.

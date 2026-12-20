@@ -618,6 +618,34 @@ fn a_pattern_plan_never_reads_an_oracle_character_counting_like() {
     }
 }
 
+/// A catalog selecting the builtin `~~` holds the subject to the pattern's
+/// width, and one selecting an operator of no builtin meaning holds nothing.
+#[test]
+fn a_catalog_like_operator_bounds_its_subject() {
+    let subject = |builtin: Option<BinaryOperator>| {
+        let mut description = operator(BinaryOperator::PGLikeMatch, BuiltinType::Boolean);
+        description.builtin = builtin;
+        let mut catalog = Catalog {
+            operator: Some(description),
+            texts: vec![("x", Evaluation::unknown(Type::Builtin(BuiltinType::Text)))],
+            ..Catalog::default()
+        };
+        implied(
+            &expression("x ~~ 'https://%'"),
+            Outcomes::TRUE,
+            &PostgreSqlDialect {},
+            &mut catalog,
+            &Guarantees::new(),
+        )
+        .expect("infallible catalog")
+        .reference(&String::from("x"))
+        .map(Evaluation::length_range)
+    };
+    let shortest = subject(Some(BinaryOperator::PGLikeMatch)).map(|lengths| lengths.low);
+    assert_eq!(shortest, Some(core::ops::Bound::Included(8)));
+    assert!(subject(None).is_none_or(|lengths| lengths.is_unbounded()));
+}
+
 #[test]
 fn membership_plans_use_not_equal_for_negation() {
     let mut catalog = Catalog {
