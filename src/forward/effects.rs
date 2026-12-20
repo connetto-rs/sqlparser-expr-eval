@@ -3,11 +3,11 @@ use core::ops::ControlFlow;
 
 use sql_values::postgres::BuiltinType;
 use sqlparser::ast::{
-    BinaryOperator, Expr, Function, FunctionArguments, InTarget, LikeKind, Visitor,
+    BinaryOperator, DataType, Expr, Function, FunctionArguments, InTarget, LikeKind, Visitor,
 };
 
 use crate::{
-    CalleeKind, CastResolution, Context, EvalDialect, Guarantees, Type, Volatility,
+    CalleeKind, CastResolution, Context, EvalDialect, Evaluation, Guarantees, Type, Volatility,
     resolution_effects, support, syntax,
 };
 
@@ -189,12 +189,13 @@ fn runs<C: Context>(
             {
                 return Ok(volatility);
             }
+            if let Some(fields) = support::row_fields(dialect, expr) {
+                return row_cast(dialect, context, &fields, data_type);
+            }
             let source = super::evaluate(expr, dialect, context, &Guarantees::new())?;
             let unknown = Type::Builtin(BuiltinType::Unknown);
-            let source_type = match source.ty() {
-                Some(source_type) => source_type,
-                None if source.is_always_null() => &unknown,
-                None => return Ok(Volatility::Volatile),
+            let Some(source_type) = written_type::<C>(&source, &unknown) else {
+                return Ok(Volatility::Volatile);
             };
             match context.explicit_cast(node, source_type)? {
                 CastResolution::Coercion(plan) => crate::coercion_volatility(context, &plan),
@@ -209,6 +210,53 @@ fn runs<C: Context>(
         }
         _ => resolution_effects::volatility(context, node),
     }
+}
+
+/// The type of the evaluated cast operand `source`, `unknown` for a `NULL`
+/// of no type.
+fn written_type<'a, C: Context>(
+    source: &'a Evaluation<C::Type>,
+    unknown: &'a Type<C::Type>,
+) -> Option<&'a Type<C::Type>> {
+    source.ty().or_else(|| source.is_always_null().then_some(unknown))
+}
+
+/// The most volatile conversion a cast of the row constructor of `fields` to
+/// `data_type` runs, each field converted explicitly to the type of its
+/// attribute as `coerce_record_to_complex` converts it. `Volatile` unless
+/// `data_type` is a composite type of as many attributes.
+fn row_cast<C: Context>(
+    dialect: &dyn EvalDialect<C>,
+    context: &mut C,
+    fields: &[&Expr],
+    data_type: &DataType,
+) -> Result<Volatility, C::Error> {
+    let Some(Type::Catalog(target)) = context.data_type(data_type) else {
+        return Ok(Volatility::Volatile);
+    };
+    let Some(attributes) = context.composite_fields(&target) else {
+        return Ok(Volatility::Volatile);
+    };
+    if attributes.len() != fields.len() {
+        return Ok(Volatility::Volatile);
+    }
+    // `explicit_coercion` borrows the context mutably.
+    let attributes: vec::Vec<Type<C::Type>> =
+        attributes.iter().map(|(_, attribute)| attribute.clone()).collect();
+    let unknown = Type::Builtin(BuiltinType::Unknown);
+    let mut result = Volatility::Immutable;
+    for (field, attribute) in fields.iter().zip(&attributes) {
+        let source = super::evaluate(field, dialect, context, &Guarantees::new())?;
+        let Some(source_type) = written_type::<C>(&source, &unknown) else {
+            return Ok(Volatility::Volatile);
+        };
+        let CastResolution::Coercion(plan) = context.explicit_coercion(source_type, attribute)?
+        else {
+            return Ok(Volatility::Volatile);
+        };
+        result = result.max(crate::coercion_volatility(context, &plan)?);
+    }
+    Ok(result)
 }
 
 /// The most volatile function a call may reach among the callees the context

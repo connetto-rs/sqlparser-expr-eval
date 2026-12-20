@@ -523,13 +523,23 @@ pub(crate) fn row_equality_operands<'a>(
 }
 
 /// Whether `expression` compares two operands spelled as row constructors
-/// by `=`, `<>` or `IS [NOT] DISTINCT FROM`, a `ROW(...)` call counted
-/// whatever the dialect reads it as.
+/// by `=`, `<>`, `<`, `<=`, `>`, `>=` or `IS [NOT] DISTINCT FROM`, a
+/// `ROW(...)` call counted whatever the dialect reads it as.
 pub(crate) fn spelled_row_comparison(expression: &Expr) -> bool {
     let spelled =
         |operand: &Expr| matches!(unnest(operand), Expr::Tuple(_)) || is_row_call(operand);
     match expression {
-        Expr::BinaryOp { left, op: BinaryOperator::Eq | BinaryOperator::NotEq, right }
+        Expr::BinaryOp {
+            left,
+            op:
+                BinaryOperator::Eq
+                | BinaryOperator::NotEq
+                | BinaryOperator::Lt
+                | BinaryOperator::LtEq
+                | BinaryOperator::Gt
+                | BinaryOperator::GtEq,
+            right,
+        }
         | Expr::IsDistinctFrom(left, right)
         | Expr::IsNotDistinctFrom(left, right) => spelled(left) && spelled(right),
         _ => false,
