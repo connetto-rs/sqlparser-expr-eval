@@ -2329,7 +2329,8 @@ fn subquery_comparison<C: Context>(
 ) -> Result<SubqueryComparison<C::Type>, C::Error> {
     let qe = state.context.query(subquery, state.guarantees)?;
     // A `ROW(...)` call the dialect does not read may be a row of any width.
-    let columns = qe.columns.filter(|columns| columns.len() == 1 || !support::is_row_call(operand));
+    let columns =
+        qe.columns.filter(|columns| columns.len() == 1 || !crate::predicate::is_row_call(operand));
     let Some(columns) = columns else {
         let raises = value.raises() | Raises::Any.when(qe.error);
         let unknown = Values::Unlisted(Unlisted::any());
