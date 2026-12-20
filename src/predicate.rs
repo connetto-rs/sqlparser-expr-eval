@@ -1041,7 +1041,9 @@ impl Visitor for Resolver<'_, '_> {
     }
 
     fn post_visit_table_factor(&mut self, _factor: &TableFactor) -> ControlFlow<()> {
-        if let Some(scope) = self.scopes.last_mut() {
+        if let Some(scope) = self.scopes.last_mut()
+            && scope.calling.is_some()
+        {
             scope.calling = None;
         }
         ControlFlow::Continue(())
@@ -1103,31 +1105,23 @@ impl<
         let Some(Some((stored, renamed))) = self.relations.next() else {
             return ControlFlow::Continue(());
         };
-        match (factor, stored) {
-            (TableFactor::Table { name, alias, .. }, Some(stored)) => {
-                *name = stored;
-                *alias = Some(TableAlias {
-                    explicit: true,
-                    name: renamed,
-                    columns: Vec::new(),
-                    at: None,
-                });
+        if let TableFactor::Table { name, alias, .. } = factor
+            && let Some(stored) = stored
+        {
+            *name = stored;
+            *alias =
+                Some(TableAlias { explicit: true, name: renamed, columns: Vec::new(), at: None });
+        } else if let TableFactor::Table { alias: Some(alias), .. }
+        | TableFactor::Function { alias: Some(alias), .. } = factor
+        {
+            alias.explicit = true;
+            alias.name = renamed;
+            for column in &mut alias.columns {
+                let listed =
+                    normalize_identifier(&column.name.value, column.name.quote_style.is_some())
+                        .into_owned();
+                column.name = Ident::with_quote('"', listed);
             }
-            (
-                TableFactor::Table { alias: Some(alias), .. }
-                | TableFactor::Function { alias: Some(alias), .. },
-                None,
-            ) => {
-                alias.explicit = true;
-                alias.name = renamed;
-                for column in &mut alias.columns {
-                    let listed =
-                        normalize_identifier(&column.name.value, column.name.quote_style.is_some())
-                            .into_owned();
-                    column.name = Ident::with_quote('"', listed);
-                }
-            }
-            _ => {}
         }
         ControlFlow::Continue(())
     }

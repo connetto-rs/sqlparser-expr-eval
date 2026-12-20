@@ -347,6 +347,11 @@ fn renaming_binds_the_columns_a_call_lists_under_its_alias() {
                  f(\"1.0\".\"user_id\") AS \"1.1\" (\"id\"))",
             ),
         ),
+        (
+            "item.id IN (SELECT f.id FROM LATERAL f() AS f(id))",
+            Some("\"key\" IN (SELECT \"1.0\".\"id\" FROM LATERAL f() AS \"1.0\" (\"id\"))"),
+        ),
+        ("item.id IN (SELECT f.id FROM f() f(id), (SELECT 1 AS id) d)", None),
         ("item.id IN (SELECT f.id FROM f(f.id) f(id))", None),
         ("item.id IN (SELECT f.id FROM f() f(id) WHERE input)", None),
         ("item.id IN (SELECT f.other FROM f() f(id))", None),
