@@ -584,8 +584,9 @@ pub trait Context {
     /// occurrence, one field comparison per field pair in written order with
     /// `None` for an unproved field.
     ///
-    /// The comparison is `=` or `<>`, each field compared by the operator of
-    /// that name, or `IS [NOT] DISTINCT FROM`, each field compared by `=`.
+    /// The comparison is `=`, `<>`, `<`, `<=`, `>` or `>=`, each field
+    /// compared by the operator of that name, or `IS [NOT] DISTINCT FROM`,
+    /// each field compared by `=`.
     ///
     /// # Errors
     /// Returns the catalog's resolution error.
