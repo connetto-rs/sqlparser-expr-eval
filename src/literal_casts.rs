@@ -65,6 +65,12 @@ use crate::{
 /// is left as it is with every query inside it, and so is what a query holds
 /// outside a `SELECT`, as its `ORDER BY`, `LIMIT` or `VALUES`.
 ///
+/// A qualified column name read in such a scope is written bare where
+/// [`Context::reference`] resolves both spellings to equal references, and
+/// the bare name parses back as a column name, so `charms.luck` is written
+/// `luck` and `prefs.user` keeps its qualifier. A spelling the context fails
+/// to resolve keeps the qualifier.
+///
 /// # Errors
 ///
 /// Returns the context's error when an operand fails to resolve.
@@ -157,6 +163,7 @@ impl<C: Context> VisitorMut for Writer<'_, C> {
         if self.scopes.last().is_some_and(|scope| *scope != Scope::Entered) {
             return ControlFlow::Continue(());
         }
+        self.unqualify(node);
         match self.bare_operands(node) {
             Ok(()) => ControlFlow::Continue(()),
             Err(error) => ControlFlow::Break(error),
@@ -171,6 +178,21 @@ impl<C: Context> Writer<'_, C> {
             if scope == Scope::Entered {
                 self.context.leave_select();
             }
+        }
+    }
+
+    /// Writes the qualified column name `node` bare where the bare name
+    /// parses back as itself and resolves to the same reference.
+    fn unqualify(&mut self, node: &mut Expr) {
+        let Expr::CompoundIdentifier(parts) = &*node else { return };
+        let [_, .., name] = parts.as_slice() else { return };
+        let Ok(Some(qualified)) = self.context.reference(node) else { return };
+        let bare = Expr::Identifier(name.clone());
+        if let Ok(Some(unqualified)) = self.context.reference(&bare)
+            && qualified.reference == unqualified.reference
+            && reads_back(&bare)
+        {
+            *node = bare;
         }
     }
 
