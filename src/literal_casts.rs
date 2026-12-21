@@ -15,7 +15,7 @@ use sqlparser::{
 use sqlparser_walk::{walk_expressions_mut, walk_mut};
 
 use crate::{
-    Context, Guarantees, Type, builtin_type,
+    Context, Guarantees, Type, builtin_type, call_arguments,
     forward::evaluate,
     postgres::{catalog_name, spells},
     predicate::string_value,
@@ -49,6 +49,12 @@ use crate::{
 /// A stored `x = ANY (ARRAY['a'::text, 'b'::text])` over literals is written
 /// as the list `x IN ('a', 'b')` where PostgreSQL parses that list to the
 /// stored array.
+///
+/// A string literal argument of a call, positional or named, loses its cast,
+/// as in `f(min_role => 'write'::text)`, and a relabel over that cast, as in
+/// `f(('write'::text)::character varying)`, where
+/// [`Context::call_resolution`] resolves the call without it to the same
+/// function, reading the argument as the same value.
 ///
 /// A cast carrying a modifier, as `'writer'::varchar(3)`, is kept, and so is
 /// a number cast to another type than the one it resolves to, as
@@ -201,6 +207,7 @@ impl<C: Context> Writer<'_, C> {
                 Ok(())
             }
             Expr::AnyOp { .. } => crate::in_list::listed(node, self.context),
+            Expr::Function(_) => call_arguments::bare(node, self.context),
             _ => Ok(()),
         }
     }

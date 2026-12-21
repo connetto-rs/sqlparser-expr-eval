@@ -525,7 +525,9 @@ pub trait Context {
         Ok(None)
     }
 
-    /// Resolves a function call at its original occurrence.
+    /// Resolves a function call at its original occurrence, or as
+    /// [`crate::bare_literals`] writes its arguments, `None` when the
+    /// context does not resolve it.
     ///
     /// # Errors
     /// Returns the catalog's resolution error.
