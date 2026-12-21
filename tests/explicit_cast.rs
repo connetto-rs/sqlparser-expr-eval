@@ -271,6 +271,25 @@ fn a_missing_catalog_cast_always_raises_cannot_coerce() {
 }
 
 #[test]
+fn a_missing_catalog_cast_raises_as_it_runs_under_a_dialect_that_resolves_while_running() {
+    let dialect = sqlparser::dialect::GenericDialect {};
+    let read = |text: &str| {
+        let expression = Parser::new(&dialect)
+            .try_with_sql(text)
+            .expect("SQL parses")
+            .parse_expr()
+            .expect("expression parses");
+        evaluate(&expression, &dialect, &mut Catalog(Mode::Missing, false), &Guarantees::new())
+            .expect("infallible catalog")
+    };
+    let cast = read("CAST(true AS bigint)");
+    assert!(cast.always_raises());
+    assert_eq!(cast.raises(), Raises::Only(pg::CANNOT_COERCE));
+    let skipped = read("TRUE OR CAST(true AS bigint) = 1");
+    assert_eq!(skipped.outcomes(), sqlparser_expr_eval::Outcomes::TRUE);
+}
+
+#[test]
 fn catalog_function_replaces_builtin_cast() {
     let value = read("1::uuid", Mode::Opaque);
     assert_eq!(value.ty(), Some(&Type::Builtin(BuiltinType::Uuid)));
