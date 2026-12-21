@@ -40,6 +40,9 @@ pub(super) fn constructor<C: Context>(
         // PostgreSQL types an empty constructor only under a cast.
         return Ok(Evaluation::raising(None, Some(pg::INDETERMINATE_DATATYPE)));
     }
+    if let Some(refused) = state.no_common_type(&elements) {
+        return Ok(refused);
+    }
     if elements.iter().any(|element| element.scalar(state.context).is_array()) {
         let collation = state.derived_collation(&elements);
         return Ok(multidimensional(&elements, state.context)
@@ -130,6 +133,7 @@ pub(super) fn pushed_cast<C: Context>(
         Pushed::Cast(evaluation) => evaluation,
         Pushed::Missing => return Ok(Some(missing(state, Some(target)))),
         Pushed::Unresolved => return Ok(Some(unresolved(state, target))),
+        Pushed::Refused(evaluation) => return Ok(Some(evaluation.with_type(target))),
     };
     if base == target {
         if let Some(facts) = state.facts.as_mut() {
@@ -145,7 +149,7 @@ pub(super) fn pushed_cast<C: Context>(
     if state.facts.is_some() {
         state.volatility = state.volatility.max(crate::coercion_volatility(state.context, &plan)?);
     }
-    crate::coercion::apply(state.context, evaluation, &plan, true).map(Some)
+    state.coerce(evaluation, &plan, true).map(Some)
 }
 
 /// A cast to `target` the catalog has no entry for, which a dialect that
@@ -170,10 +174,6 @@ fn unresolved<C: Context>(state: &mut State<'_, C>, target: Type<C::Type>) -> Ev
 }
 
 /// A constructor read with the cast pushed into it.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "each constructor returns one, matched at once, so boxing would only allocate"
-)]
 enum Pushed<Handle> {
     /// The constructor with each element cast.
     Cast(Evaluation<Handle>),
@@ -181,6 +181,9 @@ enum Pushed<Handle> {
     Missing,
     /// An element's type or cast is unresolved.
     Unresolved,
+    /// An element PostgreSQL refuses while it parses it, before it looks up
+    /// any later element's cast.
+    Refused(Evaluation<Handle>),
 }
 
 /// The constructor `array`, written as `written` under any parentheses, with
@@ -203,7 +206,8 @@ fn pushed<C: Context>(
 }
 
 /// [`pushed`] before its facts, `Missing` when any element's cast is missing,
-/// since PostgreSQL resolves every element's cast before it runs one.
+/// since PostgreSQL resolves every element's cast before it runs one, unless
+/// it refuses an earlier element while it reads it or its untyped literal.
 fn pushed_elements<C: Context>(
     state: &mut State<'_, C>,
     written: &Expr,
@@ -214,16 +218,21 @@ fn pushed_elements<C: Context>(
     let mut readings = Vec::with_capacity(array.elem.len());
     let mut multidimensional = false;
     let mut resolved = true;
+    // A refusal recorded before the constructor leaves no order to read.
+    let refused_before = state.parsing.refused;
     for item in &array.elem {
         if let Expr::Array(inner) = syntax::unnest(item) {
             multidimensional = true;
             match pushed(state, item, inner, base, element)? {
                 Pushed::Cast(reading) => readings.push((true, reading)),
-                Pushed::Missing => return Ok(Pushed::Missing),
                 Pushed::Unresolved => resolved = false,
+                refusal @ (Pushed::Missing | Pushed::Refused(_)) => return Ok(refusal),
             }
         } else {
             let reading = forward(state, item)?;
+            if state.parsing.refused && !refused_before {
+                return Ok(Pushed::Refused(reading));
+            }
             multidimensional |= reading.scalar(state.context).is_array();
             readings.push((false, reading));
         }
@@ -272,7 +281,11 @@ fn pushed_elements<C: Context>(
             state.volatility =
                 state.volatility.max(crate::coercion_volatility(state.context, &plan)?);
         }
-        elements.push(crate::coercion::apply(state.context, reading, &plan, true)?);
+        let coerced = state.coerce(reading, &plan, true)?;
+        if state.parsing.refused && !refused_before {
+            return Ok(Pushed::Refused(coerced));
+        }
+        elements.push(coerced);
         plans.push((!plan.steps.is_empty()).then_some(plan));
     }
     if !resolved {

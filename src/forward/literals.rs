@@ -90,6 +90,7 @@ pub(super) fn typed_string<C: Context>(
         }
         Cast::Raises(sqlstate) => Evaluation::raising(ty, Some(sqlstate)),
         Cast::Null | Cast::Unknown => Evaluation::unknown(ty),
+        Cast::Accepted => Evaluation::unknown(ty).with_null(false).with_raises(Raises::Never),
     }
 }
 
@@ -106,15 +107,11 @@ fn parse_refusal<C: Context>(context: &C, typed: &TypedString) -> Option<sqlstat
         return Some(pg::INVALID_PARAMETER_VALUE);
     }
     let Value::SingleQuotedString(text) = &typed.value.value else { return None };
-    let ty = match context.data_type(&typed.data_type) {
-        Some(Type::Builtin(BuiltinType::Numeric(Some(_)))) => {
-            Some(Type::Builtin(BuiltinType::Numeric(None)))
-        }
-        ty => ty,
-    };
-    match input(text, ty.as_ref(), context) {
+    let ty = context.data_type(&typed.data_type);
+    let ty = ty.as_ref().map(|ty| super::fold::literal_input_type(ty, context));
+    match input(text, ty.as_deref(), context) {
         Cast::Raises(sqlstate) => Some(sqlstate),
-        Cast::Folded(_) | Cast::Null | Cast::Unknown => None,
+        Cast::Folded(_) | Cast::Null | Cast::Unknown | Cast::Accepted => None,
     }
 }
 
@@ -197,7 +194,8 @@ pub(super) fn cast<C: Context>(
                         state.volatility.max(crate::coercion_volatility(state.context, &plan)?);
                 }
                 let collation = state.derived_collation([&source]);
-                Ok(crate::coercion::apply(state.context, source, &plan, true)?
+                Ok(state
+                    .coerce(source, &plan, true)?
                     .with_derived_collation(collation, state.context))
             }
             CastResolution::Missing => {

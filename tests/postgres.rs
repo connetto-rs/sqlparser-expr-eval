@@ -3108,6 +3108,102 @@ fn operator_resolution_raises_while_parsing() {
     }
 }
 
+/// PostgreSQL 18.7 refuses each of these over an empty table, a condition
+/// of another type than `boolean`, constructs whose inputs fall in different
+/// type categories and literals a column's type cannot read, and runs each
+/// sibling without its refused term.
+#[test]
+fn parse_refusals_hold_whatever_the_rows() {
+    let numeric = sqlparser_expr_eval::sql_values::postgres::NumericTypmod::new(3, 1);
+    let context = || {
+        Ctx::with_columns(vec![
+            ("n".into(), column(Type::Builtin(BuiltinType::Bigint), true)),
+            ("s".into(), column(Type::Builtin(BuiltinType::Text), true)),
+            ("b".into(), column(Type::Builtin(BuiltinType::Boolean), true)),
+            ("d".into(), column(Type::Builtin(BuiltinType::Date), true)),
+            ("ts".into(), column(Type::Builtin(BuiltinType::Timestamp(None)), true)),
+            ("tz".into(), column(Type::Builtin(BuiltinType::TimestampTz(None)), true)),
+            ("nu".into(), column(Type::Builtin(BuiltinType::Numeric(numeric)), true)),
+        ])
+    };
+    let misread = [
+        ("COALESCE(n, TRUE) = 1", pg::DATATYPE_MISMATCH),
+        ("b OR n", pg::DATATYPE_MISMATCH),
+        ("n > 0 OR n", pg::DATATYPE_MISMATCH),
+        ("n > 0 OR NOT n", pg::DATATYPE_MISMATCH),
+        ("n > 0 OR n IS TRUE", pg::DATATYPE_MISMATCH),
+        ("n > 0 OR CASE WHEN n THEN TRUE END", pg::DATATYPE_MISMATCH),
+        ("n > 0 OR (tz OR b)", pg::DATATYPE_MISMATCH),
+        ("n > 0 OR GREATEST(n, b) IS NULL", pg::DATATYPE_MISMATCH),
+        ("n > 0 OR ARRAY[n, b] IS NULL", pg::DATATYPE_MISMATCH),
+        ("n > 0 OR COALESCE(s, d) IS NULL", pg::DATATYPE_MISMATCH),
+        ("n > 0 OR CASE WHEN b THEN n ELSE s END IS NULL", pg::DATATYPE_MISMATCH),
+        ("CASE WHEN n > 0 THEN 1 ELSE 'x' END = 1", pg::INVALID_TEXT_REPRESENTATION),
+        ("COALESCE(n, 'x') = 1", pg::INVALID_TEXT_REPRESENTATION),
+        (
+            "(timestamptz '2024-01-31 23:00:00+00' IS NOT NULL) OR (n = 'abc')",
+            pg::INVALID_TEXT_REPRESENTATION,
+        ),
+        ("n > 0 OR n = 'abc'", pg::INVALID_TEXT_REPRESENTATION),
+        ("n > 0 OR d = 'garbage'", pg::INVALID_DATETIME_FORMAT),
+        ("n > 0 OR ts = '2024-13-45'", pg::DATETIME_FIELD_OVERFLOW),
+        ("n > 0 OR 1 = TRUE", pg::UNDEFINED_FUNCTION),
+    ]
+    .into_iter()
+    .map(|(sql, sqlstate)| (sql, sqlstate, read(context(), sql).parse_refusal()))
+    .filter(|(_, sqlstate, refusal)| *refusal != Some(Raises::Only(*sqlstate)))
+    .collect::<Vec<_>>();
+    assert!(misread.is_empty(), "{misread:#?}");
+    for sql in [
+        "COALESCE(n, 1) = 1",
+        "b OR n > 0",
+        "n > 0 OR n = '5'",
+        "n > 0 OR GREATEST(n, 1.5) IS NULL",
+        "n > 0 OR COALESCE(d, ts) IS NULL",
+        "n > 0 OR nu = '12345'",
+        "n / 0 = 1",
+    ] {
+        let evaluation = read(context(), sql);
+        assert_eq!(evaluation.parse_refusal(), None, "{sql}");
+        assert!(evaluation.may_be_null() || evaluation.may_be_true(), "{sql}");
+    }
+    assert_eq!(read(context(), "n / 0 = 1").raises(), Raises::Only(pg::DIVISION_BY_ZERO));
+    // A `timestamptz` written without an offset raises nothing while it is
+    // read, unless a `TimeZone` far enough out moves it past the range.
+    assert_eq!(
+        read(context(), "s = 'a' OR (tz > '2024-01-01' AND (NULL + NULL) IS NULL)").parse_refusal(),
+        Some(Raises::Only(pg::AMBIGUOUS_FUNCTION))
+    );
+    for sql in ["tz > '2024-01-01'", "timestamptz '2024-01-01' IS NOT NULL"] {
+        assert!(!read(context(), sql).may_raise(), "{sql}");
+    }
+    let edge = read(context(), "n > 0 OR tz > '294276-12-31 23:00'");
+    assert_eq!((edge.parse_refusal(), edge.may_raise()), (None, true));
+    // The literal compares as `numeric`, the modifier left to assignments.
+    assert!(!read(context(), "nu = '12345'").may_raise());
+}
+
+/// PostgreSQL 18.7 joins two enums, or two arrays of different elements,
+/// into no common type, refusing the join with a failed coercion, and reads
+/// an enum as a condition through a cast to `boolean` its owner may create.
+#[test]
+fn one_category_joins_only_through_a_conversion() {
+    for sql in [
+        "COALESCE(ARRAY[1], ARRAY[TRUE]) IS NULL",
+        "CASE WHEN TRUE THEN ARRAY[1] ELSE ARRAY[TRUE] END IS NULL",
+        "COALESCE(kind, mirror) IS NULL",
+        "GREATEST(kind, mirror) IS NULL",
+        "CASE WHEN TRUE THEN kind ELSE mirror END IS NULL",
+        "ARRAY[kind, mirror] IS NULL",
+    ] {
+        let refusal = read(kinds(None), sql).parse_refusal();
+        assert_eq!(refusal, Some(Raises::Only(pg::CANNOT_COERCE)), "{sql}");
+    }
+    for sql in ["CASE WHEN TRUE THEN kind ELSE kind END IS NULL", "kind AND TRUE"] {
+        assert_eq!(read(kinds(None), sql).parse_refusal(), None, "{sql}");
+    }
+}
+
 /// A catalog function the context declares to raise wherever it runs, such
 /// as `current_setting(text, boolean)`, which the planner may inline when
 /// `inlinable`.

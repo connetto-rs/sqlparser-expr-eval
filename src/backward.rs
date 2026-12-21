@@ -4198,6 +4198,14 @@ mod tests {
 
     #[test]
     fn a_non_boolean_subject_narrows_only_its_null() {
+        // PostgreSQL refuses a non-`boolean` condition, read here under a
+        // dialect that reads it as some `boolean`.
+        let implied_with = |context: ColumnContext, expression: &Expr, outcomes: Outcomes| {
+            let mut context = context;
+            let dialect = sqlparser::dialect::GenericDialect {};
+            implied(expression, outcomes, &dialect, &mut context, &Guarantees::new())
+                .expect("the context resolves")
+        };
         let expression = parse("x");
         // A `true` or `false` outcome narrows only the `NULL` possibility.
         let guarantees = implied_with(
@@ -4543,7 +4551,8 @@ mod tests {
         let context = ColumnContext::new()
             .with_column("s", unknown_column(Some(Type::Builtin(BuiltinType::Boolean))))
             .with_callee("f", strict_callee(Some(Type::Builtin(BuiltinType::Boolean))));
-        let guarantees = implied_with(context, &parse("NULL::text AND f(1) AND s"), Outcomes::NULL);
+        let guarantees =
+            implied_with(context, &parse("NULL::boolean AND f(1) AND s"), Outcomes::NULL);
         assert!(!guarantees.is_impossible());
         assert!(nullable(&guarantees, "s"));
     }

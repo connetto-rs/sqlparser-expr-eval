@@ -10,7 +10,7 @@ use sqlparser::ast::{
 use super::{State, fold, forward, functions};
 use crate::{
     CallArgument, Coercion, Context, Evaluation, MembershipElement, OperatorCoercions, Outcomes,
-    Raises, Type, Unlisted, Values, coerce,
+    Raises, Type, Unlisted, Values,
 };
 
 /// The result of a call or an operator the catalog does not resolve, of
@@ -27,28 +27,72 @@ pub(super) fn unresolved_operands<'expression, C: Context>(
         }
         values.push(value);
     }
-    let collation = state.derived_collation(&values);
-    Ok(Some(Evaluation::unknown(None).with_derived_collation(collation, state.context)))
+    Ok(Some(unresolved_values(state, &values)))
 }
 
-#[expect(clippy::type_complexity, reason = "the common type accompanies its converted inputs")]
+/// [`unresolved_operands`] of operands already read.
+fn unresolved_values<C: Context>(
+    state: &mut State<'_, C>,
+    values: &[Evaluation<C::Type>],
+) -> Evaluation<C::Type> {
+    if values.iter().any(Evaluation::always_raises) {
+        return Evaluation::raising(None, None);
+    }
+    let collation = state.derived_collation(values);
+    Evaluation::unknown(None).with_derived_collation(collation, state.context)
+}
+
+/// The common type of a construct's inputs.
+enum Common<Handle> {
+    /// The common type and the inputs converted to it.
+    Resolved(Type<Handle>, Vec<Evaluation<Handle>>),
+    /// The construct PostgreSQL refuses while it parses it.
+    Refused(Evaluation<Handle>),
+    /// The context does not resolve the common type, with the inputs where
+    /// they were read to tell.
+    Unresolved(Option<Vec<Evaluation<Handle>>>),
+}
+
 fn common<C: Context>(
     state: &mut State<'_, C>,
     kind: crate::CommonTypeKind,
     inputs: &[&Expr],
-) -> Result<Option<(Type<C::Type>, Vec<Evaluation<C::Type>>)>, C::Error> {
+) -> Result<Common<C::Type>, C::Error> {
     let Some(resolution) = state.context.common_type(kind, inputs)? else {
-        return Ok(None);
+        return mismatched_categories(state, kind, inputs);
     };
     if resolution.inputs.len() != inputs.len() {
-        return Ok(None);
+        return Ok(Common::Unresolved(None));
     }
     let mut values = Vec::with_capacity(inputs.len());
     for (expression, conversion) in inputs.iter().zip(&resolution.inputs) {
         let value = forward(state, expression)?;
-        values.push(coerce(state.context, value, conversion)?);
+        values.push(state.coerce(value, conversion, false)?);
     }
-    Ok(Some((resolution.target, values)))
+    Ok(Common::Resolved(resolution.target, values))
+}
+
+/// A construct whose common type the context does not resolve, refused as
+/// [`State::no_common_type`] refuses it.
+fn mismatched_categories<C: Context>(
+    state: &mut State<'_, C>,
+    kind: crate::CommonTypeKind,
+    inputs: &[&Expr],
+) -> Result<Common<C::Type>, C::Error> {
+    // An `IN` list without a common type compares each member alone.
+    if kind == crate::CommonTypeKind::Membership
+        || !state.dialect.resolves_operators_while_parsing()
+    {
+        return Ok(Common::Unresolved(None));
+    }
+    let mut values = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        values.push(forward(state, input)?);
+    }
+    Ok(match state.no_common_type(&values) {
+        Some(refused) => Common::Refused(refused),
+        None => Common::Unresolved(Some(values)),
+    })
 }
 
 fn common_call<C: Context>(
@@ -61,9 +105,18 @@ fn common_call<C: Context>(
     };
     let inputs: Vec<&Expr> =
         arguments.iter().filter_map(crate::syntax::argument_expression).collect();
-    let Some((target, values)) = common(state, kind, &inputs)? else {
-        let count = if kind == crate::CommonTypeKind::Coalesce { 1 } else { inputs.len() };
-        return unresolved_operands(state, inputs.iter().copied().take(count));
+    let (target, values) = match common(state, kind, &inputs)? {
+        Common::Resolved(target, values) => (target, values),
+        Common::Refused(refused) => return Ok(Some(refused)),
+        Common::Unresolved(values) => {
+            let count = if kind == crate::CommonTypeKind::Coalesce { 1 } else { inputs.len() };
+            return match values {
+                Some(values) => {
+                    Ok(Some(unresolved_values(state, &values[..count.min(values.len())])))
+                }
+                None => unresolved_operands(state, inputs.iter().copied().take(count)),
+            };
+        }
     };
     let collation = state.derived_collation(&values);
     if matches!(kind, crate::CommonTypeKind::Greatest | crate::CommonTypeKind::Least) {
@@ -119,9 +172,9 @@ fn nullif<C: Context>(
         return unresolved_operands(state, [left]);
     };
     let left_value = forward(state, left)?;
-    let left_value = operand(state.context, left_value, resolution.left.as_ref())?;
+    let left_value = operand(state, left_value, resolution.left.as_ref())?;
     let right_value = forward(state, right)?;
-    let right_value = operand(state.context, right_value, resolution.right.as_ref())?;
+    let right_value = operand(state, right_value, resolution.right.as_ref())?;
     let collation = state.derived_collation([&left_value, &right_value]);
     let comparison =
         operator_values(state, &resolution, left_value.clone(), right_value, Some((left, right)))?;
@@ -153,9 +206,13 @@ pub(super) fn evaluate<C: Context>(
     match expression {
         Expr::Array(array) => {
             let inputs: Vec<&Expr> = array.elem.iter().collect();
-            let Some((element, values)) = common(state, crate::CommonTypeKind::Array, &inputs)?
-            else {
-                return unresolved_operands(state, inputs);
+            let (element, values) = match common(state, crate::CommonTypeKind::Array, &inputs)? {
+                Common::Resolved(element, values) => (element, values),
+                Common::Refused(refused) => return Ok(Some(refused)),
+                Common::Unresolved(Some(values)) => {
+                    return Ok(Some(unresolved_values(state, &values)));
+                }
+                Common::Unresolved(None) => return unresolved_operands(state, inputs),
             };
             let collation = state.derived_collation(&values);
             // Sub-arrays of the common array type add a dimension.
@@ -171,7 +228,7 @@ pub(super) fn evaluate<C: Context>(
                 return unresolved_operands(state, [expr.as_ref()]);
             };
             let input = forward(state, expr)?;
-            let input = operand(state.context, input, resolution.right.as_ref())?;
+            let input = operand(state, input, resolution.right.as_ref())?;
             let Some(description) = state.context.operator(&resolution.operator)? else {
                 return Ok(Some(Evaluation::unknown(None)));
             };
@@ -252,8 +309,7 @@ pub(super) fn evaluate<C: Context>(
                         return Ok(Some(Evaluation::unknown(None)));
                     };
                     let value = forward(state, expression)?;
-                    return crate::coercion::apply(state.context, value, &conversion, true)
-                        .map(Some);
+                    return state.coerce(value, &conversion, true).map(Some);
                 }
             };
             let Some(callee) = state.context.function(&resolution.function)? else {
@@ -282,7 +338,7 @@ pub(super) fn evaluate<C: Context>(
                 } else {
                     return Ok(Some(Evaluation::unknown(None)));
                 };
-                values.push(operand(state.context, value, conversion.as_ref())?);
+                values.push(operand(state, value, conversion.as_ref())?);
             }
             let Some(values) = bind_arguments(values, resolution.parameters, arguments) else {
                 return Ok(Some(Evaluation::unknown(None)));
@@ -314,7 +370,7 @@ pub(super) fn evaluate<C: Context>(
             let mut values = Vec::with_capacity(operands.len());
             for (expression, conversion) in operands.into_iter().zip(&resolution.arguments) {
                 let value = forward(state, expression)?;
-                values.push(operand(state.context, value, conversion.as_ref())?);
+                values.push(operand(state, value, conversion.as_ref())?);
             }
             let collation = state.derived_collation(&values);
             Ok(Some(functions::resolved_callees(
@@ -385,12 +441,12 @@ pub(super) fn evaluate<C: Context>(
 }
 
 fn operand<C: Context>(
-    context: &mut C,
+    state: &mut State<'_, C>,
     value: Evaluation<C::Type>,
     conversion: Option<&Coercion<C::Cast, C::Type>>,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     match conversion {
-        Some(conversion) => coerce(context, value, conversion),
+        Some(conversion) => state.coerce(value, conversion, false),
         None => Ok(value),
     }
 }
@@ -402,8 +458,8 @@ pub(super) fn operator<C: Context>(
     right: Evaluation<C::Type>,
     expressions: Option<(&Expr, &Expr)>,
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    let left = operand(state.context, left, resolution.left.as_ref())?;
-    let right = operand(state.context, right, resolution.right.as_ref())?;
+    let left = operand(state, left, resolution.left.as_ref())?;
+    let right = operand(state, right, resolution.right.as_ref())?;
     operator_values(state, resolution, left, right, expressions)
 }
 
@@ -549,9 +605,25 @@ fn conditional<C: Context>(
 ) -> Result<Option<Evaluation<C::Type>>, C::Error> {
     let inputs: Vec<&Expr> =
         default.into_iter().chain(conditions.iter().map(|branch| &branch.result)).collect();
-    let Some((target, results)) = common(state, crate::CommonTypeKind::Case, &inputs)? else {
-        let input = tested.or_else(|| conditions.first().map(|branch| &branch.condition));
-        return unresolved_operands(state, input);
+    let (target, results) = match common(state, crate::CommonTypeKind::Case, &inputs)? {
+        Common::Resolved(target, results) => (target, results),
+        Common::Refused(refused) => {
+            // PostgreSQL reads every condition before it joins the results.
+            if let Some(tested) = tested {
+                forward(state, tested)?;
+            }
+            for branch in conditions {
+                let condition = forward(state, &branch.condition)?;
+                if tested.is_none() {
+                    state.as_condition(condition);
+                }
+            }
+            return Ok(Some(refused));
+        }
+        Common::Unresolved(_) => {
+            let input = tested.or_else(|| conditions.first().map(|branch| &branch.condition));
+            return unresolved_operands(state, input);
+        }
     };
     // PostgreSQL compares a placeholder carrying the tested value's
     // collation implicitly.
@@ -664,7 +736,7 @@ fn quantified<C: Context>(
             let mut element_type = None;
             for (expression, conversion) in array.elem.iter().zip(conversions) {
                 let value = forward(state, expression)?;
-                let value = operand(state.context, value, conversion.as_ref())?;
+                let value = operand(state, value, conversion.as_ref())?;
                 raises |= value.raises();
                 element_type = value.ty().cloned();
                 if value.is_always_null() {
@@ -683,7 +755,7 @@ fn quantified<C: Context>(
             .with_raises(raises)
         }
     };
-    let right = operand(state.context, right, array.as_ref())?;
+    let right = operand(state, right, array.as_ref())?;
     Ok(Some(compare_array(state, &comparison, &left, &right, any)?))
 }
 
@@ -716,13 +788,13 @@ fn pattern_match<C: Context>(
         return unresolved_operands(state, [subject, pattern].into_iter().chain(escape));
     };
     let subject = forward(state, subject)?;
-    let subject = operand(state.context, subject, resolution.subject.as_ref())?;
+    let subject = operand(state, subject, resolution.subject.as_ref())?;
     let pattern = forward(state, pattern)?;
-    let pattern = operand(state.context, pattern, resolution.pattern.as_ref())?;
+    let pattern = operand(state, pattern, resolution.pattern.as_ref())?;
     let pattern = if let Some(function) = &resolution.escape_function {
         if let Some(escape) = escape {
             let value = forward(state, escape)?;
-            let escape = operand(state.context, value, resolution.escape.as_ref())?;
+            let escape = operand(state, value, resolution.escape.as_ref())?;
             let collation = state.derived_collation([&pattern, &escape]);
             function_value(state.context, function, &[pattern, escape], collation)?
         } else {
@@ -778,7 +850,7 @@ fn compare_array<C: Context>(
         let outcomes = outcomes.union(empty).union(compared.outcomes());
         return Ok(Evaluation::condition(outcomes, raises | compared.raises()));
     };
-    let left = operand(state.context, left.clone(), comparison.left.as_ref())?;
+    let left = operand(state, left.clone(), comparison.left.as_ref())?;
     for value in arrays {
         let sql_values::postgres::PgValue::Array(array) = value else {
             return Ok(Evaluation::unknown(Type::Builtin(BuiltinType::Boolean)));
@@ -789,7 +861,7 @@ fn compare_array<C: Context>(
                 Some(value) => Evaluation::known(value.clone(), element_type.clone()),
                 None => Evaluation::null(element_type.clone()),
             };
-            let value = operand(state.context, value, comparison.right.as_ref())?;
+            let value = operand(state, value, comparison.right.as_ref())?;
             let compared = operator_values(state, comparison, left.clone(), value, None)?;
             raises |= compared.raises();
             reading = if any {
@@ -839,7 +911,7 @@ fn membership<C: Context>(
                 };
             }
             MembershipElement::Array(conversion) => {
-                array_values.push(operand(state.context, member_value, conversion.as_ref())?);
+                array_values.push(operand(state, member_value, conversion.as_ref())?);
             }
         }
     }
@@ -849,7 +921,7 @@ fn membership<C: Context>(
             .and_then(|value| value.ty())
             .and_then(|element| element.array(state.context));
         let constructed = construct_array(&array_values, array_type);
-        let converted = operand(state.context, constructed, array.array.as_ref())?;
+        let converted = operand(state, constructed, array.array.as_ref())?;
         let compared = compare_array(state, &array.comparison, &value, &converted, !negated)?;
         raises |= compared.raises();
         outcomes = if negated {

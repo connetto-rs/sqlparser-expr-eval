@@ -75,7 +75,11 @@ pub(super) fn name_recognised<C: Context>(
     let Some((resolved, unsure)) = resolved_type(argument_evaluations, context) else {
         // `NULLIF` compares through `=`, the others resolve a common type,
         // both while PostgreSQL parses the call.
-        let refusal = if name == "nullif" { pg::UNDEFINED_FUNCTION } else { pg::DATATYPE_MISMATCH };
+        let refusal = if name == "nullif" {
+            pg::UNDEFINED_FUNCTION
+        } else {
+            unjoined(argument_evaluations, context)
+        };
         return Some(Evaluation::refused(first.ty().cloned(), refusal));
     };
     let ty = if name == "nullif"
@@ -330,12 +334,58 @@ fn coerce<C: Context>(
     }
 }
 
-/// The type PostgreSQL reads the arguments as and whether that reading may
-/// raise, `None` for a mix of type categories it refuses.
-fn resolved_type<C: Context>(
-    argument_evaluations: &[Evaluation<C::Type>],
+/// What PostgreSQL raises while it parses `inputs` joined into one type, as
+/// `COALESCE`, `GREATEST`, `LEAST`, `CASE` and `ARRAY` join them, `None`
+/// where they join or a catalog decides it.
+pub(crate) fn join_refusal<'e, C: Context>(
+    inputs: impl IntoIterator<Item = &'e Evaluation<C::Type>> + Clone,
     context: &C,
-) -> Option<(Option<Type<C::Type>>, bool)> {
+) -> Option<sqlstate::SqlState>
+where
+    C::Type: 'e,
+{
+    if context.has_catalog() || resolved_type(inputs.clone(), context).is_some() {
+        return None;
+    }
+    Some(unjoined(inputs, context))
+}
+
+/// What PostgreSQL raises on `inputs` it joins into no common type, a
+/// mismatch for inputs in different type categories and a failed coercion
+/// for inputs of one category none of which converts implicitly to another.
+fn unjoined<'e, C: Context>(
+    inputs: impl IntoIterator<Item = &'e Evaluation<C::Type>>,
+    context: &C,
+) -> sqlstate::SqlState
+where
+    C::Type: 'e,
+{
+    if mismatched_categories(inputs, context) { pg::DATATYPE_MISMATCH } else { pg::CANNOT_COERCE }
+}
+
+/// Whether the typed `inputs` fall in different type categories, which
+/// PostgreSQL never joins into a common type.
+pub(crate) fn mismatched_categories<'e, C: Context>(
+    inputs: impl IntoIterator<Item = &'e Evaluation<C::Type>>,
+    context: &C,
+) -> bool
+where
+    C::Type: 'e,
+{
+    let mut categories =
+        inputs.into_iter().filter_map(|input| input.scalar(context).type_category());
+    categories.next().is_some_and(|first| categories.any(|category| category != first))
+}
+
+/// The type PostgreSQL reads the arguments as and whether that reading may
+/// raise, `None` for a mix of types it refuses.
+fn resolved_type<'e, C: Context>(
+    argument_evaluations: impl IntoIterator<Item = &'e Evaluation<C::Type>> + Clone,
+    context: &C,
+) -> Option<(Option<Type<C::Type>>, bool)>
+where
+    C::Type: 'e,
+{
     if context.has_catalog() {
         return None;
     }
@@ -344,7 +394,7 @@ fn resolved_type<C: Context>(
     let mut collation = None;
     let mut seen = false;
     let mut unresolved = false;
-    for evaluation in argument_evaluations {
+    for evaluation in argument_evaluations.clone() {
         if evaluation.is_untyped() {
             continue;
         }
@@ -369,7 +419,7 @@ fn resolved_type<C: Context>(
             }
         };
     }
-    if argument_evaluations.iter().any(|evaluation| evaluation.ty() != resolved.as_ref()) {
+    if argument_evaluations.into_iter().any(|evaluation| evaluation.ty() != resolved.as_ref()) {
         resolved = resolved.map(crate::forward::fold::without_numeric_typmod);
     }
     Some((if seen { resolved } else { Some(Type::Builtin(BuiltinType::Text)) }, unsure))

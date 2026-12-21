@@ -1,6 +1,6 @@
 //! Operators, forward: comparisons, arithmetic and string concatenation.
 
-use alloc::{collections::BTreeSet, string::String, vec::Vec};
+use alloc::{borrow::Cow, collections::BTreeSet, string::String, vec::Vec};
 use core::{cmp::Ordering, fmt::Debug, ops::Bound};
 
 use sql_values::postgres::{BuiltinType, PgNumeric, PgValue};
@@ -315,6 +315,23 @@ pub(crate) fn reinterpret_unknown<C: Context>(
     read_unknown(evaluation, target, context).0
 }
 
+/// The type whose input function PostgreSQL reads an untyped literal of
+/// `target` with while it parses, `target` without its modifier save for an
+/// `interval`'s, so that only a cast or an assignment enforces the modifier.
+pub(crate) fn literal_input_type<'t, C: Context>(
+    target: &'t Type<C::Type>,
+    context: &C,
+) -> Cow<'t, Type<C::Type>> {
+    match scalar::cast_target(Some(target), context) {
+        Some(builtin)
+            if !matches!(builtin, BuiltinType::Interval(_)) && builtin.pg_type() != builtin =>
+        {
+            Cow::Owned(Type::Builtin(builtin.pg_type()))
+        }
+        _ => Cow::Borrowed(target),
+    }
+}
+
 /// [`reinterpret_unknown`] with what reading a constant untyped literal
 /// raises, which PostgreSQL raises while it parses the expression.
 pub(crate) fn read_unknown<C: Context>(
@@ -322,6 +339,8 @@ pub(crate) fn read_unknown<C: Context>(
     target: Option<&Type<C::Type>>,
     context: &C,
 ) -> (Evaluation<C::Type>, Parsing) {
+    let input = target.map(|target| literal_input_type(target, context));
+    let target = input.as_deref();
     if evaluation.scalar(context) != ScalarType::UnknownLiteral
         || target.is_some_and(|target| target.scalar(context).is_text())
     {
@@ -331,7 +350,7 @@ pub(crate) fn read_unknown<C: Context>(
         let fold = scalar::cast_datums(listed, |datum| {
             scalar::cast(datum, evaluation.ty(), target, context)
         });
-        let read = fold.raises | Raises::Any.when(fold.undecided);
+        let read = fold.raises | Raises::Any.when(fold.undecided_raise);
         let values = if fold.undecided {
             Values::Unlisted(Unlisted::any())
         } else {
@@ -3199,7 +3218,8 @@ mod tests {
     }
 
     /// An untyped literal reads as the `boolean` its input gives, and another
-    /// type as any `boolean` an engine may coerce it to.
+    /// type as any `boolean` an engine may coerce it to, which PostgreSQL
+    /// refuses.
     #[test]
     fn a_condition_reads_its_operand_as_boolean() {
         let read = |sql: &str| read(ColumnContext::new(), sql);
@@ -3208,8 +3228,12 @@ mod tests {
         assert!(read("NOT 't'").may_be_false());
         assert!(!read("'t' OR false").may_raise());
         assert!(read("'a' AND true").may_raise());
-        let integer = read("1 AND true");
+        let integer = crate::test_context::read_default(ColumnContext::new(), "1 AND true");
         assert!(integer.may_raise() && integer.may_be_true());
+        assert_eq!(
+            read("1 AND true").parse_refusal(),
+            Some(Raises::Only(sqlstate::pg::DATATYPE_MISMATCH))
+        );
     }
 
     /// A term that decides an `AND` or an `OR` may be read before a raising
