@@ -931,6 +931,8 @@ fn a_catalog_reads_parse_refusals_whatever_the_rows() {
         ("COALESCE(n, '5') = 1", None),
         // The owner of an enum may create its cast to `boolean`.
         ("n > 0 OR m", None),
+        ("n > 0 OR n = ANY(n)", pg(sqlstate::pg::WRONG_OBJECT_TYPE)),
+        ("n = ANY(ARRAY[n])", None),
     ] {
         assert_eq!(read(&postgres, sql).parse_refusal(), refusal, "{sql}");
     }
@@ -943,9 +945,14 @@ fn a_catalog_reads_parse_refusals_whatever_the_rows() {
     assert_eq!(overflow.parse_refusal(), None);
     assert_eq!(overflow.raises(), Raises::Only(sqlstate::pg::NUMERIC_VALUE_OUT_OF_RANGE));
     let generic = sqlparser::dialect::GenericDialect {};
-    for sql in
-        ["n > 0 OR n = 'abc'", "b OR n", "COALESCE(n, TRUE) = 1", "ARRAY[n, TRUE] IS NULL", "'abc'"]
-    {
+    for sql in [
+        "n = ANY(n)",
+        "n > 0 OR n = 'abc'",
+        "b OR n",
+        "COALESCE(n, TRUE) = 1",
+        "ARRAY[n, TRUE] IS NULL",
+        "'abc'",
+    ] {
         assert_eq!(read(&generic, sql).parse_refusal(), None, "{sql}");
     }
 }

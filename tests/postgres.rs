@@ -3183,6 +3183,34 @@ fn parse_refusals_hold_whatever_the_rows() {
     assert!(!read(context(), "nu = '12345'").may_raise());
 }
 
+/// PostgreSQL 18.7 refuses `ANY` and `ALL` over a typed operand of another
+/// type than an array, and reads an untyped one as an array.
+#[test]
+fn any_and_all_take_an_array_on_their_right() {
+    let context = || {
+        Ctx::with_columns(vec![
+            ("n".into(), column(Type::Builtin(BuiltinType::Bigint), true)),
+            ("s".into(), column(Type::Builtin(BuiltinType::Text), true)),
+        ])
+    };
+    for (sql, refusal) in [
+        ("n = ANY(CAST(1 AS integer))", Some(Raises::Only(pg::WRONG_OBJECT_TYPE))),
+        ("n = ANY(CAST(NULL AS integer))", Some(Raises::Only(pg::WRONG_OBJECT_TYPE))),
+        ("n = ALL(n)", Some(Raises::Only(pg::WRONG_OBJECT_TYPE))),
+        ("n = SOME(1)", Some(Raises::Only(pg::WRONG_OBJECT_TYPE))),
+        ("n > 0 OR s = ANY(s)", Some(Raises::Only(pg::WRONG_OBJECT_TYPE))),
+        ("n = ANY('x')", Some(Raises::Only(pg::INVALID_TEXT_REPRESENTATION))),
+        ("n = ANY(NULL)", None),
+        ("n = ANY('{1,2}')", None),
+        ("n = ANY(ARRAY[1])", None),
+        ("n = ANY(NULL::bigint[])", None),
+    ] {
+        assert_eq!(read(context(), sql).parse_refusal(), refusal, "{sql}");
+    }
+    let refusal = read(kinds(None), "kind = ANY(kind)").parse_refusal();
+    assert_eq!(refusal, Some(Raises::Only(pg::WRONG_OBJECT_TYPE)));
+}
+
 /// PostgreSQL 18.7 joins two enums, or two arrays of different elements,
 /// into no common type, refusing the join with a failed coercion, and reads
 /// an enum as a condition through a cast to `boolean` its owner may create.

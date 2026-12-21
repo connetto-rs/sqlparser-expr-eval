@@ -400,6 +400,34 @@ impl<C: Context> State<'_, C> {
         }
     }
 
+    /// The refusal of `operand` on the right of `ANY` or `ALL` where it is a
+    /// typed value of a built-in or enum type other than an array, where the
+    /// dialect reads the operand's type while it parses, recorded for the
+    /// node being read.
+    pub(super) fn non_array_operand(
+        &mut self,
+        operand: &Evaluation<C::Type>,
+    ) -> Option<Evaluation<C::Type>> {
+        if !self.dialect.resolves_operators_while_parsing() || operand.is_untyped() {
+            return None;
+        }
+        let scalar = operand.scalar(self.context);
+        let builtin = crate::scalar::cast_target(operand.ty(), self.context);
+        let array = match builtin {
+            Some(builtin) => {
+                crate::Type::<C::Type>::Builtin(builtin).element(self.context).is_some()
+            }
+            None => scalar != ScalarType::Enum,
+        };
+        if array {
+            return None;
+        }
+        let boolean = crate::Type::Builtin(sql_values::postgres::BuiltinType::Boolean);
+        let refused = Evaluation::refused(boolean, pg::WRONG_OBJECT_TYPE);
+        self.parse(refused.parsing());
+        Some(refused)
+    }
+
     /// `expression` read as a condition, as [`Self::as_condition`] reads it.
     pub(super) fn condition(&mut self, expression: &Expr) -> Result<Evaluation<C::Type>, C::Error> {
         let evaluation = forward(self, expression)?;

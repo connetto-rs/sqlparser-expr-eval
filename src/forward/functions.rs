@@ -2133,6 +2133,9 @@ fn array_operand<C: Context>(
     };
     let mut raises = value.raises() | operand.raises();
     let Some(element) = operand.ty().and_then(|ty| ty.element(state.context)) else {
+        if let Some(refused) = state.non_array_operand(&operand) {
+            return refused;
+        }
         // An unmodelled type may be an array, and no other type is.
         let array =
             matches!(operand.scalar(state.context), ScalarType::Other | ScalarType::Unknown);

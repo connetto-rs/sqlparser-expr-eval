@@ -5507,7 +5507,7 @@ mod tests {
         let guarantees = implied_with(
             ColumnContext::new()
                 .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
-                .with_column("y", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
+                .with_column("y", unknown_column(Some(Type::Builtin(BuiltinType::TextArray)))),
             &parse("x = ANY (y)"),
             Outcomes::TRUE,
         );
@@ -5516,7 +5516,7 @@ mod tests {
         let guarantees = implied_with(
             ColumnContext::new()
                 .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
-                .with_column("y", unknown_column(Some(Type::Builtin(BuiltinType::Text)))),
+                .with_column("y", unknown_column(Some(Type::Builtin(BuiltinType::TextArray)))),
             &parse("x = ALL (y)"),
             Outcomes::TRUE,
         );
