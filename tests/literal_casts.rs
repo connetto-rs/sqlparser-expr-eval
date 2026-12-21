@@ -190,8 +190,9 @@ type Columns = Vec<(String, Evaluation<String>)>;
 struct Scoped {
     row: Ctx,
     tables: Vec<(&'static str, Columns)>,
-    /// The tables of the entered selects, innermost last.
-    entered: Vec<usize>,
+    /// The tables of the entered selects with the name each exposes,
+    /// innermost last.
+    entered: Vec<(usize, String)>,
 }
 
 impl Scoped {
@@ -241,16 +242,17 @@ impl Context for Scoped {
         let scopes = self
             .entered
             .iter()
+            .enumerate()
             .rev()
-            .map(|&table| (self.tables[table].0, &self.tables[table].1))
-            .chain([("docs", &self.row.columns)]);
-        for (table, columns) in scopes {
-            if qualifier.is_some_and(|qualifier| qualifier.value != table) {
+            .map(|(depth, (table, exposed))| (depth + 1, exposed.as_str(), &self.tables[*table].1))
+            .chain([(0, "docs", &self.row.columns)]);
+        for (depth, exposed, columns) in scopes {
+            if qualifier.is_some_and(|qualifier| qualifier.value != exposed) {
                 continue;
             }
             let found = columns.iter().find(|(column, _)| *column == name.value);
             if let Some((column, evaluation)) = found {
-                let reference = format!("{table}.{column}");
+                let reference = format!("{depth}:{exposed}.{column}");
                 return Ok(Some(Resolved { reference, evaluation: evaluation.clone() }));
             }
             if qualifier.is_some() {
@@ -268,7 +270,7 @@ impl Context for Scoped {
         let [from] = select.from.as_slice() else {
             return Ok(false);
         };
-        let TableFactor::Table { name, .. } = &from.relation else {
+        let TableFactor::Table { name, alias, .. } = &from.relation else {
             return Ok(false);
         };
         let Some(name) = name.0.last().and_then(ObjectNamePart::as_ident) else {
@@ -283,7 +285,8 @@ impl Context for Scoped {
         if !from.joins.is_empty() {
             return Ok(false);
         }
-        self.entered.push(table);
+        let exposed = alias.as_ref().map_or(&name.value, |alias| &alias.name.value).clone();
+        self.entered.push((table, exposed));
         Ok(true)
     }
 
@@ -471,6 +474,117 @@ fn a_qualifier_the_bare_name_may_not_resolve_through_is_kept() {
         "EXISTS (SELECT 1 FROM members WHERE (members).team IS NULL)",
     ] {
         assert_bare_scoped(kept, kept);
+    }
+}
+
+/// `Scoped::docs` with `docs` also a table a subquery reads.
+fn docs_twice() -> Scoped {
+    let mut context = Scoped::docs();
+    let columns = context.row.columns.clone();
+    context.tables.push(("docs", columns));
+    context
+}
+
+fn assert_ranges(stored: &str, written: &str) {
+    let mut context = docs_twice();
+    let rewritten = bare_literals(parse(stored), None, &mut context).expect("the columns resolve");
+    assert_eq!(rewritten.to_string(), parse(written).to_string(), "{stored}");
+}
+
+/// Each stored spelling is the one PostgreSQL 18 prints for the written one,
+/// naming the table a subquery repeats `docs_1`.
+#[test]
+fn a_range_name_invented_for_a_repeated_table_is_dropped() {
+    for (stored, written) in [
+        (
+            "EXISTS (SELECT 1 FROM docs docs_1 WHERE docs_1.owner = 'eng'::text)",
+            "EXISTS (SELECT 1 FROM docs WHERE owner = 'eng')",
+        ),
+        (
+            "owner IN (SELECT docs_1.owner FROM docs docs_1 ORDER BY docs_1.luck)",
+            "owner IN (SELECT owner FROM docs ORDER BY docs.luck)",
+        ),
+        ("EXISTS (SELECT docs_1.* FROM docs docs_1)", "EXISTS (SELECT docs.* FROM docs)"),
+        (
+            "EXISTS (SELECT 1 FROM charms WHERE EXISTS (SELECT 1 FROM docs docs_1 WHERE docs_1.luck = charms.luck))",
+            "EXISTS (SELECT 1 FROM charms WHERE EXISTS (SELECT 1 FROM docs WHERE luck = charms.luck))",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM ledger ledger_1 WHERE ledger_1.owner = 'eng')",
+            "EXISTS (SELECT 1 FROM ledger WHERE ledger.owner = 'eng')",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM docs docs_1 WHERE docs_1.owner = 'a' UNION SELECT 1 FROM docs docs_2 WHERE docs_2.owner = 'b')",
+            "EXISTS (SELECT 1 FROM docs WHERE owner = 'a' UNION SELECT 1 FROM docs WHERE owner = 'b')",
+        ),
+        (
+            "EXISTS (( SELECT 1 FROM docs docs_1 WHERE (docs_1.owner = 'a'::text) LIMIT 1) UNION SELECT 1 FROM docs docs_1 WHERE (docs_1.owner = 'b'::text))",
+            "EXISTS ((SELECT 1 FROM docs WHERE (owner = 'a') LIMIT 1) UNION SELECT 1 FROM docs WHERE (owner = 'b'))",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM docs docs_1 WHERE (docs_1.owner = 'x'::text) AND EXISTS (SELECT 1 FROM public.charms WHERE (public.charms.* IS NOT NULL)))",
+            "EXISTS (SELECT 1 FROM docs WHERE (owner = 'x') AND EXISTS (SELECT 1 FROM public.charms WHERE (public.charms.* IS NOT NULL)))",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM docs docs_1 WHERE (docs_1.* IS NOT NULL))",
+            "EXISTS (SELECT 1 FROM docs WHERE (docs.* IS NOT NULL))",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM docs docs_1 WHERE ((docs_1.luck)::double precision IN ( SELECT charms.luck FROM charms)))",
+            "EXISTS (SELECT 1 FROM docs WHERE ((luck)::double precision IN (SELECT luck FROM charms)))",
+        ),
+    ] {
+        assert_ranges(stored, written);
+        assert_ranges(written, written);
+    }
+}
+
+/// A range name stays where dropping it would let a reference to the outer
+/// `docs` reach the inner one, where two ranges would expose one name, and
+/// where it names the columns or was not invented for the table.
+#[test]
+fn a_range_name_the_bare_table_name_would_rebind_is_kept() {
+    for (stored, written) in [
+        (
+            "EXISTS (SELECT 1 FROM docs docs_1 WHERE docs_1.owner = docs.owner)",
+            "EXISTS (SELECT 1 FROM docs docs_1 WHERE owner = docs.owner)",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM docs docs_1 WHERE EXISTS (SELECT 1 FROM charms WHERE charms.luck = docs.luck))",
+            "EXISTS (SELECT 1 FROM docs docs_1 WHERE EXISTS (SELECT 1 FROM charms WHERE luck = docs.luck))",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM docs docs_1 WHERE f(docs) AND docs_1.owner = 'x')",
+            "EXISTS (SELECT 1 FROM docs docs_1 WHERE f(docs) AND owner = 'x')",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM docs docs_1 WHERE (docs_1.owner = 'a'::text) UNION SELECT 1 FROM docs docs_1 WHERE (docs_1.owner = docs.owner))",
+            "EXISTS (SELECT 1 FROM docs WHERE (owner = 'a') UNION SELECT 1 FROM docs docs_1 WHERE (owner = docs.owner))",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM docs docs_1, docs docs_2 WHERE docs_1.owner = docs_2.owner)",
+            "EXISTS (SELECT 1 FROM docs docs_1, docs docs_2 WHERE docs_1.owner = docs_2.owner)",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM docs docs_1 WHERE EXISTS (SELECT 1 FROM ledger docs_1 WHERE docs_1.owner = 'x'))",
+            "EXISTS (SELECT 1 FROM docs docs_1 WHERE EXISTS (SELECT 1 FROM ledger docs_1 WHERE docs_1.owner = 'x'))",
+        ),
+        ("EXISTS (SELECT docs_1 FROM docs docs_1)", "EXISTS (SELECT docs_1 FROM docs docs_1)"),
+        (
+            "EXISTS (SELECT 1 FROM docs docs_1(o, l) WHERE docs_1.o = 'x')",
+            "EXISTS (SELECT 1 FROM docs docs_1(o, l) WHERE docs_1.o = 'x')",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM docs earlier WHERE earlier.owner = 'x')",
+            "EXISTS (SELECT 1 FROM docs earlier WHERE owner = 'x')",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM docs docs_x WHERE docs_x.owner = 'x')",
+            "EXISTS (SELECT 1 FROM docs docs_x WHERE owner = 'x')",
+        ),
+    ] {
+        assert_ranges(stored, written);
+        assert_ranges(written, written);
     }
 }
 

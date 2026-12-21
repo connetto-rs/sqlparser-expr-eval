@@ -2399,7 +2399,7 @@ fn plain(select: &Select) -> bool {
 }
 
 /// Applies PostgreSQL folding to an identifier.
-fn normalize_identifier(value: &str, quoted: bool) -> Cow<'_, str> {
+pub(crate) fn normalize_identifier(value: &str, quoted: bool) -> Cow<'_, str> {
     if quoted || !value.bytes().any(|byte| byte.is_ascii_uppercase()) {
         Cow::Borrowed(value)
     } else {

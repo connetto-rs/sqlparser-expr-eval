@@ -24,6 +24,7 @@ mod pattern_lengths;
 mod postgres;
 pub mod predicate;
 mod raises;
+mod range_names;
 mod relation;
 mod resolution;
 mod resolution_effects;
