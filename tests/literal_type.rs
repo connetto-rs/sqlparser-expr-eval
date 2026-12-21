@@ -45,6 +45,18 @@ fn postgres_literal_types() {
 }
 
 #[test]
+fn a_number_token_carrying_its_minus_is_typed_with_its_sign() {
+    for (digits, expected) in [
+        ("-7", BuiltinType::Integer),
+        ("-2147483648", BuiltinType::Integer),
+        ("-9223372036854775808", BuiltinType::Bigint),
+        ("-9223372036854775809", BuiltinType::Numeric(None)),
+    ] {
+        assert_eq!(literal_type(&Value::Number(digits.into(), false)), Some(expected), "{digits}");
+    }
+}
+
+#[test]
 fn unsupported_values_have_no_postgres_type() {
     for value in [
         Value::Placeholder("$1".into()),

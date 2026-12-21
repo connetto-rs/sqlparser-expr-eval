@@ -14,7 +14,10 @@ use sqlparser::ast::Value;
 #[must_use]
 pub fn literal_type(value: &Value) -> Option<BuiltinType> {
     Some(match value {
-        Value::Number(digits, _) => return number_literal_type(digits, false),
+        Value::Number(text, _) => {
+            let (digits, negative) = unsigned_number(text, false);
+            return number_literal_type(digits, negative);
+        }
         Value::Boolean(_) => BuiltinType::Boolean,
         Value::SingleQuotedString(_)
         | Value::EscapedStringLiteral(_)
@@ -27,4 +30,10 @@ pub fn literal_type(value: &Value) -> Option<BuiltinType> {
         }
         _ => return None,
     })
+}
+
+/// The digits of the numeric literal `text` and whether the number is negative,
+/// a minus leading `text` negating `negated` once more.
+pub(crate) fn unsigned_number(text: &str, negated: bool) -> (&str, bool) {
+    text.strip_prefix('-').map_or((text, negated), |digits| (digits, !negated))
 }

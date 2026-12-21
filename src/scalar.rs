@@ -584,9 +584,13 @@ pub(crate) fn text_length(value: &PgValue) -> Option<u64> {
 /// fits, `int8` when it fits, and `numeric` otherwise, while a literal with a
 /// point or an exponent is `numeric`.
 pub(crate) fn number_literal(text: &str, negated: bool) -> Option<(PgValue, BuiltinType)> {
-    let ty = number_literal_type(text, negated)?;
-    let constant =
-        if negated { number_constant(&alloc::format!("-{text}")) } else { number_constant(text) };
+    let (digits, negative) = crate::literal_type::unsigned_number(text, negated);
+    let ty = number_literal_type(digits, negative)?;
+    let constant = if negative {
+        number_constant(&alloc::format!("-{digits}"))
+    } else {
+        number_constant(digits)
+    };
     let constant = constant.ok()?;
     let Cast::Folded(datum) = folded(constant) else { return None };
     Some((datum, ty))
