@@ -350,7 +350,7 @@ pub(crate) fn read_unknown<C: Context>(
         let fold = scalar::cast_datums(listed, |datum| {
             scalar::cast(datum, evaluation.ty(), target, context)
         });
-        let read = fold.raises | Raises::Any.when(fold.undecided);
+        let read = fold.raises | Raises::Any.when(fold.undecided_raise);
         let values = if fold.undecided {
             Values::Unlisted(Unlisted::any())
         } else {

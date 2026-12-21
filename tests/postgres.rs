@@ -3168,6 +3168,17 @@ fn parse_refusals_hold_whatever_the_rows() {
         assert!(evaluation.may_be_null() || evaluation.may_be_true(), "{sql}");
     }
     assert_eq!(read(context(), "n / 0 = 1").raises(), Raises::Only(pg::DIVISION_BY_ZERO));
+    // A `timestamptz` written without an offset raises nothing while it is
+    // read, unless a `TimeZone` far enough out moves it past the range.
+    assert_eq!(
+        read(context(), "s = 'a' OR (tz > '2024-01-01' AND (NULL + NULL) IS NULL)").parse_refusal(),
+        Some(Raises::Only(pg::AMBIGUOUS_FUNCTION))
+    );
+    for sql in ["tz > '2024-01-01'", "timestamptz '2024-01-01' IS NOT NULL"] {
+        assert!(!read(context(), sql).may_raise(), "{sql}");
+    }
+    let edge = read(context(), "n > 0 OR tz > '294276-12-31 23:00'");
+    assert_eq!((edge.parse_refusal(), edge.may_raise()), (None, true));
     // The literal compares as `numeric`, the modifier left to assignments.
     assert!(!read(context(), "nu = '12345'").may_raise());
 }

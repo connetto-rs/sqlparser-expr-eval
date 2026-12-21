@@ -56,7 +56,8 @@ pub(super) fn cast<C: Context>(
                 scalar::cast(datum, source.ty(), to.as_ref(), context)
             });
             let read = fold.raises
-                | Raises::Any.when(fold.undecided && cast_raises(source, to.as_ref(), context));
+                | Raises::Any
+                    .when(fold.undecided_raise && cast_raises(source, to.as_ref(), context));
             raises |= read;
             null |= fold.null;
             let values = if fold.undecided {
@@ -194,7 +195,7 @@ fn cast_array<C: Context>(
         );
     };
     let fold = scalar::cast_datums(listed, |datum| scalar::array_cast(datum, target));
-    let read = fold.raises | Raises::Any.when(unmodelled || fold.undecided);
+    let read = fold.raises | Raises::Any.when(unmodelled || fold.undecided_raise);
     let values = if fold.undecided {
         Values::Unlisted(Unlisted::any())
     } else {

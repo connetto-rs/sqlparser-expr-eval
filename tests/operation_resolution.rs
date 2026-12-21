@@ -727,10 +727,11 @@ fn a_catalog_refusal_raises_whatever_decides_the_expression() {
     assert_eq!(resolved.outcomes(), sqlparser_expr_eval::Outcomes::TRUE);
 }
 
-/// The columns `n bigint`, `b boolean`, `d date`, `ts timestamp` and the
-/// enum `m` of a catalog that compares through the column's type, reading an
-/// untyped literal through that type's input function, joins only inputs of
-/// one type, and reads a literal root as `numeric(3,1)`.
+/// The columns `n bigint`, `b boolean`, `d date`, `ts timestamp`,
+/// `tz timestamptz` and the enum `m` of a catalog that compares through the
+/// column's type, reading an untyped literal through that type's input
+/// function, joins only inputs of one type, and reads a literal root as
+/// `numeric(3,1)`.
 struct Table;
 
 /// The enum type of `m`.
@@ -842,6 +843,7 @@ fn column(expression: &Expr) -> Option<(&'static str, Type<u32>)> {
         "b" => ("b", BuiltinType::Boolean),
         "d" => ("d", BuiltinType::Date),
         "ts" => ("ts", BuiltinType::Timestamp(None)),
+        "tz" => ("tz", BuiltinType::TimestampTz(None)),
         "m" => return Some(("m", Type::Catalog(MOOD))),
         _ => return None,
     };
@@ -914,6 +916,10 @@ fn a_catalog_reads_parse_refusals_whatever_the_rows() {
         ("n > 0 OR n = 'abc'", pg(sqlstate::pg::INVALID_TEXT_REPRESENTATION)),
         ("n > 0 OR d = 'garbage'", pg(sqlstate::pg::INVALID_DATETIME_FORMAT)),
         ("n > 0 OR ts = '2024-13-45'", pg(sqlstate::pg::DATETIME_FIELD_OVERFLOW)),
+        (
+            "n > 0 OR (tz > '2024-01-01' AND n = 'abc')",
+            pg(sqlstate::pg::INVALID_TEXT_REPRESENTATION),
+        ),
         (
             "(timestamptz '2024-01-31 23:00:00+00' IS NOT NULL) OR (n = 'abc')",
             pg(sqlstate::pg::INVALID_TEXT_REPRESENTATION),

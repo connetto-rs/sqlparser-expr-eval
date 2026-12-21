@@ -90,6 +90,7 @@ pub(super) fn typed_string<C: Context>(
         }
         Cast::Raises(sqlstate) => Evaluation::raising(ty, Some(sqlstate)),
         Cast::Null | Cast::Unknown => Evaluation::unknown(ty),
+        Cast::Accepted => Evaluation::unknown(ty).with_null(false).with_raises(Raises::Never),
     }
 }
 
@@ -110,7 +111,7 @@ fn parse_refusal<C: Context>(context: &C, typed: &TypedString) -> Option<sqlstat
     let ty = ty.as_ref().map(|ty| super::fold::literal_input_type(ty, context));
     match input(text, ty.as_deref(), context) {
         Cast::Raises(sqlstate) => Some(sqlstate),
-        Cast::Folded(_) | Cast::Null | Cast::Unknown => None,
+        Cast::Folded(_) | Cast::Null | Cast::Unknown | Cast::Accepted => None,
     }
 }
 

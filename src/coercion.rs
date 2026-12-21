@@ -295,7 +295,9 @@ fn convert<C: Context>(
             }
             Cast::Null => null = true,
             Cast::Raises(sqlstate) => raises |= Raises::Only(sqlstate),
-            Cast::Unknown => {
+            cast @ (Cast::Unknown | Cast::Accepted) => {
+                let unsafe_raises =
+                    if cast == Cast::Unknown { unsafe_raises } else { Raises::Never };
                 return Evaluation::new(
                     target.clone(),
                     null,

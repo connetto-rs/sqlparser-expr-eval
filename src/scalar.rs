@@ -621,6 +621,9 @@ pub(crate) enum Cast {
     Raises(SqlState),
     /// The cast's result is not decided by the value.
     Unknown,
+    /// The input function reads the value, whose result the session's
+    /// settings decide.
+    Accepted,
 }
 
 impl Cast {
@@ -640,14 +643,21 @@ pub(crate) struct CastFold {
     pub null: bool,
     /// The errors the casts raise.
     pub raises: Raises,
-    /// A cast is undecided.
+    /// A cast's result is undecided.
     pub undecided: bool,
+    /// A cast may raise an error the fold does not name.
+    pub undecided_raise: bool,
 }
 
 /// `datums` cast one at a time by `cast`.
 pub(crate) fn cast_datums(datums: &BTreeSet<PgValue>, cast: impl Fn(&PgValue) -> Cast) -> CastFold {
-    let mut fold =
-        CastFold { values: BTreeSet::new(), null: false, raises: Raises::Never, undecided: false };
+    let mut fold = CastFold {
+        values: BTreeSet::new(),
+        null: false,
+        raises: Raises::Never,
+        undecided: false,
+        undecided_raise: false,
+    };
     for datum in datums {
         match cast(datum) {
             Cast::Folded(value) => {
@@ -655,7 +665,11 @@ pub(crate) fn cast_datums(datums: &BTreeSet<PgValue>, cast: impl Fn(&PgValue) ->
             }
             Cast::Null => fold.null = true,
             Cast::Raises(sqlstate) => fold.raises |= Raises::Only(sqlstate),
-            Cast::Unknown => fold.undecided = true,
+            Cast::Unknown => {
+                fold.undecided = true;
+                fold.undecided_raise = true;
+            }
+            Cast::Accepted => fold.undecided = true,
         }
     }
     fold
@@ -725,6 +739,11 @@ pub(crate) fn cast<C: Context>(
             target,
         ) {
             Ok(value) => folded(value),
+            Err(_)
+                if matches!(target, BuiltinType::TimestampTz(_)) && reads_in_every_zone(text) =>
+            {
+                Cast::Accepted
+            }
             Err(error) => Cast::refused(error),
         };
     }
@@ -734,6 +753,18 @@ pub(crate) fn cast<C: Context>(
         Ok(None) => Cast::Null,
         Err(error) => Cast::refused(error),
     }
+}
+
+/// Whether `timestamptz` input reads `text`, written without an offset, under
+/// every `TimeZone`, the furthest offsets on either side bounding the range.
+fn reads_in_every_zone(text: &str) -> bool {
+    use sql_values::postgres::{DateTimeError, InputContext, PgTimeZone, PgTimestampTz};
+    matches!(PgTimestampTz::parse(text, InputContext::new()), Err(DateTimeError::NeedsTimeZone))
+        && ["<+167:59>-167:59", "<-167:59>+167:59"].into_iter().all(|setting| {
+            PgTimeZone::parse(setting).is_ok_and(|zone| {
+                PgTimestampTz::parse(text, InputContext::new().with_time_zone(&zone)).is_ok()
+            })
+        })
 }
 
 /// The cast of `datum` from or to an enum type, `None` when neither side is
