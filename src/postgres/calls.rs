@@ -216,7 +216,7 @@ fn clock_function(name: &str, precision: Option<TimePrecision>) -> Option<ClockF
 
 /// Whether an identifier spells a built-in name with PostgreSQL's quoting
 /// rules.
-fn spells(identifier: &sqlparser::ast::Ident, expected: &str) -> bool {
+pub(crate) fn spells(identifier: &sqlparser::ast::Ident, expected: &str) -> bool {
     if identifier.quote_style.is_some() {
         identifier.value == expected
     } else {
@@ -225,7 +225,7 @@ fn spells(identifier: &sqlparser::ast::Ident, expected: &str) -> bool {
 }
 
 /// Borrows a name in PostgreSQL's catalog.
-fn catalog_name(call: &sqlparser::ast::Function) -> Option<&sqlparser::ast::Ident> {
+pub(crate) fn catalog_name(call: &sqlparser::ast::Function) -> Option<&sqlparser::ast::Ident> {
     use sqlparser::ast::ObjectNamePart::Identifier;
     match call.name.0.as_slice() {
         [Identifier(name)] => Some(name),

@@ -15,6 +15,7 @@ mod dialect;
 mod domain;
 mod forward;
 mod guarantees;
+mod literal_casts;
 #[cfg(feature = "std")]
 mod minimal;
 mod pattern_lengths;
@@ -49,6 +50,7 @@ pub use forward::{
     function_volatility,
 };
 pub use guarantees::{Guarantees, Subject};
+pub use literal_casts::{bare_literals, minimal_parentheses};
 #[cfg(feature = "std")]
 pub use minimal::{Atom, MAX_CONNECTIVES, Minimal, minimal};
 pub use postgres::{

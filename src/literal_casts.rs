@@ -1,0 +1,327 @@
+//! Expressions PostgreSQL stored, written back the way their SQL was written.
+
+use alloc::{boxed::Box, string::ToString};
+use core::{mem, ops::ControlFlow};
+
+use sql_values::postgres::BuiltinType;
+use sqlparser::{
+    ast::{
+        BinaryOperator, CastKind, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
+        Query, UnaryOperator, Value, VisitorMut,
+    },
+    dialect::PostgreSqlDialect,
+    parser::Parser,
+};
+use sqlparser_walk::{walk_expressions_mut, walk_mut};
+
+use crate::{
+    Context, Guarantees, Type, builtin_type,
+    forward::evaluate,
+    postgres::{catalog_name, spells},
+    predicate::string_value,
+    scalar::number_literal,
+    syntax::{signed_number, unnest},
+};
+
+/// `expression` with each cast of a literal written as the bare literal where
+/// PostgreSQL gives the bare literal that same cast, so that a stored
+/// expression as `pg_get_expr` prints it reads as the written one does.
+///
+/// A number written as a string literal cast to the number's own type, as
+/// `'-0.5'::numeric`, is written as the number. A cast of a string literal
+/// or a number is then dropped where
+///
+/// - it is an operand of `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] DISTINCT
+///   FROM`, `[NOT] LIKE`, `[NOT] ILIKE` or their `~~` operators, or a `WHEN`
+///   value of a simple `CASE`, and the other operand, or the `CASE` operand, is
+///   of a built-in type that is the cast's own once its modifier is dropped, or
+///   the cast is of a number to `double precision` and that type is `double
+///   precision` or `real`,
+/// - it is a string literal delimiting a `string_agg` whose value is of the
+///   cast's type,
+/// - it is the whole expression and the cast's type is `destination` without
+///   its modifier, a number qualifying only for a numeric `destination`.
+///
+/// A cast carrying a modifier, as `'writer'::varchar(3)`, is kept, and so is
+/// a number cast to another type than the one it resolves to, as
+/// `5::bigint` compared with a `bigint` is. Subqueries are left as they are,
+/// as their names resolve in another scope than `context`.
+///
+/// # Errors
+///
+/// Returns the context's error when an operand fails to resolve.
+pub fn bare_literals<C: Context>(
+    mut expression: Expr,
+    destination: Option<&DataType>,
+    context: &mut C,
+) -> Result<Expr, C::Error> {
+    if let ControlFlow::Break(error) =
+        walk_mut(&mut expression, &mut Writer { context, queries: 0 })
+    {
+        return Err(error);
+    }
+    if let Some(destination) = destination.and_then(builtin_type)
+        && let Some((literal, target)) = literal_cast(&expression)
+        && target == destination.pg_type()
+        && (literal == Literal::Text || is_numeric(target))
+    {
+        uncast(&mut expression);
+    }
+    Ok(expression)
+}
+
+/// The kind of literal under a cast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Literal {
+    /// A string literal, of unknown type until its place resolves it.
+    Text,
+    /// A number, of the type PostgreSQL's lexer gives it.
+    Number(BuiltinType),
+}
+
+/// Drops the casts of the expressions outside every subquery.
+struct Writer<'c, C> {
+    context: &'c mut C,
+    queries: usize,
+}
+
+impl<C: Context> VisitorMut for Writer<'_, C> {
+    type Break = C::Error;
+
+    fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<C::Error> {
+        self.queries += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<C::Error> {
+        self.queries -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, node: &mut Expr) -> ControlFlow<C::Error> {
+        if self.queries > 0 {
+            return ControlFlow::Continue(());
+        }
+        match self.bare_operands(node) {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(error) => ControlFlow::Break(error),
+        }
+    }
+}
+
+impl<C: Context> Writer<'_, C> {
+    /// Drops the casts of `node`'s literal operands PostgreSQL resolves the
+    /// bare literals through.
+    fn bare_operands(&mut self, node: &mut Expr) -> Result<(), C::Error> {
+        if let Some(number) = spelled_number(node) {
+            *node = number;
+            return Ok(());
+        }
+        match node {
+            Expr::BinaryOp { left, op, right } if compares(op) => self.pair(left, right),
+            Expr::IsDistinctFrom(left, right)
+            | Expr::IsNotDistinctFrom(left, right)
+            | Expr::Like { any: false, expr: left, pattern: right, .. }
+            | Expr::ILike { any: false, expr: left, pattern: right, .. } => self.pair(left, right),
+            Expr::Case { operand: Some(operand), conditions, .. } => {
+                for arm in conditions {
+                    self.bare(&mut arm.condition, operand, true)?;
+                }
+                Ok(())
+            }
+            Expr::Function(call)
+                if catalog_name(call).is_some_and(|name| spells(name, "string_agg")) =>
+            {
+                if let FunctionArguments::List(list) = &mut call.args
+                    && let [
+                        FunctionArg::Unnamed(FunctionArgExpr::Expr(value)),
+                        FunctionArg::Unnamed(FunctionArgExpr::Expr(delimiter)),
+                    ] = list.args.as_mut_slice()
+                {
+                    self.bare(delimiter, value, false)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Drops the cast of either literal operand, reading the left one against
+    /// the right one as its own drop leaves it.
+    fn pair(&mut self, left: &mut Expr, right: &mut Expr) -> Result<(), C::Error> {
+        self.bare(right, left, true)?;
+        self.bare(left, right, true)
+    }
+
+    /// Drops the cast of the literal `operand`, a number only when `numbers`,
+    /// where PostgreSQL resolves the bare literal against `other` through it.
+    fn bare(&mut self, operand: &mut Expr, other: &Expr, numbers: bool) -> Result<(), C::Error> {
+        let Some((literal, target)) = literal_cast(operand) else {
+            return Ok(());
+        };
+        if !numbers && literal != Literal::Text {
+            return Ok(());
+        }
+        let other = evaluate(other, &PostgreSqlDialect {}, self.context, &Guarantees::new())?;
+        let Some(other) = other.ty().and_then(Type::builtin) else {
+            return Ok(());
+        };
+        let resolved = match literal {
+            Literal::Text => target == other.pg_type(),
+            Literal::Number(own) => {
+                (own == target && target == other.pg_type())
+                    || (target == BuiltinType::DoublePrecision
+                        && matches!(other, BuiltinType::DoublePrecision | BuiltinType::Real))
+            }
+        };
+        if resolved {
+            uncast(operand);
+        }
+        Ok(())
+    }
+}
+
+/// Whether `op` is a comparison or a pattern match.
+const fn compares(op: &BinaryOperator) -> bool {
+    matches!(
+        op,
+        BinaryOperator::Eq
+            | BinaryOperator::NotEq
+            | BinaryOperator::Lt
+            | BinaryOperator::LtEq
+            | BinaryOperator::Gt
+            | BinaryOperator::GtEq
+            | BinaryOperator::PGLikeMatch
+            | BinaryOperator::PGNotLikeMatch
+            | BinaryOperator::PGILikeMatch
+            | BinaryOperator::PGNotILikeMatch
+    )
+}
+
+/// The literal `expression` casts and the unmodified built-in type it casts
+/// it to.
+fn literal_cast(expression: &Expr) -> Option<(Literal, BuiltinType)> {
+    let Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr, data_type, format: None } =
+        unnest(expression)
+    else {
+        return None;
+    };
+    let target = builtin_type(data_type).filter(|target| *target == target.pg_type())?;
+    let literal = match unnest(expr) {
+        Expr::Value(value) if string_value(&value.value).is_some() => Literal::Text,
+        operand => {
+            let (digits, negated) = signed_number(operand, false)?;
+            Literal::Number(number_literal(digits, negated)?.1)
+        }
+    };
+    Some((literal, target))
+}
+
+/// Replaces the cast `expression` is with the literal it casts.
+fn uncast(expression: &mut Expr) {
+    let mut node = mem::replace(expression, Expr::Value(Value::Null.into()));
+    let mut uncast = false;
+    loop {
+        node = match node {
+            Expr::Nested(inner) => *inner,
+            Expr::Cast { expr, .. } if !uncast => {
+                uncast = true;
+                *expr
+            }
+            literal => {
+                *expression = literal;
+                return;
+            }
+        };
+    }
+}
+
+/// The number `expression` writes as a string literal cast to the number's
+/// own type, as `'-0.5'::numeric` and `'3000000000'::bigint` do.
+fn spelled_number(expression: &Expr) -> Option<Expr> {
+    let Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr, data_type, format: None } =
+        expression
+    else {
+        return None;
+    };
+    let Expr::Value(value) = unnest(expr) else { return None };
+    let text = string_value(&value.value)?;
+    let (digits, negated) = text.strip_prefix('-').map_or((text, false), |digits| (digits, true));
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, "0"));
+    if whole.is_empty()
+        || fraction.is_empty()
+        || !whole.bytes().chain(fraction.bytes()).all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let target = builtin_type(data_type)?;
+    if number_literal(digits, negated)?.1 != target {
+        return None;
+    }
+    let number = Expr::Value(Value::Number(digits.to_string(), false).into());
+    Some(if negated {
+        Expr::UnaryOp { op: UnaryOperator::Minus, expr: Box::new(number) }
+    } else {
+        number
+    })
+}
+
+/// `expression` without each pair of parentheses whose removal leaves the
+/// expression PostgreSQL's grammar reads from its SQL unchanged.
+///
+/// Each pair is tried in turn by printing the expression without it and
+/// parsing that SQL back under [`PostgreSqlDialect`], so an expression whose
+/// SQL does not parse back to it keeps every pair.
+#[must_use]
+pub fn minimal_parentheses(mut expression: Expr) -> Expr {
+    let mut position = 0;
+    loop {
+        let mut candidate = expression.clone();
+        if !unwrapped(&mut candidate, position) {
+            return expression;
+        }
+        if reads_back(&candidate) {
+            expression = candidate;
+        } else {
+            position += 1;
+        }
+    }
+}
+
+/// Replaces the parentheses met at `position` in a walk of `expression` by
+/// what they hold, `false` when the walk meets fewer.
+fn unwrapped(expression: &mut Expr, position: usize) -> bool {
+    let mut met = 0;
+    walk_expressions_mut(expression, |node| {
+        let Expr::Nested(inner) = node else { return ControlFlow::Continue(()) };
+        if met < position {
+            met += 1;
+            return ControlFlow::Continue(());
+        }
+        let inner = mem::replace(inner.as_mut(), Expr::Value(Value::Null.into()));
+        *node = inner;
+        ControlFlow::Break(())
+    })
+    .is_break()
+}
+
+/// Whether the SQL of `expression` parses back to `expression`.
+fn reads_back(expression: &Expr) -> bool {
+    Parser::new(&PostgreSqlDialect {})
+        .try_with_sql(&expression.to_string())
+        .and_then(|mut parser| parser.parse_expr())
+        .is_ok_and(|read| read == *expression)
+}
+
+/// Whether `target` is a number type.
+const fn is_numeric(target: BuiltinType) -> bool {
+    matches!(
+        target,
+        BuiltinType::Smallint
+            | BuiltinType::Integer
+            | BuiltinType::Bigint
+            | BuiltinType::Numeric(_)
+            | BuiltinType::Real
+            | BuiltinType::DoublePrecision
+    )
+}
