@@ -426,7 +426,7 @@ where
 }
 
 /// The common exact identity and whether coercion may raise.
-fn common_type<C: Context>(
+pub(crate) fn common_type<C: Context>(
     current: &Type<C::Type>,
     ty: &Type<C::Type>,
     context: &C,
