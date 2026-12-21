@@ -274,6 +274,9 @@ impl Context for Scoped {
         let Some(name) = name.0.last().and_then(ObjectNamePart::as_ident) else {
             return Ok(false);
         };
+        if name.value == "broken" {
+            return Err(ParserError::ParserError("broken".to_string()));
+        }
         let Some(table) = self.tables.iter().position(|(table, _)| *table == name.value) else {
             return Ok(false);
         };
@@ -357,6 +360,53 @@ fn an_operand_failing_in_an_entered_select_fails_the_rewrite_and_leaves_it() {
             "EXISTS (SELECT 1 FROM members WHERE EXISTS (SELECT 1 FROM charms WHERE broken = 'x'::text))"
         ),
         Err(ParserError::ParserError("broken".to_string()))
+    );
+}
+
+#[test]
+fn a_select_the_context_fails_to_enter_fails_the_rewrite_and_leaves_the_outer_one() {
+    assert_eq!(
+        bare_scoped("EXISTS (SELECT 1 FROM members WHERE EXISTS (SELECT 1 FROM broken))"),
+        Err(ParserError::ParserError("broken".to_string()))
+    );
+}
+
+/// A context with one scope for every query, entering each select without
+/// tracking it.
+struct Flat(Ctx);
+
+impl Context for Flat {
+    type Reference = String;
+    type Type = String;
+    type Operator = Infallible;
+    type Function = Infallible;
+    type Cast = Infallible;
+    type OperatorFamily = Infallible;
+    type Error = ParserError;
+
+    fn reference(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<Resolved<String, String>>, ParserError> {
+        self.0.reference(expression)
+    }
+
+    fn callees(&mut self, call: &Function) -> Result<Vec<Callee<String>>, ParserError> {
+        self.0.callees(call)
+    }
+
+    fn enter_select(&mut self, _select: &Select) -> Result<bool, ParserError> {
+        Ok(true)
+    }
+}
+
+#[test]
+fn a_context_with_one_scope_reads_every_select() {
+    let stored = "EXISTS (SELECT 1 FROM charms WHERE luck > (0.5)::double precision)";
+    let written = bare_literals(parse(stored), None, &mut Flat(charms())).expect("luck resolves");
+    assert_eq!(
+        written.to_string(),
+        parse("EXISTS (SELECT 1 FROM charms WHERE luck > 0.5)").to_string()
     );
 }
 
