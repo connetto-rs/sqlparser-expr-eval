@@ -11,7 +11,10 @@ use crate::Raises;
 /// A reference the context resolved, with what it can hold.
 #[derive(Debug, Clone)]
 pub struct Resolved<Reference, Handle = core::convert::Infallible> {
-    /// The identity guarantees about the reference are keyed by.
+    /// The identity guarantees about the reference are keyed by. Two
+    /// spellings resolve to equal references only where they reach the same
+    /// column, which [`crate::bare_literals`] reads as leave to write a
+    /// qualified name bare.
     pub reference: Reference,
     /// What the reference can hold before any guarantee narrows it.
     pub evaluation: Evaluation<Handle>,

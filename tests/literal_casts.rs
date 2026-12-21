@@ -312,11 +312,11 @@ fn casts_in_an_entered_select_are_dropped_in_its_scope() {
     for (stored, written) in [
         (
             "EXISTS (SELECT 1 FROM charms WHERE charms.luck > (0.5)::double precision)",
-            "EXISTS (SELECT 1 FROM charms WHERE charms.luck > 0.5)",
+            "EXISTS (SELECT 1 FROM charms WHERE luck > 0.5)",
         ),
         (
             "EXISTS (SELECT 1 FROM members WHERE members.team = 'eng'::text)",
-            "EXISTS (SELECT 1 FROM members WHERE members.team = 'eng')",
+            "EXISTS (SELECT 1 FROM members WHERE team = 'eng')",
         ),
         (
             "EXISTS (SELECT 1 FROM members WHERE team = owner AND owner = 'eng'::text)",
@@ -347,7 +347,7 @@ fn casts_outside_an_entered_select_are_kept() {
         "EXISTS (SELECT 1 FROM ledger WHERE owner = 'eng'::text)",
         "EXISTS (SELECT 1 FROM ledger WHERE EXISTS (SELECT 1 FROM members WHERE members.team = 'eng'::text))",
         "owner = (SELECT team FROM members ORDER BY team = 'eng'::text LIMIT 1)",
-        "EXISTS (SELECT 1 FROM members WHERE members.rank = 5::bigint)",
+        "EXISTS (SELECT 1 FROM members WHERE rank = 5::bigint)",
     ] {
         assert_bare_scoped(kept, kept);
     }
@@ -422,4 +422,77 @@ fn a_default_loses_the_cast_to_its_destination_type() {
     ] {
         assert_eq!(bare(stored, Some(destination)), parse(written).to_string(), "{stored}");
     }
+}
+
+/// Each stored spelling is the one PostgreSQL 18 prints for the written one,
+/// with every column qualified inside a subquery.
+#[test]
+fn a_qualifier_the_bare_name_resolves_through_is_dropped() {
+    for (stored, written) in [
+        ("docs.owner = 'eng'::text", "owner = 'eng'"),
+        (
+            "EXISTS (SELECT 1 FROM charms WHERE charms.luck > (0.5)::double precision)",
+            "EXISTS (SELECT 1 FROM charms WHERE luck > 0.5)",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM members WHERE members.team = docs.owner)",
+            "EXISTS (SELECT 1 FROM members WHERE team = owner)",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM members WHERE EXISTS (SELECT 1 FROM charms WHERE members.rank > 0))",
+            "EXISTS (SELECT 1 FROM members WHERE EXISTS (SELECT 1 FROM charms WHERE rank > 0))",
+        ),
+        ("owner IN (SELECT charms.team FROM charms)", "owner IN (SELECT team FROM charms)"),
+        (
+            "EXISTS (SELECT 1 FROM charms WHERE docs.luck > charms.luck)",
+            "EXISTS (SELECT 1 FROM charms WHERE docs.luck > luck)",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM members WHERE EXISTS (SELECT 1 FROM charms WHERE members.team = charms.team))",
+            "EXISTS (SELECT 1 FROM members WHERE EXISTS (SELECT 1 FROM charms WHERE members.team = team))",
+        ),
+        ("EXISTS (SELECT charms.\"luck\" FROM charms)", "EXISTS (SELECT \"luck\" FROM charms)"),
+    ] {
+        assert_bare_scoped(stored, written);
+        assert_bare_scoped(written, written);
+    }
+}
+
+/// A select the context does not enter, a name it fails to resolve and a
+/// bare name the grammar reads as a call each keep the qualifier.
+#[test]
+fn a_qualifier_the_bare_name_may_not_resolve_through_is_kept() {
+    for kept in [
+        "EXISTS (SELECT 1 FROM ledger WHERE ledger.owner = 'eng')",
+        "EXISTS (SELECT 1 FROM ledger WHERE EXISTS (SELECT 1 FROM charms WHERE charms.luck > 0.5))",
+        "EXISTS (SELECT 1 FROM charms WHERE charms.broken IS NULL)",
+        "EXISTS (SELECT 1 FROM charms WHERE charms.rank IS NULL)",
+        "EXISTS (SELECT 1 FROM charms WHERE public.charms.luck > 0.5)",
+        "EXISTS (SELECT 1 FROM members WHERE (members).team IS NULL)",
+    ] {
+        assert_bare_scoped(kept, kept);
+    }
+}
+
+/// Bare, `user` is PostgreSQL's `CURRENT_USER`, and `value` is the column.
+#[test]
+fn a_qualifier_is_kept_where_the_bare_name_reads_as_a_call() {
+    let mut context = Scoped::docs();
+    context.tables.push((
+        "prefs",
+        ["user", "value"]
+            .into_iter()
+            .map(|name| (name.to_string(), column(Type::Builtin(BuiltinType::Text), true)))
+            .collect(),
+    ));
+    let written = bare_literals(
+        parse("EXISTS (SELECT 1 FROM prefs WHERE prefs.user = prefs.value)"),
+        None,
+        &mut context,
+    )
+    .expect("the columns resolve");
+    assert_eq!(
+        written.to_string(),
+        parse("EXISTS (SELECT 1 FROM prefs WHERE prefs.user = value)").to_string()
+    );
 }
