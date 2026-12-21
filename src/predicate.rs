@@ -2346,7 +2346,7 @@ fn stored_name(expression: &Expr) -> Option<Cow<'_, str>> {
 }
 
 /// The text of an untyped string literal.
-fn string_value(value: &Value) -> Option<&str> {
+pub(crate) fn string_value(value: &Value) -> Option<&str> {
     match value {
         Value::SingleQuotedString(text)
         | Value::EscapedStringLiteral(text)
