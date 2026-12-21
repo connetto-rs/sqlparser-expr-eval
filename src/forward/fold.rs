@@ -339,12 +339,11 @@ pub(crate) fn read_unknown<C: Context>(
     target: Option<&Type<C::Type>>,
     context: &C,
 ) -> (Evaluation<C::Type>, Parsing) {
-    if evaluation.scalar(context) != ScalarType::UnknownLiteral {
-        return (evaluation.with_type(target.cloned()), Parsing::default());
-    }
     let input = target.map(|target| literal_input_type(target, context));
     let target = input.as_deref();
-    if target.is_some_and(|target| target.scalar(context).is_text()) {
+    if evaluation.scalar(context) != ScalarType::UnknownLiteral
+        || target.is_some_and(|target| target.scalar(context).is_text())
+    {
         return (evaluation.with_type(target.cloned()), Parsing::default());
     }
     if let Values::Listed(listed) = evaluation.values() {

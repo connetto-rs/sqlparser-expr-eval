@@ -904,6 +904,8 @@ fn a_catalog_reads_parse_refusals_whatever_the_rows() {
     let pg = |sqlstate| Some(Raises::Only(sqlstate));
     for (sql, refusal) in [
         ("COALESCE(n, TRUE) = 1", pg(sqlstate::pg::DATATYPE_MISMATCH)),
+        ("n > 0 OR ARRAY[n, TRUE] IS NULL", pg(sqlstate::pg::DATATYPE_MISMATCH)),
+        ("CASE n WHEN 1 THEN 1 ELSE TRUE END IS NULL", pg(sqlstate::pg::DATATYPE_MISMATCH)),
         ("b OR n", pg(sqlstate::pg::DATATYPE_MISMATCH)),
         ("n > 0 OR n", pg(sqlstate::pg::DATATYPE_MISMATCH)),
         ("CASE WHEN n > 0 THEN 1 ELSE 'x' END = 1", pg(sqlstate::pg::INVALID_TEXT_REPRESENTATION)),
@@ -935,7 +937,9 @@ fn a_catalog_reads_parse_refusals_whatever_the_rows() {
     assert_eq!(overflow.parse_refusal(), None);
     assert_eq!(overflow.raises(), Raises::Only(sqlstate::pg::NUMERIC_VALUE_OUT_OF_RANGE));
     let generic = sqlparser::dialect::GenericDialect {};
-    for sql in ["n > 0 OR n = 'abc'", "b OR n", "COALESCE(n, TRUE) = 1"] {
+    for sql in
+        ["n > 0 OR n = 'abc'", "b OR n", "COALESCE(n, TRUE) = 1", "ARRAY[n, TRUE] IS NULL", "'abc'"]
+    {
         assert_eq!(read(&generic, sql).parse_refusal(), None, "{sql}");
     }
 }
