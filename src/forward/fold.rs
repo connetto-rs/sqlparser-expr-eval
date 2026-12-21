@@ -338,12 +338,11 @@ pub(crate) fn read_unknown<C: Context>(
             Values::Listed(fold.values)
         };
         let null = evaluation.may_be_null() || fold.null;
-        let parsing = if evaluation.may_raise() {
-            Parsing::default()
-        } else if !null && values.is_empty() {
-            Parsing::refusing(read)
+        // A type the reading does not name leaves its input function unknown.
+        let parsing = if target.is_some() {
+            Parsing { raises: read, refused: !null && values.is_empty() }
         } else {
-            Parsing::may(read)
+            Parsing::default()
         };
         let reading = Evaluation::new(target.cloned(), null, evaluation.raises() | read, values)
             .with_collation(evaluation.collation());
@@ -1042,8 +1041,8 @@ pub(super) fn and_or<C: Context>(
                 if single.intersection(outcomes).is_empty() {
                     continue;
                 }
-                let evaluation =
-                    support::as_condition(state.within(term, guarantee)?, state.context);
+                let evaluation = state.within(term, guarantee)?;
+                let evaluation = state.as_condition(evaluation);
                 let evaluation_outcomes = evaluation.outcomes();
                 deciding |=
                     if and { evaluation_outcomes.falsity } else { evaluation_outcomes.truth };
@@ -1058,7 +1057,8 @@ pub(super) fn and_or<C: Context>(
             outcomes = next_outcomes;
         } else {
             let guarantees = state.guarantees;
-            let evaluation = support::as_condition(state.within(term, guarantees)?, state.context);
+            let evaluation = state.within(term, guarantees)?;
+            let evaluation = state.as_condition(evaluation);
             let evaluation_outcomes = evaluation.outcomes();
             deciding |= if and { evaluation_outcomes.falsity } else { evaluation_outcomes.truth };
             outcomes = combine(outcomes, evaluation_outcomes);
@@ -1143,7 +1143,7 @@ pub(super) fn record_chain<'expression, C: Context>(
             }
             _ => {
                 state.budget.set(initial_budget);
-                let evaluation = support::as_condition(forward(state, node)?, state.context);
+                let evaluation = state.condition(node)?;
                 evaluations.push((evaluation, state.last_volatility));
                 terms.push(node);
             }
@@ -1312,7 +1312,7 @@ pub(super) fn folded_chain<C: Context>(
     let mut deciding = None;
     for (position, (term, visited)) in flat.iter_mut().enumerate() {
         if planner_constant(state.context, term)? {
-            let evaluation = support::as_condition(forward(state, term)?, state.context);
+            let evaluation = state.condition(term)?;
             *visited = true;
             if evaluation.outcomes() == decided && !evaluation.may_raise() {
                 if let Some(facts) = state.facts.as_mut() {
@@ -1336,7 +1336,8 @@ pub(super) fn folded_chain<C: Context>(
     let guarantees = state.guarantees;
     for (term, visited) in &flat {
         if !visited {
-            state.within(term, guarantees)?;
+            let evaluation = state.within(term, guarantees)?;
+            state.as_condition(evaluation);
         }
     }
     if state.facts.is_some() {
@@ -1475,7 +1476,7 @@ pub(super) fn unary<C: Context>(
 ) -> Result<Evaluation<C::Type>, C::Error> {
     match op {
         UnaryOperator::Not => {
-            let inner = support::as_condition(forward(state, expr)?, state.context);
+            let inner = state.condition(expr)?;
             if inner.is_impossible() {
                 return Ok(Evaluation::impossible(Type::Builtin(BuiltinType::Boolean)));
             }

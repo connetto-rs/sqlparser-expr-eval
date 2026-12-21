@@ -1589,7 +1589,7 @@ pub(super) fn case<C: Context>(
             raises |= condition.raises;
             condition.outcomes()
         } else {
-            let evaluation = support::as_condition(forward(state, &when.condition)?, state.context);
+            let evaluation = state.condition(&when.condition)?;
             raises |= evaluation.raises();
             evaluation.outcomes()
         };
@@ -2517,7 +2517,7 @@ pub(super) fn is_unknown<C: Context>(
     expr: &Expr,
     negated: bool,
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    let inner = support::as_condition(forward(state, expr)?, state.context);
+    let inner = state.condition(expr)?;
     Ok(null_test(&inner, negated))
 }
 
@@ -2539,7 +2539,7 @@ pub(super) fn is_true_false<C: Context>(
     is_true: bool,
     negated: bool,
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    let inner = support::as_condition(forward(state, expr)?, state.context);
+    let inner = state.condition(expr)?;
     // A `NULL` operand reads false from `IS TRUE` and `IS FALSE`, so the
     // `NULL` possibility sits on the outcome the test rejects.
     let (truth, falsity) = if is_true {

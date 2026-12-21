@@ -13,6 +13,7 @@ use sqlstate::pg;
 use crate::{
     Context, Raises,
     domain::{Evaluation, Unlisted, Values},
+    raises::Parsing,
     scalar::{self, ScalarType, Type},
 };
 
@@ -39,26 +40,49 @@ pub(super) fn cast<C: Context>(
         let element_type = to.as_ref().and_then(|ty| ty.element(context));
         return cast_array(element, element_type.as_ref(), to, source, context);
     }
+    // PostgreSQL picks the cast and reads an untyped literal while it parses.
     // A typed `NULL` or a raising source still needs a cast between the two
     // types.
+    let missing = Raises::Only(pg::CANNOT_COERCE);
     let uncastable = (source.is_always_null() || source.always_raises())
         && !cast_exists(source.scalar(context), to.as_ref(), context)
         && cast_raises(source, to.as_ref(), context);
-    let mut raises = source.raises() | Raises::Only(pg::CANNOT_COERCE).when(uncastable);
+    let mut parsing = if uncastable { Parsing::refusing(missing) } else { Parsing::default() };
+    let mut raises = source.raises();
     let mut null = source.may_be_null();
     let values = match source.values() {
         Values::Listed(listed) => {
             let fold = scalar::cast_datums(listed, |datum| {
                 scalar::cast(datum, source.ty(), to.as_ref(), context)
             });
-            raises |= fold.raises
+            let read = fold.raises
                 | Raises::Any.when(fold.undecided && cast_raises(source, to.as_ref(), context));
+            raises |= read;
             null |= fold.null;
-            if fold.undecided {
+            let values = if fold.undecided {
                 unlisted_cast(source, to.as_ref(), context)
             } else {
                 Values::Listed(fold.values)
+            };
+            // A missing cast refuses every value of the type alike.
+            if fold.raises == missing {
+                parsing |= Parsing::refusing(missing);
+            } else if source.scalar(context) == ScalarType::UnknownLiteral {
+                parsing |= match to.as_ref().and_then(Type::builtin) {
+                    // PostgreSQL reads the literal without the modifier and
+                    // checks it as the cast runs.
+                    Some(BuiltinType::Numeric(Some(_))) => {
+                        let unmodified = Type::Builtin(BuiltinType::Numeric(None));
+                        let input = scalar::cast_datums(listed, |datum| {
+                            scalar::cast(datum, source.ty(), Some(&unmodified), context)
+                        });
+                        let refused = !input.null && !input.undecided && input.values.is_empty();
+                        Parsing { raises: input.raises, refused }
+                    }
+                    _ => Parsing { raises: read, refused: !null && values.is_empty() },
+                };
             }
+            values
         }
         Values::Unlisted(_) => {
             raises |= Raises::Any.when(cast_raises(source, to.as_ref(), context));
@@ -89,9 +113,9 @@ pub(super) fn cast<C: Context>(
             }
         }
         Modifier::Refused => {
-            // PostgreSQL refuses the type itself.
-            evaluation =
-                Evaluation::raising(evaluation.ty().cloned(), Some(pg::INVALID_PARAMETER_VALUE));
+            // PostgreSQL refuses the type itself while it parses, before it
+            // reads the source.
+            return Evaluation::refused(evaluation.ty().cloned(), pg::INVALID_PARAMETER_VALUE);
         }
         Modifier::Numeric(typmod) => {
             let overflows = !source.is_always_null() && numeric_typmod_raises(source, typmod);
@@ -111,7 +135,7 @@ pub(super) fn cast<C: Context>(
             }
         }
     }
-    evaluation
+    evaluation.with_parsing(parsing)
 }
 
 /// The values a cast of `source` to `to` takes when they are not listed. A
@@ -147,11 +171,11 @@ fn cast_array<C: Context>(
             | ScalarType::Other
     );
     if !readable {
-        return Evaluation::raising(array, Some(pg::CANNOT_COERCE));
+        return Evaluation::refused(array, pg::CANNOT_COERCE);
     }
     let target = match element_target(element, ty, context) {
         ElementTarget::Refused => {
-            return Evaluation::raising(array, Some(pg::INVALID_PARAMETER_VALUE));
+            return Evaluation::refused(array, pg::INVALID_PARAMETER_VALUE);
         }
         ElementTarget::Unmodelled => None,
         ElementTarget::Cast(target) => Some(target),
@@ -170,13 +194,19 @@ fn cast_array<C: Context>(
         );
     };
     let fold = scalar::cast_datums(listed, |datum| scalar::array_cast(datum, target));
-    let raises = source.raises() | fold.raises | Raises::Any.when(unmodelled || fold.undecided);
+    let read = fold.raises | Raises::Any.when(unmodelled || fold.undecided);
     let values = if fold.undecided {
         Values::Unlisted(Unlisted::any())
     } else {
         Values::Listed(fold.values)
     };
-    Evaluation::new(array, source.may_be_null() || fold.null, raises, values)
+    let null = source.may_be_null() || fold.null;
+    let parsing = if source.scalar(context) == ScalarType::UnknownLiteral {
+        Parsing { raises: read, refused: !null && values.is_empty() }
+    } else {
+        Parsing::default()
+    };
+    Evaluation::new(array, null, source.raises() | read, values).with_parsing(parsing)
 }
 
 /// How an array's element type reads as a cast target.
@@ -229,6 +259,11 @@ enum Modifier {
     Varchar(usize),
     /// A `numeric` typmod PostgreSQL accepts.
     Numeric(NumericTypmod),
+}
+
+/// Whether PostgreSQL refuses the modifier `data_type` states.
+pub(crate) fn refuses_modifier(data_type: &DataType) -> bool {
+    matches!(modifier(data_type), Modifier::Refused)
 }
 
 /// The modifier `data_type` states.
@@ -362,6 +397,7 @@ fn same_base<C: Context>(
 fn cast_exists<C: Context>(from: ScalarType, to: Option<&Type<C::Type>>, context: &C) -> bool {
     let text = from.is_text() || from == ScalarType::UnknownLiteral;
     match to.map(|ty| ty.scalar(context)) {
+        Some(ScalarType::Integer(IntegerType::Integer)) if from == ScalarType::Boolean => true,
         Some(ScalarType::Integer(_) | ScalarType::Numeric | ScalarType::Float) => {
             text || from.is_number() || from == ScalarType::Float
         }

@@ -749,27 +749,24 @@ fn a_cross_type_comparison_raises_only_what_its_conversion_raises() {
     }
 }
 
+/// PostgreSQL 18.7 refuses the operator or the cast while it parses, before
+/// the operand runs.
 #[test]
-fn a_refused_cast_over_a_raising_operand_names_no_sqlstate() {
-    let evaluation = read(context(), "CAST(1 / 0 AS date)");
-    assert!(evaluation.always_raises());
-    assert_eq!(evaluation.raises().sqlstate(), None);
-}
-
-/// PostgreSQL 18.7 refuses the operator while it parses, before the operand
-/// runs.
-#[test]
-fn a_refused_operator_over_a_raising_operand_raises_its_refusal() {
-    for sql in ["1 / 0 = true", "1 / 0 + true"] {
+fn a_refused_operator_or_cast_over_a_raising_operand_raises_its_refusal() {
+    for (sql, sqlstate) in [
+        ("1 / 0 = true", pg::UNDEFINED_FUNCTION),
+        ("1 / 0 + true", pg::UNDEFINED_FUNCTION),
+        ("CAST(1 / 0 AS date)", pg::CANNOT_COERCE),
+    ] {
         let evaluation = read(context(), sql);
         assert!(evaluation.always_raises(), "{sql}");
-        assert_eq!(evaluation.raises(), Raises::Only(pg::UNDEFINED_FUNCTION), "{sql}");
+        assert_eq!(evaluation.raises(), Raises::Only(sqlstate), "{sql}");
     }
 }
 
 #[test]
 fn operands_raising_different_sqlstates_leave_none_known() {
-    let evaluation = read(context(), "1 / 0 + CAST('abc' AS integer)");
+    let evaluation = read(context(), "1 / 0 + (2147483647 + 1)");
     assert!(evaluation.always_raises());
     assert_eq!(evaluation.raises().sqlstate(), None);
 }
@@ -3068,6 +3065,22 @@ fn operator_resolution_raises_while_parsing() {
         ("TRUE OR TRUE = 'maybe'", pg::INVALID_TEXT_REPRESENTATION),
         ("TRUE OR 1.5 + 'x' = 1", pg::INVALID_TEXT_REPRESENTATION),
         ("TRUE OR 5 = '99999999999'", pg::NUMERIC_VALUE_OUT_OF_RANGE),
+        ("TRUE OR 'maybe'", pg::INVALID_TEXT_REPRESENTATION),
+        ("TRUE AND NOT 'maybe'", pg::INVALID_TEXT_REPRESENTATION),
+        ("TRUE OR CASE WHEN 'maybe' THEN TRUE END", pg::INVALID_TEXT_REPRESENTATION),
+        ("TRUE OR 'a' IS TRUE", pg::INVALID_TEXT_REPRESENTATION),
+        ("TRUE OR 'a' IS UNKNOWN", pg::INVALID_TEXT_REPRESENTATION),
+        ("TRUE OR CAST(1 / 0 AS date) IS NULL", pg::CANNOT_COERCE),
+        ("TRUE OR CAST(1 AS date) IS NULL", pg::CANNOT_COERCE),
+        ("TRUE OR CAST(1::smallint AS boolean)", pg::CANNOT_COERCE),
+        ("TRUE OR CAST(TRUE AS date) IS NULL", pg::CANNOT_COERCE),
+        ("TRUE OR CAST(ARRAY[1] AS date) IS NULL", pg::CANNOT_COERCE),
+        ("TRUE OR 'abc'::int = 1", pg::INVALID_TEXT_REPRESENTATION),
+        ("TRUE OR CAST('x' AS int[]) IS NULL", pg::INVALID_TEXT_REPRESENTATION),
+        ("TRUE OR date 'x' IS NULL", pg::INVALID_DATETIME_FORMAT),
+        ("TRUE OR INTERVAL 'x' IS NULL", pg::INVALID_DATETIME_FORMAT),
+        ("TRUE OR 'x'::varchar(0) = 'a'", pg::INVALID_PARAMETER_VALUE),
+        ("TRUE OR varchar(0) 'x' = 'a'", pg::INVALID_PARAMETER_VALUE),
     ]
     .into_iter()
     .map(|(sql, sqlstate)| (sql, sqlstate, read(context(), sql)))
@@ -3076,8 +3089,19 @@ fn operator_resolution_raises_while_parsing() {
     })
     .collect::<Vec<_>>();
     assert!(misread.is_empty(), "{misread:#?}");
-    for sql in ["TRUE OR '1' + 2 = 3", "TRUE OR NULL = 5", "TRUE OR 'a' < 'b'", "TRUE OR 1 = NULL"]
-    {
+    for sql in [
+        "TRUE OR '1' + 2 = 3",
+        "TRUE OR NULL = 5",
+        "TRUE OR 'a' < 'b'",
+        "TRUE OR 1 = NULL",
+        "TRUE OR 'abc'::text::int = 1",
+        "TRUE OR CAST(NULL AS date) IS NULL",
+        "TRUE OR CAST(NULL::boolean AS int) IS NULL",
+        "TRUE OR '12345'::numeric(3,0) = 1",
+        "TRUE OR numeric(3,0) '12345' = 1",
+        "TRUE OR 'abc'::varchar(2) = 'ab'",
+        "TRUE OR 'a' IS NULL",
+    ] {
         let evaluation = read(context(), sql);
         assert_eq!(evaluation.outcomes(), Outcomes::TRUE, "{sql}");
         assert!(!evaluation.may_raise(), "{sql}");

@@ -13,7 +13,7 @@ use alloc::{collections::BTreeSet, format};
 
 pub(crate) use arithmetic::{arithmetic, literal_numeric_scale};
 pub(crate) use calls::{catalog_name, extremum, numeric_call_scale, spells};
-pub(crate) use cast::{cast_raises, numeric_typmod_raises};
+pub(crate) use cast::{cast_raises, numeric_typmod_raises, refuses_modifier};
 pub use pattern::{regex_longest_match, regex_matches_empty};
 pub use prepared::{
     ComparisonError, ComparisonOperator, PreparedComparison, PreparedMembership, Quantifier, Truth,

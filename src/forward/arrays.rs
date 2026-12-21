@@ -128,7 +128,7 @@ pub(super) fn pushed_cast<C: Context>(
     let Some(element) = base.element(state.context) else { return Ok(None) };
     let evaluation = match pushed(state, operand, array, &base, &element)? {
         Pushed::Cast(evaluation) => evaluation,
-        Pushed::Missing => return Ok(Some(missing(state, target))),
+        Pushed::Missing => return Ok(Some(missing(state, Some(target)))),
         Pushed::Unresolved => return Ok(Some(unresolved(state, target))),
     };
     if base == target {
@@ -139,7 +139,7 @@ pub(super) fn pushed_cast<C: Context>(
     }
     let plan = match state.context.explicit_coercion(&base, &target)? {
         CastResolution::Coercion(plan) => plan,
-        CastResolution::Missing => return Ok(Some(missing(state, target))),
+        CastResolution::Missing => return Ok(Some(missing(state, Some(target)))),
         CastResolution::Unresolved => return Ok(Some(unresolved(state, target))),
     };
     if state.facts.is_some() {
@@ -148,10 +148,19 @@ pub(super) fn pushed_cast<C: Context>(
     crate::coercion::apply(state.context, evaluation, &plan, true).map(Some)
 }
 
-/// A pushed cast PostgreSQL refuses for a missing cast before it runs.
-fn missing<C: Context>(state: &mut State<'_, C>, target: Type<C::Type>) -> Evaluation<C::Type> {
+/// A cast to `target` the catalog has no entry for, which a dialect that
+/// picks casts while it parses refuses before anything runs.
+pub(super) fn missing<C: Context>(
+    state: &mut State<'_, C>,
+    target: Option<Type<C::Type>>,
+) -> Evaluation<C::Type> {
     state.volatility = crate::Volatility::Volatile;
-    Evaluation::raising(Some(target), Some(pg::CANNOT_COERCE))
+    if state.dialect.resolves_operators_while_parsing() {
+        let refused = Evaluation::refused(target, pg::CANNOT_COERCE);
+        state.parse(refused.parsing());
+        return refused;
+    }
+    Evaluation::raising(target, Some(pg::CANNOT_COERCE))
 }
 
 /// A pushed cast whose casts the context leaves unresolved.

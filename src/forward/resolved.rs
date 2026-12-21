@@ -582,7 +582,7 @@ fn conditional<C: Context>(
                     resolution.as_ref(),
                 )?
             }
-            None => crate::support::as_condition(condition, state.context),
+            None => state.as_condition(condition),
         };
         raises |= condition.raises() | value.raises();
         if reachable && condition.may_be_true() {

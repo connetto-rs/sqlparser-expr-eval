@@ -334,3 +334,14 @@ fn a_bitwise_not_stays_open_under_the_conservative_dialect() {
     let evaluation = read(context(), "~x");
     assert_eq!((evaluation.ty(), evaluation.raises()), (None, Raises::Any));
 }
+
+/// The conservative dialect leaves the operator of two untyped operands to
+/// run time, so only a raise is possible.
+#[test]
+fn two_untyped_operands_may_raise_under_the_conservative_dialect() {
+    for sql in ["'1' + '2'", "NULL * NULL", "-'1'"] {
+        let evaluation = read(context(), sql);
+        assert!(evaluation.may_raise(), "{sql}");
+        assert!(!evaluation.always_raises(), "{sql}");
+    }
+}
