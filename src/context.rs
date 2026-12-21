@@ -1,7 +1,7 @@
 //! What the evaluator asks of the scope an expression is read in.
 
 use alloc::{string::String, vec::Vec};
-use core::fmt::Debug;
+use core::{convert::Infallible, fmt::Debug};
 
 use sqlparser::ast::{DataType, Expr, Function, ObjectName, Query, Select};
 
@@ -861,6 +861,49 @@ pub trait Context {
         } else {
             Planning::MaybeConstant
         })
+    }
+}
+
+/// A context resolving no reference and no call and holding no catalog,
+/// under which only constants fold and only built-in types compare.
+///
+/// ```
+/// use sqlparser_expr_eval::{
+///     ComparisonOperator, PreparedComparison, TextRules, Truth, Type, Unresolved,
+///     sql_values::postgres::{BuiltinType, PgNumeric, PgValueRef},
+/// };
+///
+/// let comparison = PreparedComparison::new(
+///     &Type::Builtin(BuiltinType::Bigint),
+///     TextRules::ABSENT,
+///     ComparisonOperator::Gt,
+///     &Type::Builtin(BuiltinType::Numeric(None)),
+///     TextRules::ABSENT,
+///     &Unresolved,
+/// )
+/// .unwrap();
+/// let threshold = PgNumeric::parse("2.5").unwrap();
+/// let threshold = PgValueRef::Numeric(&threshold);
+/// assert_eq!(comparison.apply(Some(&PgValueRef::Integer(3)), Some(&threshold)), Truth::True);
+/// ```
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Unresolved;
+
+impl Context for Unresolved {
+    type Reference = ();
+    type Type = Infallible;
+    type Operator = Infallible;
+    type Function = Infallible;
+    type Cast = Infallible;
+    type OperatorFamily = Infallible;
+    type Error = Infallible;
+
+    fn reference(&mut self, _expression: &Expr) -> Result<Option<Resolved<()>>, Infallible> {
+        Ok(None)
+    }
+
+    fn callees(&mut self, _call: &Function) -> Result<Vec<Callee>, Infallible> {
+        Ok(Vec::new())
     }
 }
 

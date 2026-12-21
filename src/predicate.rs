@@ -24,8 +24,8 @@ use sqlparser::{
 use sqlparser_walk::{Walk, WalkMut, walk, walk_expressions, walk_expressions_mut, walk_mut};
 
 use crate::{
-    Callee, Context, Evaluation, Resolved, forward::evaluate, guarantees::Guarantees,
-    support::row_call_arguments, syntax::unnest,
+    Evaluation, Unresolved, forward::evaluate, guarantees::Guarantees, support::row_call_arguments,
+    syntax::unnest,
 };
 
 /// What a name a filter writes like a column's stands for.
@@ -1638,28 +1638,6 @@ fn folded(expression: &Expr) -> Evaluation {
     let Ok(folded) =
         evaluate(expression, &PostgreSqlDialect {}, &mut Unresolved, &Guarantees::new());
     folded
-}
-
-/// A context resolving no reference and no call, under which only
-/// constants fold.
-struct Unresolved;
-
-impl Context for Unresolved {
-    type Reference = ();
-    type Type = Infallible;
-    type Operator = Infallible;
-    type Function = Infallible;
-    type Cast = Infallible;
-    type OperatorFamily = Infallible;
-    type Error = Infallible;
-
-    fn reference(&mut self, _expression: &Expr) -> Result<Option<Resolved<()>>, Infallible> {
-        Ok(None)
-    }
-
-    fn callees(&mut self, _call: &Function) -> Result<Vec<Callee>, Infallible> {
-        Ok(Vec::new())
-    }
 }
 
 /// Whether every value one expression yields is one another yields, as

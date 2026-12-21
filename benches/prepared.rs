@@ -2,7 +2,6 @@
 //! and a prepared membership against a constant list.
 #![expect(
     clippy::expect_used,
-    clippy::panic,
     reason = "a benchmark whose comparison or values fail to build measures nothing"
 )]
 
@@ -11,12 +10,9 @@ use core::hint::black_box;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use sqlparser_expr_eval::{
     ComparisonOperator, PreparedComparison, PreparedMembership, Quantifier, TextRules, Truth, Type,
+    Unresolved,
     sql_values::postgres::{BuiltinType, PgNumeric, PgTimestampTz, PgUuid, PgValue, PgValueRef},
 };
-
-#[path = "../tests/common/mod.rs"]
-#[expect(dead_code, reason = "the comparisons read no expression")]
-mod common;
 
 const CELLS: usize = 1024;
 
@@ -35,10 +31,9 @@ fn measure(
         u64::try_from(cells.len()).expect("a column length fits in u64"),
     ));
     let ty = Type::Builtin(ty);
-    let context = common::Ctx::with_columns(Vec::new());
     for (symbol, operator) in [("=", ComparisonOperator::Eq), ("<", ComparisonOperator::Lt)] {
         let comparison =
-            PreparedComparison::new(&ty, collation, operator, &ty, collation, &context)
+            PreparedComparison::new(&ty, collation, operator, &ty, collation, &Unresolved)
                 .expect("the type compares with itself");
         group.bench_with_input(
             BenchmarkId::new(name, symbol),
@@ -130,7 +125,6 @@ fn membership(criterion: &mut Criterion) {
         .map(|index| PgValueRef::Integer(i64::try_from(index % 97).expect("a small key")))
         .collect();
     let integer = Type::Builtin(BuiltinType::Integer);
-    let context = common::Ctx::with_columns(Vec::new());
     for (name, operator, quantifier) in [
         ("integer/IN", ComparisonOperator::Eq, Quantifier::Any),
         ("integer/NOT IN", ComparisonOperator::NotEq, Quantifier::All),
@@ -141,7 +135,7 @@ fn membership(criterion: &mut Criterion) {
             operator,
             &integer,
             TextRules::DEFAULT,
-            &context,
+            &Unresolved,
         )
         .expect("integer compares with itself");
         let membership = PreparedMembership::new(

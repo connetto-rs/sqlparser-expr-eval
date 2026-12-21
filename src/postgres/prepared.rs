@@ -539,7 +539,7 @@ mod tests {
     use sql_values::postgres::{BuiltinType, IntervalTypmod, PgNumeric};
 
     use super::*;
-    use crate::test_context::ColumnContext;
+    use crate::Unresolved;
 
     fn prepared(ty: BuiltinType, operator: ComparisonOperator) -> PreparedComparison {
         let ty = Type::Builtin(ty);
@@ -549,7 +549,7 @@ mod tests {
             operator,
             &ty,
             TextRules::DEFAULT,
-            &ColumnContext::new(),
+            &Unresolved,
         )
         .expect("the type compares with itself")
     }
@@ -562,7 +562,7 @@ mod tests {
             ComparisonOperator::Lt,
             &Type::Builtin(BuiltinType::DoublePrecision),
             TextRules::DEFAULT,
-            &ColumnContext::new(),
+            &Unresolved,
         )
         .expect("numeric compares with double precision");
         let huge = PgValue::Numeric(PgNumeric::parse("1e400").expect("a numeric"));
@@ -650,7 +650,7 @@ mod tests {
             ComparisonOperator::Eq,
             &text,
             TextRules::DEFAULT,
-            &ColumnContext::new(),
+            &Unresolved,
         );
         assert_eq!(comparison, None);
     }
@@ -674,7 +674,7 @@ mod tests {
             ComparisonOperator::Eq,
             &Type::Builtin(BuiltinType::Interval(IntervalTypmod::UNMODIFIED)),
             TextRules::DEFAULT,
-            &ColumnContext::new(),
+            &Unresolved,
         )
         .expect("time compares with interval");
         assert_eq!(span.apply(Some(&word), Some(&word)), Truth::Undecided);
