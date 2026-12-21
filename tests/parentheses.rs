@@ -1,5 +1,10 @@
 //! Stored expressions written with the parentheses their grammar needs.
 
+use sqlparser::{
+    ast::{Query, Statement},
+    dialect::PostgreSqlDialect,
+    parser::Parser,
+};
 use sqlparser_expr_eval::minimal_parentheses;
 
 #[expect(dead_code, reason = "the parentheses read no context")]
@@ -25,6 +30,41 @@ fn parentheses_the_grammar_does_not_need_are_dropped() {
     ] {
         assert_minimal(stored, written);
         assert_minimal(written, written);
+    }
+}
+
+fn query(sql: &str) -> Query {
+    let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql).expect("parses");
+    let [Statement::Query(query)] = statements.as_slice() else {
+        panic!("{sql} is one query");
+    };
+    query.as_ref().clone()
+}
+
+/// Each stored body is the one `pg_get_viewdef` prints on PostgreSQL 18 for
+/// the written one, and the join PostgreSQL parenthesizes keeps its own pair.
+#[test]
+fn every_expression_of_a_view_body_drops_the_parentheses_it_does_not_need() {
+    for (stored, written) in [
+        (
+            "SELECT id, val FROM items_rls WHERE (id IN ( SELECT allowed_a.id FROM allowed_a UNION ALL SELECT allowed_b.id FROM allowed_b))",
+            "SELECT id, val FROM items_rls WHERE id IN (SELECT allowed_a.id FROM allowed_a UNION ALL SELECT allowed_b.id FROM allowed_b)",
+        ),
+        (
+            "SELECT key, (score * 2) AS doubled FROM base WHERE (score > 0)",
+            "SELECT key, score * 2 AS doubled FROM base WHERE score > 0",
+        ),
+        (
+            "SELECT a.x FROM (a JOIN b ON ((a.id = b.id))) GROUP BY (a.x + 1), a.x ORDER BY (a.x + 1)",
+            "SELECT a.x FROM (a JOIN b ON a.id = b.id) GROUP BY a.x + 1, a.x ORDER BY a.x + 1",
+        ),
+        (
+            "SELECT ((a + b) * c) AS d FROM (SELECT (x - 1) AS a, b, c FROM t) s",
+            "SELECT (a + b) * c AS d FROM (SELECT x - 1 AS a, b, c FROM t) s",
+        ),
+    ] {
+        assert_eq!(minimal_parentheses(query(stored)), query(written), "{stored}");
+        assert_eq!(minimal_parentheses(query(written)), query(written), "{written}");
     }
 }
 

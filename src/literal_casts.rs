@@ -1,7 +1,7 @@
 //! Expressions PostgreSQL stored, written back the way their SQL was written.
 
 use alloc::{boxed::Box, string::ToString, vec::Vec};
-use core::{mem, ops::ControlFlow};
+use core::{convert::Infallible, mem, ops::ControlFlow};
 
 use sql_values::postgres::BuiltinType;
 use sqlparser::{
@@ -12,7 +12,7 @@ use sqlparser::{
     dialect::PostgreSqlDialect,
     parser::Parser,
 };
-use sqlparser_walk::{walk_expressions_mut, walk_mut};
+use sqlparser_walk::{WalkMut, walk_expressions_mut, walk_mut};
 
 use crate::{
     Context, Guarantees, Type, builtin_type,
@@ -350,14 +350,48 @@ fn spelled_number(expression: &Expr) -> Option<Expr> {
     })
 }
 
-/// `expression` without each pair of parentheses whose removal leaves the
-/// expression PostgreSQL's grammar reads from its SQL unchanged.
+/// `node` without each pair of parentheses around an expression whose removal
+/// leaves the expression PostgreSQL's grammar reads from its SQL unchanged,
+/// so a whole view body or statement as PostgreSQL prints it loses the pairs
+/// it prints around each of its expressions.
 ///
-/// Each pair is tried in turn by printing the expression without it and
-/// parsing that SQL back under [`PostgreSqlDialect`], so an expression whose
-/// SQL does not parse back to it keeps every pair.
+/// Each pair is tried in turn by printing the outermost expression holding
+/// it without it and parsing that SQL back under [`PostgreSqlDialect`], so
+/// an expression whose SQL does not parse back to it keeps every pair.
+/// Parentheses around anything else, as a join, stay.
 #[must_use]
-pub fn minimal_parentheses(mut expression: Expr) -> Expr {
+pub fn minimal_parentheses<N: WalkMut>(mut node: N) -> N {
+    let _ = walk_mut(&mut node, &mut Outermost { depth: 0 });
+    node
+}
+
+/// Rewrites each expression no other expression holds.
+struct Outermost {
+    /// The expressions around the walked node.
+    depth: usize,
+}
+
+impl VisitorMut for Outermost {
+    type Break = Infallible;
+
+    fn pre_visit_expr(&mut self, _node: &mut Expr) -> ControlFlow<Infallible> {
+        self.depth += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, node: &mut Expr) -> ControlFlow<Infallible> {
+        self.depth -= 1;
+        if self.depth == 0 {
+            let expression = mem::replace(node, Expr::Value(Value::Null.into()));
+            *node = minimal_expression(expression);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// `expression` without each pair of parentheses whose removal leaves it as
+/// PostgreSQL's grammar reads it.
+fn minimal_expression(mut expression: Expr) -> Expr {
     let mut position = 0;
     loop {
         let mut candidate = expression.clone();
