@@ -1,13 +1,13 @@
 //! Expressions PostgreSQL stored, written back the way their SQL was written.
 
-use alloc::{boxed::Box, string::ToString, vec::Vec};
+use alloc::{borrow::Cow, boxed::Box, string::ToString, vec::Vec};
 use core::{convert::Infallible, mem, ops::ControlFlow};
 
 use sql_values::postgres::BuiltinType;
 use sqlparser::{
     ast::{
         BinaryOperator, CastKind, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
-        Query, Select, UnaryOperator, Value, VisitorMut,
+        Ident, Query, Select, UnaryOperator, Value, VisitorMut,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -18,7 +18,8 @@ use crate::{
     Context, Guarantees, Type, builtin_type, call_arguments,
     forward::evaluate,
     postgres::{catalog_name, spells},
-    predicate::string_value,
+    predicate::{normalize_identifier, string_value},
+    range_names::drop_invented_ranges,
     scalar::number_literal,
     syntax::{signed_number, unnest},
 };
@@ -70,6 +71,10 @@ use crate::{
 /// the bare name parses back as a column name, so `charms.luck` is written
 /// `luck` and `prefs.user` keeps its qualifier. A spelling the context fails
 /// to resolve keeps the qualifier.
+///
+/// A range name PostgreSQL invents for a table a subquery repeats, as the
+/// `docs_1` of `FROM docs docs_1`, is dropped where the table's own name
+/// reaches the same range from every reference in its scope.
 ///
 /// # Errors
 ///
@@ -127,7 +132,8 @@ struct Writer<'c, C> {
 impl<C: Context> VisitorMut for Writer<'_, C> {
     type Break = C::Error;
 
-    fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<C::Error> {
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<C::Error> {
+        drop_invented_ranges(query);
         self.scopes.push(Scope::Query);
         ControlFlow::Continue(())
     }
@@ -268,6 +274,11 @@ impl<C: Context> Writer<'_, C> {
         }
         Ok(())
     }
+}
+
+/// `name` as PostgreSQL folds it.
+pub(crate) fn folded(name: &Ident) -> Cow<'_, str> {
+    normalize_identifier(&name.value, name.quote_style.is_some())
 }
 
 /// Whether `op` is a comparison or a pattern match.
