@@ -558,6 +558,16 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
         Self::new(ty, false, Raises::of(sqlstate), Values::none())
     }
 
+    /// Refused with `sqlstate` while PostgreSQL parses the expression,
+    /// whatever decides it.
+    #[must_use]
+    pub(crate) fn refused(
+        ty: impl Into<Option<Type<Handle>>>,
+        sqlstate: sqlstate::SqlState,
+    ) -> Self {
+        Self::raising(ty, Some(sqlstate)).with_parsing(Parsing::refusing(Raises::Only(sqlstate)))
+    }
+
     /// No outcome at all, what an expression evaluates to over no row.
     #[must_use]
     pub fn impossible(ty: impl Into<Option<Type<Handle>>>) -> Self {

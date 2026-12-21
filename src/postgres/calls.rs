@@ -11,6 +11,7 @@ use crate::{
     context::Context,
     domain::{Evaluation, Unlisted, Values},
     forward::fold::{datetime_common, datetime_widened, datetime_widens, reinterpret_unknown},
+    raises::Parsing,
     scalar::{ScalarType, TextRules, Type, ValueOrder},
     support,
 };
@@ -72,9 +73,10 @@ pub(super) fn name_recognised<C: Context>(
     }
     let first = argument_evaluations.first()?;
     let Some((resolved, unsure)) = resolved_type(argument_evaluations, context) else {
-        // `NULLIF` compares through `=`, the others resolve a common type.
+        // `NULLIF` compares through `=`, the others resolve a common type,
+        // both while PostgreSQL parses the call.
         let refusal = if name == "nullif" { pg::UNDEFINED_FUNCTION } else { pg::DATATYPE_MISMATCH };
-        return Some(Evaluation::raising(first.ty().cloned(), Some(refusal)));
+        return Some(Evaluation::refused(first.ty().cloned(), refusal));
     };
     let ty = if name == "nullif"
         && (first.scalar(context) == ScalarType::Date
@@ -98,7 +100,8 @@ pub(super) fn name_recognised<C: Context>(
         resolved
     };
     // Every argument is read as the resolved type, and an untyped literal
-    // its input function cannot read raises the whole call.
+    // its input function cannot read refuses the whole call while
+    // PostgreSQL parses it.
     let coerced: Vec<Evaluation<C::Type>>;
     let arguments =
         if argument_evaluations.iter().any(|argument| converts(argument, ty.as_ref(), context)) {
@@ -115,7 +118,10 @@ pub(super) fn name_recognised<C: Context>(
                 })
                 .fold(Raises::Never, |unreadable, (_, coerced)| unreadable | coerced.raises());
             if unreadable.may_raise() {
-                return Some(Evaluation::raising(ty, (raises | unreadable).sqlstate()));
+                return Some(
+                    Evaluation::raising(ty, unreadable.sqlstate())
+                        .with_parsing(Parsing::refusing(unreadable)),
+                );
             }
             coerced.as_slice()
         } else {

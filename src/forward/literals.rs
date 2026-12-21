@@ -77,12 +77,7 @@ pub(super) fn typed_string<C: Context>(
     let Value::SingleQuotedString(text) = &typed.value.value else {
         return Evaluation::unknown(ty);
     };
-    match scalar::cast(
-        &PgValue::Text(text.clone()),
-        Some(&Type::Builtin(BuiltinType::Unknown)),
-        ty.as_ref(),
-        context,
-    ) {
+    match input(text, ty.as_ref(), context) {
         Cast::Folded(datum) => {
             let evaluation = Evaluation::known(datum, ty);
             if evaluation.scalar(context) == crate::ScalarType::Numeric
@@ -98,13 +93,58 @@ pub(super) fn typed_string<C: Context>(
     }
 }
 
+/// `text` read by the input function of `ty`.
+fn input<C: Context>(text: &str, ty: Option<&Type<C::Type>>, context: &C) -> Cast {
+    let unknown = Type::Builtin(BuiltinType::Unknown);
+    scalar::cast(&PgValue::Text(text.into()), Some(&unknown), ty, context)
+}
+
+/// What PostgreSQL raises while it parses a typed literal, which reads the
+/// text without the type's modifier and checks the modifier as it runs.
+fn parse_refusal<C: Context>(context: &C, typed: &TypedString) -> Option<sqlstate::SqlState> {
+    if crate::postgres::refuses_modifier(&typed.data_type) {
+        return Some(pg::INVALID_PARAMETER_VALUE);
+    }
+    let Value::SingleQuotedString(text) = &typed.value.value else { return None };
+    let ty = match context.data_type(&typed.data_type) {
+        Some(Type::Builtin(BuiltinType::Numeric(Some(_)))) => {
+            Some(Type::Builtin(BuiltinType::Numeric(None)))
+        }
+        ty => ty,
+    };
+    match input(text, ty.as_ref(), context) {
+        Cast::Raises(sqlstate) => Some(sqlstate),
+        Cast::Folded(_) | Cast::Null | Cast::Unknown => None,
+    }
+}
+
 #[inline(never)]
 pub(super) fn typed_literal<C: Context>(
-    context: &mut C,
+    state: &mut State<'_, C>,
     typed: &TypedString,
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    let converted = typed_string(context, typed);
-    checked(context, &typed.data_type, converted)
+    if state.dialect.resolves_operators_while_parsing()
+        && let Some(sqlstate) = parse_refusal(state.context, typed)
+    {
+        let refused = Evaluation::refused(state.context.data_type(&typed.data_type), sqlstate);
+        state.parse(refused.parsing());
+        return Ok(refused);
+    }
+    let converted = typed_string(state.context, typed);
+    checked(state.context, &typed.data_type, converted)
+}
+
+/// The forward evaluation of an `INTERVAL` literal.
+pub(super) fn interval_literal<C: Context>(
+    state: &mut State<'_, C>,
+    literal: &sqlparser::ast::Interval,
+) -> Evaluation<C::Type> {
+    let evaluation = interval(literal);
+    // The input function reads an interval literal while PostgreSQL parses it.
+    if evaluation.always_raises() && state.dialect.resolves_operators_while_parsing() {
+        state.parse(Parsing::refusing(evaluation.raises()));
+    }
+    evaluation
 }
 
 /// The forward evaluation of a cast, asking the dialect for its reading of
@@ -131,7 +171,9 @@ pub(super) fn cast<C: Context>(
                 Some(source_type) => {
                     match state.context.explicit_cast(occurrence, source_type)? {
                         CastResolution::Coercion(_) => source.raises().sqlstate(),
-                        CastResolution::Missing => Some(pg::CANNOT_COERCE),
+                        CastResolution::Missing => {
+                            return Ok(super::arrays::missing(state, ty));
+                        }
                         CastResolution::Unresolved => None,
                     }
                 }
@@ -159,8 +201,8 @@ pub(super) fn cast<C: Context>(
                     .with_derived_collation(collation, state.context))
             }
             CastResolution::Missing => {
-                state.volatility = crate::Volatility::Volatile;
-                Ok(Evaluation::raising(state.context.data_type(data_type), Some(pg::CANNOT_COERCE)))
+                let ty = state.context.data_type(data_type);
+                Ok(super::arrays::missing(state, ty))
             }
             CastResolution::Unresolved => {
                 state.volatility = crate::Volatility::Volatile;
@@ -231,7 +273,9 @@ pub(super) fn conversion<C: Context>(
     data_type: &DataType,
 ) -> Evaluation<C::Type> {
     let to = state.context.data_type(data_type);
-    state.dialect.cast(source, kind, data_type, to, state.context)
+    let evaluation = state.dialect.cast(source, kind, data_type, to, state.context);
+    state.parse(evaluation.parsing());
+    evaluation
 }
 
 /// `converted`, the value a cast or a typed literal of `data_type` converts

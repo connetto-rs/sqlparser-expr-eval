@@ -641,6 +641,23 @@ pub trait Context {
         Ok(None)
     }
 
+    /// The SQLSTATE PostgreSQL raises while it parses `expression` when it
+    /// cannot resolve the operator, function or common type `expression`
+    /// names, such as `42725` for an operator it cannot choose among
+    /// candidates.
+    ///
+    /// Only a dialect that resolves operators while it parses asks.
+    ///
+    /// # Errors
+    /// Returns the catalog's resolution error.
+    fn parse_refusal(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<sqlstate::SqlState>, Self::Error> {
+        let _ = expression;
+        Ok(None)
+    }
+
     /// Resolves a construct's common type in supplied input order.
     ///
     /// # Errors

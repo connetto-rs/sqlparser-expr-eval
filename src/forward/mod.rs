@@ -303,6 +303,37 @@ impl<C: Context> State<'_, C> {
         self.parsing |= parsing;
     }
 
+    /// An untyped literal read as `target`, what the reading raises recorded
+    /// for the node being read where the dialect reads it while it parses.
+    pub(super) fn reinterpret_unknown(
+        &mut self,
+        evaluation: Evaluation<C::Type>,
+        target: Option<&crate::Type<C::Type>>,
+    ) -> Evaluation<C::Type> {
+        let (reading, parsing) = fold::read_unknown(evaluation, target, self.context);
+        if self.dialect.resolves_operators_while_parsing() {
+            self.parsing |= parsing;
+        }
+        reading
+    }
+
+    /// `evaluation` read as a condition, an untyped literal read as `boolean`
+    /// recorded for the node being read as [`Self::reinterpret_unknown`]
+    /// records it.
+    pub(super) fn as_condition(&mut self, evaluation: Evaluation<C::Type>) -> Evaluation<C::Type> {
+        if evaluation.scalar(self.context) == crate::scalar::ScalarType::UnknownLiteral {
+            let boolean = crate::Type::Builtin(sql_values::postgres::BuiltinType::Boolean);
+            return self.reinterpret_unknown(evaluation, Some(&boolean));
+        }
+        crate::support::as_condition(evaluation, self.context)
+    }
+
+    /// `expression` read as a condition, as [`Self::as_condition`] reads it.
+    pub(super) fn condition(&mut self, expression: &Expr) -> Result<Evaluation<C::Type>, C::Error> {
+        let evaluation = forward(self, expression)?;
+        Ok(self.as_condition(evaluation))
+    }
+
     /// `term` read by a pass of its own under `guarantees`, what it raises
     /// while PostgreSQL parses it recorded for the node being read.
     pub(super) fn within(
@@ -497,6 +528,23 @@ fn evaluate_node<C: Context>(
     state: &mut State<'_, C>,
     expression: &Expr,
 ) -> Result<Evaluation<C::Type>, C::Error> {
+    if !state.dialect.resolves_operators_while_parsing() {
+        return evaluate_resolvable(state, expression);
+    }
+    let refusal = state.context.parse_refusal(expression)?;
+    // The operands are still read, so that their refusals join the node's.
+    let evaluation = evaluate_resolvable(state, expression)?;
+    let Some(sqlstate) = refusal else { return Ok(evaluation) };
+    let refused = Evaluation::refused(None, sqlstate);
+    state.parse(refused.parsing());
+    Ok(refused)
+}
+
+/// The forward evaluation of a node the context resolves.
+fn evaluate_resolvable<C: Context>(
+    state: &mut State<'_, C>,
+    expression: &Expr,
+) -> Result<Evaluation<C::Type>, C::Error> {
     if let Expr::UnaryOp { op: sqlparser::ast::UnaryOperator::Minus, expr } = expression
         && let Some(value) = fold::signed_literal(state, expr)
     {
@@ -512,8 +560,8 @@ fn evaluate_node<C: Context>(
     }
     match expression {
         Expr::Value(value) => Ok(literals::value(value)),
-        Expr::Interval(interval) => Ok(literals::interval(interval)),
-        Expr::TypedString(typed) => literals::typed_literal(state.context, typed),
+        Expr::Interval(interval) => Ok(literals::interval_literal(state, interval)),
+        Expr::TypedString(typed) => literals::typed_literal(state, typed),
         Expr::UnaryOp { op, expr } => fold::unary(state, *op, expr),
         Expr::BinaryOp { left, op, right } => fold::binary(state, left, op, right),
         Expr::Cast { kind, expr, data_type, .. } => {

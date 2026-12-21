@@ -749,18 +749,24 @@ fn a_cross_type_comparison_raises_only_what_its_conversion_raises() {
     }
 }
 
+/// PostgreSQL 18.7 refuses the operator or the cast while it parses, before
+/// the operand runs.
 #[test]
-fn a_refused_operator_or_cast_over_a_raising_operand_names_no_sqlstate() {
-    for sql in ["CAST(1 / 0 AS date)", "1 / 0 = true", "1 / 0 + true"] {
+fn a_refused_operator_or_cast_over_a_raising_operand_raises_its_refusal() {
+    for (sql, sqlstate) in [
+        ("1 / 0 = true", pg::UNDEFINED_FUNCTION),
+        ("1 / 0 + true", pg::UNDEFINED_FUNCTION),
+        ("CAST(1 / 0 AS date)", pg::CANNOT_COERCE),
+    ] {
         let evaluation = read(context(), sql);
         assert!(evaluation.always_raises(), "{sql}");
-        assert_eq!(evaluation.raises().sqlstate(), None, "{sql}");
+        assert_eq!(evaluation.raises(), Raises::Only(sqlstate), "{sql}");
     }
 }
 
 #[test]
 fn operands_raising_different_sqlstates_leave_none_known() {
-    let evaluation = read(context(), "1 / 0 + CAST('abc' AS integer)");
+    let evaluation = read(context(), "1 / 0 + (2147483647 + 1)");
     assert!(evaluation.always_raises());
     assert_eq!(evaluation.raises().sqlstate(), None);
 }
@@ -3012,6 +3018,94 @@ fn a_deciding_constant_keeps_what_parsing_raises() {
     let unidentified = read(conflicting_texts(), r#"false AND ('a' COLLATE "nope" = 'b')"#);
     assert_eq!(unidentified.outcomes(), Outcomes::FALSE);
     assert_eq!(unidentified.raises(), Raises::Only(pg::UNDEFINED_OBJECT));
+}
+
+/// PostgreSQL 18.7 picks every operator and reads every untyped literal
+/// while it parses, so the error of an operator it cannot pick or of a
+/// literal the other side's type cannot read raises whichever term decides
+/// the expression.
+#[test]
+fn operator_resolution_raises_while_parsing() {
+    let misread = [
+        ("NULL + NULL", pg::AMBIGUOUS_FUNCTION),
+        ("'2024-01-31' + NULL", pg::AMBIGUOUS_FUNCTION),
+        ("'1' + '2'", pg::AMBIGUOUS_FUNCTION),
+        ("TRUE OR ('2024-01-31' + NULL) = ('2024-01-31' + NULL)", pg::AMBIGUOUS_FUNCTION),
+        ("TRUE OR ('1' + '2') = 3", pg::AMBIGUOUS_FUNCTION),
+        ("FALSE AND (NULL - NULL) IS NULL", pg::AMBIGUOUS_FUNCTION),
+        ("id = 1 OR NULL + NULL IS NULL", pg::AMBIGUOUS_FUNCTION),
+        ("CASE WHEN TRUE THEN 1 ELSE NULL * NULL END", pg::AMBIGUOUS_FUNCTION),
+        ("TRUE OR -NULL IS NULL", pg::AMBIGUOUS_FUNCTION),
+        ("TRUE OR -'1' = 1", pg::AMBIGUOUS_FUNCTION),
+        ("TRUE OR ~ NULL IS NULL", pg::AMBIGUOUS_FUNCTION),
+        (
+            "('2024-03-31 00:30:00+00' > timestamptz '2024-01-31 23:00:00+00') \
+             OR (('2024-01-31' + NULL) = ('2024-01-31' + NULL))",
+            pg::AMBIGUOUS_FUNCTION,
+        ),
+        ("TRUE OR (1 + TRUE) = 3", pg::UNDEFINED_FUNCTION),
+        ("TRUE OR (1 + TRUE) + 2 = 3", pg::UNDEFINED_FUNCTION),
+        ("FALSE AND id + TRUE = 1", pg::UNDEFINED_FUNCTION),
+        ("TRUE OR 1 = TRUE", pg::UNDEFINED_FUNCTION),
+        ("TRUE OR x = 5", pg::UNDEFINED_FUNCTION),
+        ("TRUE OR x + 1 = 2", pg::UNDEFINED_FUNCTION),
+        ("TRUE OR date '2024-01-01' + 1::bigint = date '2024-01-02'", pg::UNDEFINED_FUNCTION),
+        ("TRUE OR |/ TRUE = 1", pg::UNDEFINED_FUNCTION),
+        ("TRUE OR nullif(1, TRUE) = 1", pg::UNDEFINED_FUNCTION),
+        ("TRUE OR coalesce(1, TRUE) = 1", pg::DATATYPE_MISMATCH),
+        ("TRUE OR coalesce(1, 'a') = 1", pg::INVALID_TEXT_REPRESENTATION),
+        ("TRUE OR 5 IN (1, 'a')", pg::INVALID_TEXT_REPRESENTATION),
+        ("TRUE OR 'x' IN (1, 2)", pg::INVALID_TEXT_REPRESENTATION),
+        ("TRUE OR CASE WHEN FALSE THEN 1 ELSE 'a' END = 1", pg::INVALID_TEXT_REPRESENTATION),
+        ("TRUE OR 1 = ANY(ARRAY[1, 'a'])", pg::INVALID_TEXT_REPRESENTATION),
+        ("TRUE OR 1 BETWEEN 'a' AND 2", pg::INVALID_TEXT_REPRESENTATION),
+        ("TRUE OR 5 = 'a'", pg::INVALID_TEXT_REPRESENTATION),
+        ("TRUE OR 'a' = 5", pg::INVALID_TEXT_REPRESENTATION),
+        ("TRUE OR id = 'a'", pg::INVALID_TEXT_REPRESENTATION),
+        ("TRUE OR TRUE = 'maybe'", pg::INVALID_TEXT_REPRESENTATION),
+        ("TRUE OR 1.5 + 'x' = 1", pg::INVALID_TEXT_REPRESENTATION),
+        ("TRUE OR 5 = '99999999999'", pg::NUMERIC_VALUE_OUT_OF_RANGE),
+        ("TRUE OR 'maybe'", pg::INVALID_TEXT_REPRESENTATION),
+        ("TRUE AND NOT 'maybe'", pg::INVALID_TEXT_REPRESENTATION),
+        ("TRUE OR CASE WHEN 'maybe' THEN TRUE END", pg::INVALID_TEXT_REPRESENTATION),
+        ("TRUE OR 'a' IS TRUE", pg::INVALID_TEXT_REPRESENTATION),
+        ("TRUE OR 'a' IS UNKNOWN", pg::INVALID_TEXT_REPRESENTATION),
+        ("TRUE OR CAST(1 / 0 AS date) IS NULL", pg::CANNOT_COERCE),
+        ("TRUE OR CAST(1 AS date) IS NULL", pg::CANNOT_COERCE),
+        ("TRUE OR CAST(1::smallint AS boolean)", pg::CANNOT_COERCE),
+        ("TRUE OR CAST(TRUE AS date) IS NULL", pg::CANNOT_COERCE),
+        ("TRUE OR CAST(ARRAY[1] AS date) IS NULL", pg::CANNOT_COERCE),
+        ("TRUE OR 'abc'::int = 1", pg::INVALID_TEXT_REPRESENTATION),
+        ("TRUE OR CAST('x' AS int[]) IS NULL", pg::INVALID_TEXT_REPRESENTATION),
+        ("TRUE OR date 'x' IS NULL", pg::INVALID_DATETIME_FORMAT),
+        ("TRUE OR INTERVAL 'x' IS NULL", pg::INVALID_DATETIME_FORMAT),
+        ("TRUE OR 'x'::varchar(0) = 'a'", pg::INVALID_PARAMETER_VALUE),
+        ("TRUE OR varchar(0) 'x' = 'a'", pg::INVALID_PARAMETER_VALUE),
+    ]
+    .into_iter()
+    .map(|(sql, sqlstate)| (sql, sqlstate, read(context(), sql)))
+    .filter(|(_, sqlstate, evaluation)| {
+        !evaluation.always_raises() || evaluation.raises() != Raises::Only(*sqlstate)
+    })
+    .collect::<Vec<_>>();
+    assert!(misread.is_empty(), "{misread:#?}");
+    for sql in [
+        "TRUE OR '1' + 2 = 3",
+        "TRUE OR NULL = 5",
+        "TRUE OR 'a' < 'b'",
+        "TRUE OR 1 = NULL",
+        "TRUE OR 'abc'::text::int = 1",
+        "TRUE OR CAST(NULL AS date) IS NULL",
+        "TRUE OR CAST(NULL::boolean AS int) IS NULL",
+        "TRUE OR '12345'::numeric(3,0) = 1",
+        "TRUE OR numeric(3,0) '12345' = 1",
+        "TRUE OR 'abc'::varchar(2) = 'ab'",
+        "TRUE OR 'a' IS NULL",
+    ] {
+        let evaluation = read(context(), sql);
+        assert_eq!(evaluation.outcomes(), Outcomes::TRUE, "{sql}");
+        assert!(!evaluation.may_raise(), "{sql}");
+    }
 }
 
 /// A catalog function the context declares to raise wherever it runs, such

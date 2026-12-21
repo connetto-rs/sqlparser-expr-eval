@@ -668,6 +668,65 @@ fn missing_plans_do_not_promote_skipped_operand_failures() {
     }
 }
 
+/// A catalog that resolves no operator and reports PostgreSQL's refusal of
+/// `+` when `refuses` holds.
+struct AmbiguousPlus {
+    refuses: bool,
+}
+
+impl Context for AmbiguousPlus {
+    type Reference = &'static str;
+    type Type = u32;
+    type Operator = u32;
+    type Function = u32;
+    type Cast = u32;
+    type OperatorFamily = Infallible;
+    type Error = Infallible;
+
+    fn has_catalog(&self) -> bool {
+        true
+    }
+
+    fn reference(
+        &mut self,
+        _: &Expr,
+    ) -> Result<Option<Resolved<Self::Reference, Self::Type>>, Self::Error> {
+        Ok(None)
+    }
+
+    fn callees(&mut self, _: &Function) -> Result<Vec<Callee<Self::Type>>, Self::Error> {
+        Ok(Vec::new())
+    }
+
+    fn parse_refusal(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<sqlstate::SqlState>, Self::Error> {
+        Ok(matches!(expression, Expr::BinaryOp { op: sqlparser::ast::BinaryOperator::Plus, .. })
+            .then_some(sqlstate::pg::AMBIGUOUS_FUNCTION)
+            .filter(|_| self.refuses))
+    }
+}
+
+#[test]
+fn a_catalog_refusal_raises_whatever_decides_the_expression() {
+    let dialect = PostgreSqlDialect {};
+    let expression = Parser::new(&dialect)
+        .try_with_sql("TRUE OR '2024-01-31' + NULL = '2024-02-01'")
+        .expect("SQL")
+        .parse_expr()
+        .expect("expression");
+    let refused =
+        evaluate(&expression, &dialect, &mut AmbiguousPlus { refuses: true }, &Guarantees::new())
+            .expect("infallible");
+    assert!(refused.always_raises(), "{refused:?}");
+    assert_eq!(refused.raises(), Raises::Only(sqlstate::pg::AMBIGUOUS_FUNCTION));
+    let resolved =
+        evaluate(&expression, &dialect, &mut AmbiguousPlus { refuses: false }, &Guarantees::new())
+            .expect("infallible");
+    assert_eq!(resolved.outcomes(), sqlparser_expr_eval::Outcomes::TRUE);
+}
+
 fn selected_operator(expression: &Expr) -> u32 {
     let (Expr::BinaryOp { op: operator, .. }
     | Expr::AnyOp { compare_op: operator, .. }

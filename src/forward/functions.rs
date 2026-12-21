@@ -1423,10 +1423,11 @@ pub(super) fn joined_type<C: Context>(
 
 /// The evaluation read as the type a join resolved it to.
 pub(super) fn coerce_to<C: Context>(
+    state: &mut State<'_, C>,
     evaluation: Evaluation<C::Type>,
     ty: Option<&Type<C::Type>>,
-    context: &C,
 ) -> Evaluation<C::Type> {
+    let context = &*state.context;
     let target = ty.map_or(ScalarType::Unknown, |ty| ty.scalar(context));
     let source = evaluation.scalar(context);
     let collation = evaluation.collation();
@@ -1438,7 +1439,7 @@ pub(super) fn coerce_to<C: Context>(
     }
     match (source, target) {
         (ScalarType::UnknownLiteral, _) => {
-            super::fold::reinterpret_unknown(evaluation, ty, context).with_collation(collation)
+            state.reinterpret_unknown(evaluation, ty).with_collation(collation)
         }
         (_, ScalarType::Float | ScalarType::Other) => {
             // A listed value reads as the float type through the cast.
@@ -1565,7 +1566,7 @@ pub(super) fn case<C: Context>(
         Some(operand) => {
             let evaluation = forward(state, operand)?;
             let evaluation = if evaluation.is_untyped() {
-                coerce_to(evaluation, Some(&Type::Builtin(BuiltinType::Text)), state.context)
+                coerce_to(state, evaluation, Some(&Type::Builtin(BuiltinType::Text)))
             } else {
                 evaluation
             };
@@ -1588,7 +1589,7 @@ pub(super) fn case<C: Context>(
             raises |= condition.raises;
             condition.outcomes()
         } else {
-            let evaluation = support::as_condition(forward(state, &when.condition)?, state.context);
+            let evaluation = state.condition(&when.condition)?;
             raises |= evaluation.raises();
             evaluation.outcomes()
         };
@@ -1631,7 +1632,7 @@ pub(super) fn case<C: Context>(
     let mut values = Values::none();
     let mut numeric_scale: Option<Interval<u32>> = None;
     for (result, reachable) in results {
-        let result = coerce_to(result, ty.as_ref(), state.context);
+        let result = coerce_to(state, result, ty.as_ref());
         // A branch no row reaches may still refuse its types when planned.
         raises |= result.raises();
         if reachable {
@@ -1795,13 +1796,14 @@ fn list_reading<C: Context>(
     constant: &[bool],
     joined: Option<&Type<C::Type>>,
 ) -> (Outcomes, Raises) {
-    let untyped = |evaluation: &Evaluation<C::Type>, ty: Option<&Type<C::Type>>, context: &C| {
-        if evaluation.scalar(context) == ScalarType::UnknownLiteral {
-            coerce_to(evaluation.clone(), ty, context)
-        } else {
-            evaluation.clone()
-        }
-    };
+    let untyped =
+        |state: &mut State<'_, C>, evaluation: &Evaluation<C::Type>, ty: Option<&Type<C::Type>>| {
+            if evaluation.scalar(state.context) == ScalarType::UnknownLiteral {
+                coerce_to(state, evaluation.clone(), ty)
+            } else {
+                evaluation.clone()
+            }
+        };
     let mut constants =
         members.iter().zip(constant).filter_map(|(member, constant)| constant.then_some(member));
     let common = if constant.iter().filter(|constant| **constant).count() > 1 {
@@ -1825,16 +1827,16 @@ fn list_reading<C: Context>(
     } else {
         CollationMismatch::Never
     };
-    let pairwise = untyped(value, joined, state.context);
-    let cast = common.as_ref().map(|common| untyped(value, common.as_ref(), state.context));
+    let pairwise = untyped(state, value, joined);
+    let cast = common.as_ref().map(|common| untyped(state, value, common.as_ref()));
     let mut outcomes = Outcomes::FALSE;
     let mut raises = pairwise.raises();
     for (member, constant) in members.iter().zip(constant) {
         let (value, member) = match (&common, &cast) {
             (Some(common), Some(cast)) if *constant => {
-                (cast, coerce_to(member.clone(), common.as_ref(), state.context))
+                (cast, coerce_to(state, member.clone(), common.as_ref()))
             }
-            _ => (&pairwise, untyped(member, joined, state.context)),
+            _ => (&pairwise, untyped(state, member, joined)),
         };
         raises |= value.raises() | member.raises();
         let compared = comparison_evals(state, value.clone(), &BinaryOperator::Eq, member);
@@ -2031,14 +2033,14 @@ fn value_any_all<C: Context>(
             }
             raises |= Raises::Any.when(untyped_array(&value, &evaluations, state.context));
             let value = if value.scalar(state.context) == ScalarType::UnknownLiteral {
-                coerce_to(value, ty.as_ref(), state.context)
+                coerce_to(state, value, ty.as_ref())
             } else {
                 value
             };
             raises |= value.raises();
             let evaluations: Vec<Evaluation<C::Type>> = evaluations
                 .into_iter()
-                .map(|evaluation| coerce_to(evaluation, ty.as_ref(), state.context))
+                .map(|evaluation| coerce_to(state, evaluation, ty.as_ref()))
                 .collect();
             raises |= evaluations.iter().map(Evaluation::raises).collect();
             for evaluation in evaluations {
@@ -2122,7 +2124,7 @@ fn array_operand<C: Context>(
             value.ty().cloned()
         };
         let array = element.and_then(|element| element.array(state.context));
-        super::fold::reinterpret_unknown(operand, array.as_ref(), state.context)
+        state.reinterpret_unknown(operand, array.as_ref())
     } else {
         operand
     };
@@ -2515,7 +2517,7 @@ pub(super) fn is_unknown<C: Context>(
     expr: &Expr,
     negated: bool,
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    let inner = support::as_condition(forward(state, expr)?, state.context);
+    let inner = state.condition(expr)?;
     Ok(null_test(&inner, negated))
 }
 
@@ -2537,7 +2539,7 @@ pub(super) fn is_true_false<C: Context>(
     is_true: bool,
     negated: bool,
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    let inner = support::as_condition(forward(state, expr)?, state.context);
+    let inner = state.condition(expr)?;
     // A `NULL` operand reads false from `IS TRUE` and `IS FALSE`, so the
     // `NULL` possibility sits on the outcome the test rejects.
     let (truth, falsity) = if is_true {
