@@ -3,7 +3,7 @@
 use alloc::{string::String, vec::Vec};
 use core::fmt::Debug;
 
-use sqlparser::ast::{DataType, Expr, Function, ObjectName, Query};
+use sqlparser::ast::{DataType, Expr, Function, ObjectName, Query, Select};
 
 use super::{Evaluation, Guarantees, TextRules, Type, builtin_type};
 use crate::Raises;
@@ -727,6 +727,24 @@ pub trait Context {
         let _ = (query, guarantees);
         Ok(QueryEvaluation::unknown())
     }
+
+    /// Enters `select`, nested in the expression, so that
+    /// [`Context::reference`] resolves names in its scope and then in the
+    /// scopes around it until the matching [`Context::leave_select`], `false`
+    /// when the context cannot read its scope. [`crate::bare_literals`] reads
+    /// a subquery through it, asking only where every `SELECT` around
+    /// `select` was entered.
+    ///
+    /// # Errors
+    ///
+    /// Returns the context's error when resolution fails.
+    fn enter_select(&mut self, select: &Select) -> Result<bool, Self::Error> {
+        let _ = select;
+        Ok(false)
+    }
+
+    /// Leaves the innermost select [`Context::enter_select`] entered.
+    fn leave_select(&mut self) {}
 
     /// Resolves a cast or typed literal's type.
     fn data_type(&self, data_type: &DataType) -> Option<Type<Self::Type>> {

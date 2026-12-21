@@ -1,13 +1,13 @@
 //! Expressions PostgreSQL stored, written back the way their SQL was written.
 
-use alloc::{boxed::Box, string::ToString};
+use alloc::{boxed::Box, string::ToString, vec::Vec};
 use core::{mem, ops::ControlFlow};
 
 use sql_values::postgres::BuiltinType;
 use sqlparser::{
     ast::{
         BinaryOperator, CastKind, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
-        Query, UnaryOperator, Value, VisitorMut,
+        Query, Select, UnaryOperator, Value, VisitorMut,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -48,8 +48,12 @@ use crate::{
 ///
 /// A cast carrying a modifier, as `'writer'::varchar(3)`, is kept, and so is
 /// a number cast to another type than the one it resolves to, as
-/// `5::bigint` compared with a `bigint` is. Subqueries are left as they are,
-/// as their names resolve in another scope than `context`.
+/// `5::bigint` compared with a `bigint` is.
+///
+/// Inside a subquery each `SELECT` is read in the scope
+/// [`Context::enter_select`] gives it. A `SELECT` the context does not enter
+/// is left as it is with every query inside it, and so is what a query holds
+/// outside a `SELECT`, as its `ORDER BY`, `LIMIT` or `VALUES`.
 ///
 /// # Errors
 ///
@@ -59,9 +63,10 @@ pub fn bare_literals<C: Context>(
     destination: Option<&DataType>,
     context: &mut C,
 ) -> Result<Expr, C::Error> {
-    if let ControlFlow::Break(error) =
-        walk_mut(&mut expression, &mut Writer { context, queries: 0 })
-    {
+    let mut writer = Writer { context, scopes: Vec::new() };
+    let walked = walk_mut(&mut expression, &mut writer);
+    writer.leave();
+    if let ControlFlow::Break(error) = walked {
         return Err(error);
     }
     if let Some(destination) = destination.and_then(builtin_type)
@@ -85,27 +90,61 @@ enum Literal {
     Relabel,
 }
 
-/// Drops the casts of the expressions outside every subquery.
+/// A query or a `SELECT` around the walked node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// A query, whose clauses outside its `SELECT` are left as written.
+    Query,
+    /// A `SELECT` the context entered.
+    Entered,
+    /// A `SELECT` the context cannot read, or one inside it.
+    Unread,
+}
+
+/// Drops the casts of the expressions the context reads.
 struct Writer<'c, C> {
     context: &'c mut C,
-    queries: usize,
+    /// The scopes around the walked node, innermost last.
+    scopes: Vec<Scope>,
 }
 
 impl<C: Context> VisitorMut for Writer<'_, C> {
     type Break = C::Error;
 
     fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<C::Error> {
-        self.queries += 1;
+        self.scopes.push(Scope::Query);
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<C::Error> {
-        self.queries -= 1;
+        self.scopes.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<C::Error> {
+        let outer = self.scopes.iter().rev().find(|scope| **scope != Scope::Query);
+        let scope = if outer == Some(&Scope::Unread) {
+            Scope::Unread
+        } else {
+            match self.context.enter_select(select) {
+                Ok(true) => Scope::Entered,
+                Ok(false) => Scope::Unread,
+                Err(error) => return ControlFlow::Break(error),
+            }
+        };
+        self.scopes.push(scope);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_select(&mut self, _select: &mut Select) -> ControlFlow<C::Error> {
+        if self.scopes.pop() == Some(Scope::Entered) {
+            self.context.leave_select();
+        }
         ControlFlow::Continue(())
     }
 
     fn post_visit_expr(&mut self, node: &mut Expr) -> ControlFlow<C::Error> {
-        if self.queries > 0 {
+        if self.scopes.last().is_some_and(|scope| *scope != Scope::Entered) {
             return ControlFlow::Continue(());
         }
         match self.bare_operands(node) {
@@ -116,6 +155,15 @@ impl<C: Context> VisitorMut for Writer<'_, C> {
 }
 
 impl<C: Context> Writer<'_, C> {
+    /// Leaves each `SELECT` a walk broken by an error left entered.
+    fn leave(&mut self) {
+        for scope in self.scopes.drain(..).rev() {
+            if scope == Scope::Entered {
+                self.context.leave_select();
+            }
+        }
+    }
+
     /// Drops the casts of `node`'s literal operands PostgreSQL resolves the
     /// bare literals through.
     fn bare_operands(&mut self, node: &mut Expr) -> Result<(), C::Error> {
