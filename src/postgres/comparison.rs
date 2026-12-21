@@ -12,8 +12,9 @@ use crate::{
     domain::{Evaluation, Values},
     forward::fold::{
         Category, Comparison, RowKinds, comparison_category, ordered_values, pair_analysis,
-        pair_certainties, reinterpret_unknown,
+        pair_certainties, read_unknown,
     },
+    raises::Parsing,
     scalar::{self, ScalarType, TextRules, ValueOrder},
 };
 
@@ -138,8 +139,20 @@ pub(super) fn comparison<C: Context>(
     context: &C,
 ) -> Comparison {
     let raises = left.raises() | right.raises();
-    let (left, right) = resolve_unknown_sides(left, right, context);
-    // Resolving an untyped literal against the other side may raise.
+    // Reading an untyped literal as the other side's type may raise, which
+    // PostgreSQL does while it parses.
+    let (left, right, parsing) = resolve_unknown_sides(left, right, context);
+    read_sides(left, op, right, raises, context).with_parsing(parsing)
+}
+
+/// [`comparison`] of the operands with their untyped literals read.
+fn read_sides<C: Context>(
+    left: Evaluation<C::Type>,
+    op: &BinaryOperator,
+    right: Evaluation<C::Type>,
+    raises: Raises,
+    context: &C,
+) -> Comparison {
     let raises = raises | left.raises() | right.raises();
     // A `date` compares with a `timestamp` through `date_cmp_timestamp`,
     // which never raises, so the date side only takes the timestamp type.
@@ -155,13 +168,14 @@ pub(super) fn comparison<C: Context>(
         let refused = (modelled && comparison_category(&left, &right, context).is_none())
             || json(&left, context)
             || json(&right, context);
-        return Comparison::new(
-            RowKinds::NONE,
-            raises | Raises::Only(pg::UNDEFINED_FUNCTION).when(refused),
-        );
+        if refused {
+            return Comparison::refused(pg::UNDEFINED_FUNCTION);
+        }
+        return Comparison::new(RowKinds::NONE, raises);
     }
+    // PostgreSQL picks the operator from the operand types while it parses.
     match PairRule::of(&left, op, &right, context) {
-        PairRule::Refused => Comparison::new(RowKinds::NONE, Raises::Only(pg::UNDEFINED_FUNCTION)),
+        PairRule::Refused => Comparison::refused(pg::UNDEFINED_FUNCTION),
         // Two different implicit collations leave the comparison without a
         // collation, so PostgreSQL raises on every pair of values it
         // compares, and it refuses two different explicit ones outright.
@@ -377,18 +391,21 @@ fn ordered_builtin<H: Clone + Ord + core::fmt::Debug>(
 }
 
 /// The operands with their unknown-literal types resolved against the other
-/// operand, and both untyped operands read as text under the default
-/// collation.
+/// operand, with what reading a literal raises, and both untyped operands
+/// read as text under the default collation.
 fn resolve_unknown_sides<C: Context>(
     left: Evaluation<C::Type>,
     right: Evaluation<C::Type>,
     context: &C,
-) -> (Evaluation<C::Type>, Evaluation<C::Type>) {
+) -> (Evaluation<C::Type>, Evaluation<C::Type>, Parsing) {
     match (left.is_untyped(), right.is_untyped()) {
-        (true, false) => (reinterpret_unknown(left, right.ty(), context), right),
+        (true, false) => {
+            let (left, parsing) = read_unknown(left, right.ty(), context);
+            (left, right, parsing)
+        }
         (false, true) => {
-            let right = reinterpret_unknown(right, left.ty(), context);
-            (left, right)
+            let (right, parsing) = read_unknown(right, left.ty(), context);
+            (left, right, parsing)
         }
         (true, true) => {
             let text = || Type::Builtin(BuiltinType::Text);
@@ -402,9 +419,9 @@ fn resolve_unknown_sides<C: Context>(
             } else {
                 right
             };
-            (left, right)
+            (left, right, Parsing::default())
         }
-        _ => (left, right),
+        _ => (left, right, Parsing::default()),
     }
 }
 

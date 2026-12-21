@@ -60,10 +60,8 @@ pub(super) fn constructor<C: Context>(
         ty = ty.map(super::fold::without_numeric_typmod);
     }
     let array_type = ty.as_ref().and_then(|ty| ty.array(state.context));
-    let elements: Vec<Evaluation<C::Type>> = elements
-        .into_iter()
-        .map(|element| coerce_to(element, ty.as_ref(), state.context))
-        .collect();
+    let elements: Vec<Evaluation<C::Type>> =
+        elements.into_iter().map(|element| coerce_to(state, element, ty.as_ref())).collect();
     let raises = Raises::Only(pg::DATATYPE_MISMATCH).when(refused);
     let collation = state.derived_collation(&elements);
     Ok(finish(&elements, array_type, raises, collation, state.context))

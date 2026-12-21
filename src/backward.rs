@@ -6526,7 +6526,7 @@ mod tests {
     fn a_wildcard_call_null_keeps_no_subject() {
         let guarantees = implied_with(
             ColumnContext::new()
-                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Boolean))))
                 .with_callee(
                     "f",
                     only_on_null_input(strict_callee(Some(Type::Builtin(BuiltinType::Boolean)))),

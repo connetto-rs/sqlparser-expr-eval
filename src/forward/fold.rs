@@ -18,7 +18,7 @@ use super::{
     },
     State, forward,
 };
-use crate::Raises;
+use crate::{Raises, raises::Parsing};
 
 /// The category two operands compare in, with the text rules when both are
 /// text, the enum type when both are the one enum, and the element type
@@ -143,13 +143,37 @@ pub struct Comparison {
     /// The errors evaluating the operands or applying the operator may
     /// raise.
     pub raises: Raises,
+    /// What PostgreSQL may raise while it parses the comparison.
+    pub(crate) parsing: Parsing,
 }
 
 impl Comparison {
     /// The reading with `rows` raising what `raises` names.
     #[must_use]
     pub fn new(rows: RowKinds, raises: Raises) -> Self {
-        Self { rows, raises }
+        Self { rows, raises, parsing: Parsing::default() }
+    }
+
+    /// The comparison PostgreSQL refuses with `sqlstate` while it parses it.
+    #[must_use]
+    pub(crate) fn refused(sqlstate: sqlstate::SqlState) -> Self {
+        let raises = Raises::Only(sqlstate);
+        Self { rows: RowKinds::NONE, raises, parsing: Parsing::refusing(raises) }
+    }
+
+    /// The same reading where PostgreSQL may raise `parsing` while it parses
+    /// the comparison, so that a comparison it refuses raises those errors
+    /// alone.
+    #[must_use]
+    pub(crate) fn with_parsing(mut self, parsing: Parsing) -> Self {
+        self.parsing |= parsing;
+        if self.parsing.refused {
+            self.rows = RowKinds::NONE;
+            self.raises = self.parsing.raises;
+        } else {
+            self.raises |= self.parsing.raises;
+        }
+        self
     }
 }
 
@@ -195,7 +219,9 @@ pub(super) fn comparison_evals<C: Context>(
         return Compared { rows: RowKinds::NONE, null: false, raises };
     }
     let null = left.may_be_null() || right.may_be_null();
-    let Comparison { rows, raises } = state.dialect.comparison(left, op, right, state.context);
+    let Comparison { rows, raises, parsing } =
+        state.dialect.comparison(left, op, right, state.context);
+    state.parse(parsing);
     Compared { rows, null, raises: raises | mismatch.raises() }
 }
 
@@ -286,36 +312,51 @@ pub(crate) fn reinterpret_unknown<C: Context>(
     target: Option<&Type<C::Type>>,
     context: &C,
 ) -> Evaluation<C::Type> {
+    read_unknown(evaluation, target, context).0
+}
+
+/// [`reinterpret_unknown`] with what reading a constant untyped literal
+/// raises, which PostgreSQL raises while it parses the expression.
+pub(crate) fn read_unknown<C: Context>(
+    evaluation: Evaluation<C::Type>,
+    target: Option<&Type<C::Type>>,
+    context: &C,
+) -> (Evaluation<C::Type>, Parsing) {
     if evaluation.scalar(context) != ScalarType::UnknownLiteral
         || target.is_some_and(|target| target.scalar(context).is_text())
     {
-        return evaluation.with_type(target.cloned());
+        return (evaluation.with_type(target.cloned()), Parsing::default());
     }
     if let Values::Listed(listed) = evaluation.values() {
         let fold = scalar::cast_datums(listed, |datum| {
             scalar::cast(datum, evaluation.ty(), target, context)
         });
-        let raises = evaluation.raises() | fold.raises | Raises::Any.when(fold.undecided);
+        let read = fold.raises | Raises::Any.when(fold.undecided);
         let values = if fold.undecided {
             Values::Unlisted(Unlisted::any())
         } else {
             Values::Listed(fold.values)
         };
-        return Evaluation::new(
-            target.cloned(),
-            evaluation.may_be_null() || fold.null,
-            raises,
-            values,
-        )
-        .with_collation(evaluation.collation());
+        let null = evaluation.may_be_null() || fold.null;
+        let parsing = if evaluation.may_raise() {
+            Parsing::default()
+        } else if !null && values.is_empty() {
+            Parsing::refusing(read)
+        } else {
+            Parsing::may(read)
+        };
+        let reading = Evaluation::new(target.cloned(), null, evaluation.raises() | read, values)
+            .with_collation(evaluation.collation());
+        return (reading, parsing);
     }
-    Evaluation::new(
+    let reading = Evaluation::new(
         target.cloned(),
         evaluation.may_be_null(),
         Raises::Any,
         Values::Unlisted(Unlisted::any()),
     )
-    .with_collation(evaluation.collation())
+    .with_collation(evaluation.collation());
+    (reading, Parsing::default())
 }
 
 /// Whether every engine has a comparison between the two sides, an untyped
@@ -1620,7 +1661,7 @@ fn concat_combine<C: Context>(
 /// The combination of two already-evaluated operands of a numeric operator,
 /// deferring the fold and the bounds to the dialect.
 fn arithmetic_combine<C: Context>(
-    state: &State<'_, C>,
+    state: &mut State<'_, C>,
     left: Evaluation<C::Type>,
     op: &BinaryOperator,
     right: Evaluation<C::Type>,
@@ -1628,11 +1669,21 @@ fn arithmetic_combine<C: Context>(
     if left.is_uninformative() || right.is_uninformative() {
         return Evaluation::unknown(None);
     }
-    let (left, right) = arithmetic_sides(left, right, state.context);
-    if left.is_impossible() || right.is_impossible() {
-        return Evaluation::impossible(None);
-    }
-    state.dialect.arithmetic(&left, op, &right, state.context)
+    let untyped =
+        |side: &Evaluation<C::Type>| side.scalar(state.context) == ScalarType::UnknownLiteral;
+    // Two untyped operands fit the operator of every type alike.
+    let evaluation =
+        if state.dialect.resolves_operators_while_parsing() && untyped(&left) && untyped(&right) {
+            Evaluation::refused(None, pg::AMBIGUOUS_FUNCTION)
+        } else {
+            let (left, right) = arithmetic_sides(state, left, right);
+            if left.is_impossible() || right.is_impossible() {
+                return Evaluation::impossible(None);
+            }
+            state.dialect.arithmetic(&left, op, &right, state.context)
+        };
+    state.parse(evaluation.parsing());
+    evaluation
 }
 
 /// The type a numeric binary operator resolves to.
@@ -1762,23 +1813,23 @@ pub(crate) fn datetime_widened<Handle: Clone + Ord + Debug>(
 
 /// Resolves arithmetic literals against their numeric operand.
 fn arithmetic_sides<C: Context>(
+    state: &mut State<'_, C>,
     left: Evaluation<C::Type>,
     right: Evaluation<C::Type>,
-    context: &C,
 ) -> (Evaluation<C::Type>, Evaluation<C::Type>) {
-    match (left.scalar(context), right.scalar(context)) {
+    match (left.scalar(state.context), right.scalar(state.context)) {
         (ScalarType::UnknownLiteral, right_scalar) if right_scalar.is_number() => {
-            (reinterpret_unknown(left, right.ty(), context), right)
+            (state.reinterpret_unknown(left, right.ty()), right)
         }
         (left_scalar, ScalarType::UnknownLiteral) if left_scalar.is_number() => {
-            let right = reinterpret_unknown(right, left.ty(), context);
+            let right = state.reinterpret_unknown(right, left.ty());
             (left, right)
         }
         (ScalarType::UnknownLiteral, ScalarType::UnknownLiteral) => {
             let integer = Type::Builtin(BuiltinType::Integer);
             (
-                reinterpret_unknown(left, Some(&integer), context).with_raises(Raises::Any),
-                reinterpret_unknown(right, Some(&integer), context),
+                reinterpret_unknown(left, Some(&integer), state.context).with_raises(Raises::Any),
+                reinterpret_unknown(right, Some(&integer), state.context),
             )
         }
         _ => (left, right),
@@ -1857,6 +1908,10 @@ fn negate<C: Context>(
     let inner = forward(state, expr)?;
     let ty = inner.ty().cloned().map(without_numeric_typmod);
     let category = inner.scalar(state.context);
+    // An untyped operand fits the minus of a number and of an interval alike.
+    if category == ScalarType::UnknownLiteral && state.dialect.resolves_operators_while_parsing() {
+        return Ok(Evaluation::refused(None, pg::AMBIGUOUS_FUNCTION));
+    }
     let numeric_scale = inner.numeric_scale_range().clone();
     if !category.is_number() {
         if category == ScalarType::Float

@@ -121,6 +121,14 @@ pub trait ContextFreeDialect {
         false
     }
 
+    /// Whether the dialect picks each operator from its operands' types and
+    /// reads each untyped literal as the type it meets while it parses the
+    /// expression, as PostgreSQL does, so that an operator it cannot pick or
+    /// a literal it cannot read refuses the expression whatever decides it.
+    fn resolves_operators_while_parsing(&self) -> bool {
+        false
+    }
+
     /// Whether an unquoted, unqualified call `ROW(...)` is a row constructor
     /// of its arguments, as `(a, b)` is.
     fn row_keyword_constructs_rows(&self) -> bool {

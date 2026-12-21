@@ -76,6 +76,10 @@ impl ContextFreeDialect for PostgreSqlDialect {
         true
     }
 
+    fn resolves_operators_while_parsing(&self) -> bool {
+        true
+    }
+
     /// `ROW` is a keyword that no function may be named after.
     fn row_keyword_constructs_rows(&self) -> bool {
         true

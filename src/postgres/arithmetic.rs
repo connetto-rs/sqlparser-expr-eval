@@ -48,7 +48,7 @@ pub(crate) fn arithmetic<C: Context>(
         )
     );
     if character_operand && !text_subtraction {
-        return Evaluation::raising(None, Some(pg::UNDEFINED_FUNCTION));
+        return Evaluation::refused(None, pg::UNDEFINED_FUNCTION);
     }
     if let Some(result) = date_days(left, right, op, null, raises, context) {
         return result;
@@ -71,11 +71,11 @@ pub(crate) fn arithmetic<C: Context>(
     let ty = arithmetic_type(left.ty(), right.ty(), context);
     let category = ty.as_ref().map_or(ScalarType::Unknown, |ty| ty.scalar(context));
     if !arithmetic_has_operator(&left.scalar(context), op, &right.scalar(context)) {
-        // PostgreSQL picks the operator from the operand types before it
-        // reads a value, so a pair of modelled types without one raises
-        // whatever its values.
+        // PostgreSQL picks the operator from the operand types while it
+        // parses, so a pair of modelled types without one raises whatever
+        // its values and whatever decides the expression.
         if modelled(&left.scalar(context)) && modelled(&right.scalar(context)) {
-            return Evaluation::raising(None, Some(pg::UNDEFINED_FUNCTION));
+            return Evaluation::refused(None, pg::UNDEFINED_FUNCTION);
         }
         // For a type the reading does not model an operator may exist or not.
         return Evaluation::new(None, null, Raises::Any, Values::Unlisted(Unlisted::any()));
@@ -153,6 +153,11 @@ pub(crate) fn prefix<C: Context>(
     context: &C,
 ) -> Option<Evaluation<C::Type>> {
     let scalar = inner.scalar(context);
+    // An untyped operand fits the `~` of an integer, a bit string and an
+    // address alike.
+    if scalar == ScalarType::UnknownLiteral && op == UnaryOperator::BitwiseNot {
+        return Some(Evaluation::refused(None, pg::AMBIGUOUS_FUNCTION));
+    }
     let number = scalar.is_number() || scalar == ScalarType::Float;
     let (exists, builtin) = match op {
         UnaryOperator::PGAbs => (number, Some(Builtin::Abs)),
@@ -162,9 +167,9 @@ pub(crate) fn prefix<C: Context>(
         _ => return None,
     };
     if !exists {
-        // PostgreSQL picks the operator from the operand type before it reads
-        // a value, so a modelled type without one raises whatever its value.
-        return modelled(&scalar).then(|| Evaluation::raising(None, Some(pg::UNDEFINED_FUNCTION)));
+        // PostgreSQL picks the operator from the operand type while it
+        // parses, so a modelled type without one raises whatever its value.
+        return modelled(&scalar).then(|| Evaluation::refused(None, pg::UNDEFINED_FUNCTION));
     }
     let returns = if matches!(op, UnaryOperator::PGAbs | UnaryOperator::BitwiseNot) {
         inner.ty().cloned().map(without_numeric_typmod)
@@ -404,8 +409,7 @@ fn date_days<C: Context>(
     context: &C,
 ) -> Option<Evaluation<C::Type>> {
     let integer_type = Type::Builtin(BuiltinType::Integer);
-    let no_operator =
-        |ty| Some(Evaluation::raising(Type::Builtin(ty), Some(pg::UNDEFINED_FUNCTION)));
+    let no_operator = |ty| Some(Evaluation::refused(Type::Builtin(ty), pg::UNDEFINED_FUNCTION));
     match (left.scalar(context), right.scalar(context)) {
         (ScalarType::Date, ScalarType::Date) if *op == BinaryOperator::Minus => {
             return Some(match (left.values(), right.values()) {

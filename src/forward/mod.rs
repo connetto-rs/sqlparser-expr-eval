@@ -303,6 +303,20 @@ impl<C: Context> State<'_, C> {
         self.parsing |= parsing;
     }
 
+    /// An untyped literal read as `target`, what the reading raises recorded
+    /// for the node being read where the dialect reads it while it parses.
+    pub(super) fn reinterpret_unknown(
+        &mut self,
+        evaluation: Evaluation<C::Type>,
+        target: Option<&crate::Type<C::Type>>,
+    ) -> Evaluation<C::Type> {
+        let (reading, parsing) = fold::read_unknown(evaluation, target, self.context);
+        if self.dialect.resolves_operators_while_parsing() {
+            self.parsing |= parsing;
+        }
+        reading
+    }
+
     /// `term` read by a pass of its own under `guarantees`, what it raises
     /// while PostgreSQL parses it recorded for the node being read.
     pub(super) fn within(
