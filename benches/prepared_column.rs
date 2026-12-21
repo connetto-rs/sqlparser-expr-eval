@@ -2,7 +2,6 @@
 //! prepared membership applied to a whole column, reported per value.
 #![expect(
     clippy::expect_used,
-    clippy::panic,
     reason = "a benchmark whose comparison or values fail to build measures nothing"
 )]
 
@@ -11,12 +10,9 @@ use core::hint::black_box;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use sqlparser_expr_eval::{
     ComparisonOperator, PreparedComparison, PreparedMembership, Quantifier, TextRules, Truth, Type,
+    Unresolved,
     sql_values::postgres::{BuiltinType, PgColumnRef, PgTextColumn, PgUuid, PgValue, PgValueRef},
 };
-
-#[path = "../tests/common/mod.rs"]
-#[expect(dead_code, reason = "the comparisons read no expression")]
-mod common;
 
 const CELLS: usize = 1024;
 
@@ -26,15 +22,8 @@ fn prepared(
     operator: ComparisonOperator,
 ) -> PreparedComparison {
     let ty = Type::Builtin(ty);
-    PreparedComparison::new(
-        &ty,
-        collation,
-        operator,
-        &ty,
-        collation,
-        &common::Ctx::with_columns(Vec::new()),
-    )
-    .expect("the type compares with itself")
+    PreparedComparison::new(&ty, collation, operator, &ty, collation, &Unresolved)
+        .expect("the type compares with itself")
 }
 
 /// Measures `apply_column` under `=` and `<` between values of `ty` under

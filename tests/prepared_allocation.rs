@@ -9,14 +9,12 @@ use std::alloc::System;
 
 use sqlparser_expr_eval::{
     ComparisonOperator, PreparedComparison, PreparedMembership, Quantifier, TextRules, Truth, Type,
+    Unresolved,
     sql_values::postgres::{
         BuiltinType, PgArray, PgBpchar, PgColumnRef, PgJsonb, PgNumeric, PgTextColumn, PgValue,
         PgValueRef,
     },
 };
-
-#[expect(dead_code, reason = "the comparisons read no expression")]
-mod common;
 
 thread_local! {
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
@@ -62,7 +60,7 @@ fn prepared(
         operator,
         &Type::Builtin(right),
         collation,
-        &common::Ctx::with_columns(Vec::new()),
+        &Unresolved,
     )
     .unwrap_or_else(|| panic!("{left:?} {operator:?} {right:?} is a comparison"))
 }

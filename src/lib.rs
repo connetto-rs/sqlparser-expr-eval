@@ -39,7 +39,7 @@ pub use clock::{ClockReading, DateTimeText};
 pub use coercion::coerce;
 pub use context::{
     Builtin, Callee, CalleeKind, Context, NullInput, NullResult, Planning, QueryEvaluation,
-    Resolved, Rows, Volatility,
+    Resolved, Rows, Unresolved, Volatility,
 };
 pub use data_type::{builtin_data_type, builtin_type, interval_literal_type};
 pub use dialect::{ContextFreeDialect, EvalDialect, LengthUnit};
