@@ -1615,6 +1615,9 @@ pub(super) fn case<C: Context>(
     } else if end_reachable {
         null = true;
     }
+    if let Some(refused) = state.no_common_type(results.iter().map(|(result, _)| result)) {
+        return Ok(refused);
+    }
     // Untyped literals and `NULL`s alone resolve to `text`, as PostgreSQL
     // resolves them.
     if ty.as_ref().is_some_and(|ty| ty.scalar(state.context) == ScalarType::UnknownLiteral)
@@ -3942,13 +3945,21 @@ mod tests {
         assert!(matches!(read(context, "(SELECT 1)").values(), Values::Unlisted(_)));
     }
 
-    /// `IS UNKNOWN` reads as `IS NULL`.
+    /// `IS UNKNOWN` reads as `IS NULL` over a `boolean`, and PostgreSQL
+    /// refuses it over another type.
     #[test]
     fn is_unknown_reads_as_is_null() {
-        let context = ColumnContext::new().with_column("id", int_col());
-        let evaluation = read(context, "id IS UNKNOWN");
+        let flag = Evaluation::new(
+            Some(Type::Builtin(BuiltinType::Boolean)),
+            true,
+            Raises::Never,
+            Values::Unlisted(Unlisted::any()),
+        );
+        let evaluation = read(ColumnContext::new().with_column("flag", flag), "flag IS UNKNOWN");
         assert!(evaluation.may_be_true());
         assert!(evaluation.may_be_false());
+        let refused = read(ColumnContext::new().with_column("id", int_col()), "id IS UNKNOWN");
+        assert_eq!(refused.parse_refusal(), Some(Raises::Only(sqlstate::pg::DATATYPE_MISMATCH)));
     }
 
     /// `IS DISTINCT FROM` is never `NULL`.

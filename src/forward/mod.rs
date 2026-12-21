@@ -23,9 +23,11 @@ pub use effects::function_volatility;
 pub(crate) use facts::address;
 pub use facts::{EvaluationSettings, ExpressionFacts, NodeFacts, OccurrenceFacts, TermFacts};
 use sqlparser::ast::{Expr, LikeKind};
+use sqlstate::pg;
 
 use super::{
-    context::Context, dialect::EvalDialect, domain::Evaluation, guarantees::Guarantees, syntax,
+    context::Context, dialect::EvalDialect, domain::Evaluation, guarantees::Guarantees,
+    scalar::ScalarType, syntax,
 };
 
 /// How many times one top-level evaluation reads the right operand of an
@@ -64,9 +66,27 @@ pub fn evaluate<C: Context>(
         &mut ReadCache::default(),
     )?;
     match context.root_conversion(expression)? {
-        Some(conversion) => crate::coercion::apply(context, evaluation, &conversion, false),
+        Some(conversion) => root_conversion(dialect, context, evaluation, &conversion),
         None => Ok(evaluation),
     }
+}
+
+/// `evaluation` of a root converted as `conversion` plans, keeping what
+/// PostgreSQL raises while it parses the root and the conversion.
+fn root_conversion<C: Context>(
+    dialect: &dyn EvalDialect<C>,
+    context: &mut C,
+    evaluation: Evaluation<C::Type>,
+    conversion: &crate::Coercion<C::Cast, C::Type>,
+) -> Result<Evaluation<C::Type>, C::Error> {
+    let parsing = evaluation.parsing();
+    let (converted, read) = crate::coercion::read(context, evaluation, conversion, false)?;
+    let read = if dialect.resolves_operators_while_parsing() {
+        read
+    } else {
+        crate::raises::Parsing::default()
+    };
+    Ok(converted.with_parsing(parsing | read))
 }
 
 /// Evaluates borrowed comparison operands using the selected operator.
@@ -191,7 +211,7 @@ pub fn evaluate_with_facts<'expression, C: Context>(
     if let Some(conversion) = state.context.root_conversion(expression)? {
         let volatility =
             state.last_volatility.max(crate::coercion_volatility(state.context, &conversion)?);
-        evaluation = crate::coercion::apply(state.context, evaluation, &conversion, false)?;
+        evaluation = root_conversion(dialect, state.context, evaluation, &conversion)?;
         facts.update_root(expression, &evaluation, volatility);
     }
     Ok(facts.finish(expression, evaluation))
@@ -317,15 +337,67 @@ impl<C: Context> State<'_, C> {
         reading
     }
 
+    /// `value` converted as `coercion` plans, what reading an untyped literal
+    /// raises recorded for the node being read as
+    /// [`Self::reinterpret_unknown`] records it.
+    pub(super) fn coerce(
+        &mut self,
+        value: Evaluation<C::Type>,
+        coercion: &crate::Coercion<C::Cast, C::Type>,
+        explicit: bool,
+    ) -> Result<Evaluation<C::Type>, C::Error> {
+        let (converted, parsing) = crate::coercion::read(self.context, value, coercion, explicit)?;
+        if self.dialect.resolves_operators_while_parsing() {
+            self.parsing |= parsing;
+        }
+        Ok(converted)
+    }
+
+    /// The refusal of a construct whose `inputs` PostgreSQL joins into no
+    /// common type, where the dialect resolves the common type while it
+    /// parses, recorded for the node being read. Without a catalog the
+    /// inputs join as `COALESCE`'s do, and over a catalog that declines the
+    /// common type, inputs in different type categories never join.
+    pub(super) fn no_common_type<'i>(
+        &mut self,
+        inputs: impl IntoIterator<Item = &'i Evaluation<C::Type>> + Clone,
+    ) -> Option<Evaluation<C::Type>>
+    where
+        C::Type: 'i,
+    {
+        if !self.dialect.resolves_operators_while_parsing() {
+            return None;
+        }
+        let sqlstate = if self.context.has_catalog() {
+            crate::postgres::mismatched_categories(inputs, self.context)
+                .then_some(pg::DATATYPE_MISMATCH)?
+        } else {
+            crate::postgres::join_refusal(inputs, self.context)?
+        };
+        let refused = Evaluation::refused(None, sqlstate);
+        self.parse(refused.parsing());
+        Some(refused)
+    }
+
     /// `evaluation` read as a condition, an untyped literal read as `boolean`
     /// recorded for the node being read as [`Self::reinterpret_unknown`]
-    /// records it.
+    /// records it, and a value of another built-in type or a domain over one
+    /// refused where the dialect reads conditions while it parses, since no
+    /// cast a user may create converts it to `boolean`.
     pub(super) fn as_condition(&mut self, evaluation: Evaluation<C::Type>) -> Evaluation<C::Type> {
-        if evaluation.scalar(self.context) == crate::scalar::ScalarType::UnknownLiteral {
-            let boolean = crate::Type::Builtin(sql_values::postgres::BuiltinType::Boolean);
-            return self.reinterpret_unknown(evaluation, Some(&boolean));
+        let boolean = crate::Type::Builtin(sql_values::postgres::BuiltinType::Boolean);
+        match evaluation.scalar(self.context) {
+            ScalarType::UnknownLiteral => self.reinterpret_unknown(evaluation, Some(&boolean)),
+            ScalarType::Boolean => evaluation,
+            _ if crate::scalar::cast_target(evaluation.ty(), self.context).is_some()
+                && self.dialect.resolves_operators_while_parsing() =>
+            {
+                let refused = Evaluation::refused(boolean, pg::DATATYPE_MISMATCH);
+                self.parse(refused.parsing());
+                refused
+            }
+            _ => crate::support::as_condition(evaluation, self.context),
         }
-        crate::support::as_condition(evaluation, self.context)
     }
 
     /// `expression` read as a condition, as [`Self::as_condition`] reads it.

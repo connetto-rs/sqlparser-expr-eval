@@ -727,6 +727,219 @@ fn a_catalog_refusal_raises_whatever_decides_the_expression() {
     assert_eq!(resolved.outcomes(), sqlparser_expr_eval::Outcomes::TRUE);
 }
 
+/// The columns `n bigint`, `b boolean`, `d date`, `ts timestamp` and the
+/// enum `m` of a catalog that compares through the column's type, reading an
+/// untyped literal through that type's input function, joins only inputs of
+/// one type, and reads a literal root as `numeric(3,1)`.
+struct Table;
+
+/// The enum type of `m`.
+const MOOD: u32 = 7;
+
+static MOODS: std::sync::LazyLock<[String; 2]> =
+    std::sync::LazyLock::new(|| ["sad".into(), "happy".into()]);
+
+impl Context for Table {
+    type Reference = &'static str;
+    type Type = u32;
+    type Operator = u32;
+    type Function = u32;
+    type Cast = u32;
+    type OperatorFamily = Infallible;
+    type Error = Infallible;
+
+    fn has_catalog(&self) -> bool {
+        true
+    }
+
+    fn reference(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<Resolved<Self::Reference, Self::Type>>, Self::Error> {
+        Ok(column(expression).map(|(reference, ty)| {
+            Resolved {
+                reference,
+                evaluation: sqlparser_expr_eval::Evaluation::unknown(ty).with_raises(Raises::Never),
+            }
+        }))
+    }
+
+    fn enum_labels(&self, handle: &u32) -> Option<&[String]> {
+        (*handle == MOOD).then_some(MOODS.as_slice())
+    }
+
+    fn callees(&mut self, _: &Function) -> Result<Vec<Callee<Self::Type>>, Self::Error> {
+        Ok(Vec::new())
+    }
+
+    fn operator_coercions(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<OperatorCoercions<Self::Operator, Self::Cast, Self::Type>>, Self::Error>
+    {
+        let Expr::BinaryOp { left, op, right } = expression else { return Ok(None) };
+        let target =
+            column_type(left).or_else(|| column_type(right)).unwrap_or(BuiltinType::Bigint);
+        Ok(Some(OperatorCoercions {
+            operator: u32::from(*op == sqlparser::ast::BinaryOperator::Gt),
+            left: Some(input_conversion(left, target)),
+            right: Some(input_conversion(right, target)),
+        }))
+    }
+
+    fn operator(
+        &mut self,
+        handle: &Self::Operator,
+    ) -> Result<
+        Option<
+            OperatorDescription<Self::Operator, Self::Function, Self::OperatorFamily, Self::Type>,
+        >,
+        Self::Error,
+    > {
+        let operator = if *handle == 1 {
+            sqlparser::ast::BinaryOperator::Gt
+        } else {
+            sqlparser::ast::BinaryOperator::Eq
+        };
+        Ok(Some(OperatorDescription::builtin(operator, Type::Builtin(BuiltinType::Boolean))))
+    }
+
+    fn common_type(
+        &mut self,
+        _: sqlparser_expr_eval::CommonTypeKind,
+        inputs: &[&Expr],
+    ) -> Result<Option<sqlparser_expr_eval::CommonType<Self::Cast, Self::Type>>, Self::Error> {
+        let mut types = inputs.iter().filter_map(|input| input_type(input));
+        let Some(target) = types.next() else { return Ok(None) };
+        if types.any(|ty| ty != target) {
+            return Ok(None);
+        }
+        Ok(Some(sqlparser_expr_eval::CommonType {
+            target: Type::Builtin(target),
+            inputs: inputs.iter().map(|input| input_conversion(input, target)).collect(),
+        }))
+    }
+
+    fn root_conversion(
+        &mut self,
+        root: &Expr,
+    ) -> Result<Option<Coercion<Self::Cast, Self::Type>>, Self::Error> {
+        let numeric =
+            Type::Builtin(BuiltinType::Numeric(sql_values::postgres::NumericTypmod::new(3, 1)));
+        Ok(untyped(root).then(|| {
+            Coercion {
+                steps: vec![CoercionStep::LiteralInput { type_name: numeric.clone() }],
+                target: numeric,
+            }
+        }))
+    }
+}
+
+fn column(expression: &Expr) -> Option<(&'static str, Type<u32>)> {
+    let Expr::Identifier(identifier) = expression else { return None };
+    let (name, builtin) = match identifier.value.as_str() {
+        "n" => ("n", BuiltinType::Bigint),
+        "b" => ("b", BuiltinType::Boolean),
+        "d" => ("d", BuiltinType::Date),
+        "ts" => ("ts", BuiltinType::Timestamp(None)),
+        "m" => return Some(("m", Type::Catalog(MOOD))),
+        _ => return None,
+    };
+    Some((name, Type::Builtin(builtin)))
+}
+
+fn column_type(expression: &Expr) -> Option<BuiltinType> {
+    column(expression).and_then(|(_, ty)| ty.builtin())
+}
+
+fn untyped(expression: &Expr) -> bool {
+    matches!(
+        expression,
+        Expr::Value(sqlparser::ast::ValueWithSpan {
+            value: sqlparser::ast::Value::SingleQuotedString(_),
+            ..
+        })
+    )
+}
+
+/// The type of `expression`, `None` for an untyped literal.
+fn input_type(expression: &Expr) -> Option<BuiltinType> {
+    match expression {
+        Expr::Value(value) => {
+            match value.value {
+                sqlparser::ast::Value::Number(..) => Some(BuiltinType::Integer),
+                sqlparser::ast::Value::Boolean(_) => Some(BuiltinType::Boolean),
+                _ => None,
+            }
+        }
+        _ => column_type(expression),
+    }
+}
+
+/// `expression` read as `target`, an untyped literal through its input
+/// function.
+fn input_conversion(expression: &Expr, target: BuiltinType) -> Coercion<u32, u32> {
+    let target = Type::Builtin(target);
+    let steps = if untyped(expression) {
+        vec![CoercionStep::LiteralInput { type_name: target.clone() }]
+    } else {
+        Vec::new()
+    };
+    Coercion { target, steps }
+}
+
+/// PostgreSQL 18.7 refuses each of these over an empty table while it parses
+/// it, and runs each sibling without the refused term.
+#[test]
+fn a_catalog_reads_parse_refusals_whatever_the_rows() {
+    let read = |dialect: &dyn sqlparser_expr_eval::EvalDialect<Table>, sql: &str| {
+        let expression = Parser::new(&PostgreSqlDialect {})
+            .try_with_sql(sql)
+            .expect("SQL parses")
+            .parse_expr()
+            .expect("expression parses");
+        evaluate(&expression, dialect, &mut Table, &Guarantees::new()).expect("infallible")
+    };
+    let postgres = PostgreSqlDialect {};
+    let pg = |sqlstate| Some(Raises::Only(sqlstate));
+    for (sql, refusal) in [
+        ("COALESCE(n, TRUE) = 1", pg(sqlstate::pg::DATATYPE_MISMATCH)),
+        ("b OR n", pg(sqlstate::pg::DATATYPE_MISMATCH)),
+        ("n > 0 OR n", pg(sqlstate::pg::DATATYPE_MISMATCH)),
+        ("CASE WHEN n > 0 THEN 1 ELSE 'x' END = 1", pg(sqlstate::pg::INVALID_TEXT_REPRESENTATION)),
+        ("COALESCE(n, 'x') = 1", pg(sqlstate::pg::INVALID_TEXT_REPRESENTATION)),
+        ("TRUE OR n = 'abc'", pg(sqlstate::pg::INVALID_TEXT_REPRESENTATION)),
+        ("n > 0 OR n = 'abc'", pg(sqlstate::pg::INVALID_TEXT_REPRESENTATION)),
+        ("n > 0 OR d = 'garbage'", pg(sqlstate::pg::INVALID_DATETIME_FORMAT)),
+        ("n > 0 OR ts = '2024-13-45'", pg(sqlstate::pg::DATETIME_FIELD_OVERFLOW)),
+        (
+            "(timestamptz '2024-01-31 23:00:00+00' IS NOT NULL) OR (n = 'abc')",
+            pg(sqlstate::pg::INVALID_TEXT_REPRESENTATION),
+        ),
+        ("'abc'", pg(sqlstate::pg::INVALID_TEXT_REPRESENTATION)),
+        ("COALESCE(n, 1) = 1", None),
+        ("b OR n > 0", None),
+        ("n > 0 OR n = '5'", None),
+        ("COALESCE(n, '5') = 1", None),
+        // The owner of an enum may create its cast to `boolean`.
+        ("n > 0 OR m", None),
+    ] {
+        assert_eq!(read(&postgres, sql).parse_refusal(), refusal, "{sql}");
+    }
+    // PostgreSQL reads `n = 'abc'` before it joins the results.
+    let case = read(&postgres, "CASE WHEN n = 'abc' THEN 1 ELSE TRUE END = 1").parse_refusal();
+    assert!(case.is_some_and(|raises| raises != Raises::Only(sqlstate::pg::DATATYPE_MISMATCH)));
+    // The input function reads the root without its modifier, which the
+    // assignment checks as it runs.
+    let overflow = read(&postgres, "'12345'");
+    assert_eq!(overflow.parse_refusal(), None);
+    assert_eq!(overflow.raises(), Raises::Only(sqlstate::pg::NUMERIC_VALUE_OUT_OF_RANGE));
+    let generic = sqlparser::dialect::GenericDialect {};
+    for sql in ["n > 0 OR n = 'abc'", "b OR n", "COALESCE(n, TRUE) = 1"] {
+        assert_eq!(read(&generic, sql).parse_refusal(), None, "{sql}");
+    }
+}
+
 fn selected_operator(expression: &Expr) -> u32 {
     let (Expr::BinaryOp { op: operator, .. }
     | Expr::AnyOp { compare_op: operator, .. }

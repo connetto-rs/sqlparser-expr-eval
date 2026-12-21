@@ -893,6 +893,15 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
         self.parsing
     }
 
+    /// The errors the dialect raises while it parses the expression, before
+    /// any row runs, where it refuses the expression whatever the rows, and
+    /// `None` where it may accept it.
+    #[must_use]
+    pub fn parse_refusal(&self) -> Option<Raises> {
+        let Parsing { raises, refused } = self.parsing;
+        (refused && raises.may_raise()).then_some(raises)
+    }
+
     /// The same facts where PostgreSQL may raise `parsing` while it parses
     /// the expression, before anything in it runs, so that an expression it
     /// refuses raises those errors alone.

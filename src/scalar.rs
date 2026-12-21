@@ -512,6 +512,20 @@ impl ScalarType {
         matches!(self, Self::Unknown | Self::Other)
     }
 
+    /// PostgreSQL's `typcategory` of the types in the category, `None` where
+    /// the category holds types of several or of an unknown one.
+    pub(crate) const fn type_category(&self) -> Option<u8> {
+        Some(match self {
+            Self::Boolean => b'B',
+            Self::Integer(_) | Self::Numeric | Self::Float => b'N',
+            Self::Text(_) => b'S',
+            Self::Date | Self::Timestamp => b'D',
+            Self::Enum => b'E',
+            Self::Array => b'A',
+            Self::Unknown | Self::UnknownLiteral | Self::Other => return None,
+        })
+    }
+
     /// Whether the category is an integer or `numeric`.
     #[must_use]
     pub fn is_number(&self) -> bool {

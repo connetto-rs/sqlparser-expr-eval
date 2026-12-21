@@ -8,7 +8,9 @@ use sqlstate::pg;
 use crate::{
     CastDescription, Coercion, CoercionStep, Context, Evaluation, NullInput, Raises, Type,
     Unlisted, Values,
-    scalar::{self, Cast},
+    forward::fold::read_unknown,
+    raises::Parsing,
+    scalar::{self, Cast, ScalarType},
 };
 
 /// Applies the conversions selected by the catalog.
@@ -25,14 +27,34 @@ pub fn coerce<C: Context>(
 
 pub(crate) fn apply<C: Context>(
     context: &mut C,
-    mut value: Evaluation<C::Type>,
+    value: Evaluation<C::Type>,
     coercion: &Coercion<C::Cast, C::Type>,
     explicit: bool,
 ) -> Result<Evaluation<C::Type>, C::Error> {
+    Ok(read(context, value, coercion, explicit)?.0)
+}
+
+/// [`apply`] with what reading an untyped literal through its type's input
+/// function raises, which PostgreSQL raises while it parses the expression,
+/// before the modifier and the domain checks run.
+pub(crate) fn read<C: Context>(
+    context: &mut C,
+    mut value: Evaluation<C::Type>,
+    coercion: &Coercion<C::Cast, C::Type>,
+    explicit: bool,
+) -> Result<(Evaluation<C::Type>, Parsing), C::Error> {
+    let mut parsing = Parsing::default();
     for step in &coercion.steps {
         value = match step {
             CoercionStep::LiteralInput { type_name } => {
-                let parsed = convert(context, value, type_name, explicit);
+                let input = if value.scalar(context) == ScalarType::UnknownLiteral {
+                    let (input, read) = read_unknown(value, Some(type_name), context);
+                    parsing |= read;
+                    input
+                } else {
+                    value
+                };
+                let parsed = convert(context, input, type_name, explicit);
                 input_checks(context, parsed, type_name)?
             }
             CoercionStep::AutomaticInOut { target } => {
@@ -106,7 +128,7 @@ pub(crate) fn apply<C: Context>(
             }
         };
     }
-    Ok(value.with_type(coercion.target.clone()))
+    Ok((value.with_type(coercion.target.clone()), parsing))
 }
 
 fn check_domain<C: Context>(

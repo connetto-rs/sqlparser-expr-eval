@@ -308,7 +308,8 @@ fn an_element_without_a_cast_raises_cannot_coerce_before_any_element_runs() {
         "ARRAY[TRUE]::bigint[]",
         "ARRAY[raising, TRUE]::bigint[]",
         "ARRAY[raising_flag]::bigint[]",
-        "ARRAY[ARRAY['a'], ARRAY[TRUE]]::bigint[]",
+        "ARRAY[TRUE, 'a']::bigint[]",
+        "ARRAY[ARRAY[TRUE], ARRAY['a']]::bigint[]",
     ] {
         let expression = parse(text);
         let facts = facts(&expression, &mut Catalog::default());
@@ -318,6 +319,23 @@ fn an_element_without_a_cast_raises_cannot_coerce_before_any_element_runs() {
         assert_eq!(cast.base().raises(), Raises::Only(pg::CANNOT_COERCE), "{text}");
         assert_eq!(cast.base().ty(), Some(&Type::Builtin(BuiltinType::BigintArray)), "{text}");
         assert_eq!(cast.volatility(), Volatility::Volatile, "{text}");
+    }
+}
+
+/// PostgreSQL 18.7 reads an earlier element's untyped literal before it looks
+/// up a later element's cast.
+#[test]
+fn an_earlier_literal_the_element_type_cannot_read_raises_first() {
+    for text in ["ARRAY['a', TRUE]::bigint[]", "ARRAY[ARRAY['a'], ARRAY[TRUE]]::bigint[]"] {
+        let expression = parse(text);
+        let facts = facts(&expression, &mut Catalog::default());
+        let cast = facts.get(&expression).expect("cast facts");
+        assert_eq!(
+            cast.base().parse_refusal(),
+            Some(Raises::Only(pg::INVALID_TEXT_REPRESENTATION)),
+            "{text}"
+        );
+        assert_eq!(cast.base().ty(), Some(&Type::Builtin(BuiltinType::BigintArray)), "{text}");
     }
 }
 
