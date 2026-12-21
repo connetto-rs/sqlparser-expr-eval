@@ -933,6 +933,7 @@ fn a_catalog_reads_parse_refusals_whatever_the_rows() {
         ("n > 0 OR m", None),
         ("n > 0 OR n = ANY(n)", pg(sqlstate::pg::WRONG_OBJECT_TYPE)),
         ("n = ANY(ARRAY[n])", None),
+        ("n = ANY(SELECT n)", None),
     ] {
         assert_eq!(read(&postgres, sql).parse_refusal(), refusal, "{sql}");
     }

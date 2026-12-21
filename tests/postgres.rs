@@ -3209,6 +3209,15 @@ fn any_and_all_take_an_array_on_their_right() {
     }
     let refusal = read(kinds(None), "kind = ANY(kind)").parse_refusal();
     assert_eq!(refusal, Some(Raises::Only(pg::WRONG_OBJECT_TYPE)));
+    let expression = Parser::new(&GenericDialect {})
+        .try_with_sql("n = ANY(n)")
+        .expect("parses")
+        .parse_expr()
+        .expect("parses");
+    let evaluation = evaluate(&expression, &GenericDialect {}, &mut context(), &Guarantees::new())
+        .expect("the context resolves");
+    assert_eq!(evaluation.parse_refusal(), None);
+    assert!(evaluation.may_raise());
 }
 
 /// PostgreSQL 18.7 joins two enums, or two arrays of different elements,
