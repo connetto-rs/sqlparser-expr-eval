@@ -8,7 +8,7 @@
 
 Reads a [`sqlparser`](https://docs.rs/sqlparser) expression into what it can evaluate to over every row: whether it can be `NULL`, which values it can take, and whether it can raise. Every answer over-approximates, so unknown is always a safe answer. [`answerability`] tells whether every binding of the references settles the expression to one value, `NULL` or a raise, and names the nodes that may stay open. Values and their PostgreSQL rules come from [`sql-values`](https://docs.rs/sql-values), re-exported as [`sql_values`]. The crate is `no_std`, needing only `alloc`.
 
-A [`Context`] resolves columns, calls, collations, domain checks and subqueries. [`builtin_type`] resolves PostgreSQL type syntax to a [`BuiltinType`](sql_values::postgres::BuiltinType) with its modifiers. [`Type`] preserves built-in identities and caller-owned catalog handles, while [`ScalarType`] exposes evaluation categories.
+A [`Context`] resolves columns, calls, collations, domain checks and subqueries. [`builtin_type`] resolves PostgreSQL type syntax to a [`BuiltinType`](sql_values::postgres::BuiltinType) with its modifiers, and [`builtin_data_type`] builds the one node PostgreSQL prints for it. [`Type`] preserves built-in identities and caller-owned catalog handles, while [`ScalarType`] exposes evaluation categories.
 
 [`PreparedComparison`] resolves a comparison operator against two operand types once, then answers what PostgreSQL gives for each pair of borrowed [`PgValueRef`](sql_values::postgres::PgValueRef)s without a [`Context`], and [`PreparedMembership`] does the same for `IN` and `ANY`/`ALL` over a constant list. Both also answer a whole [`PgColumnRef`](sql_values::postgres::PgColumnRef) in one call.
 
