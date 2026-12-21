@@ -1,9 +1,15 @@
 //! Literal casts written back as the bare literals PostgreSQL resolves to them.
 
+use core::convert::Infallible;
+
 use sql_values::postgres::{BuiltinType, CharLength};
-use sqlparser::{ast::DataType, dialect::PostgreSqlDialect, parser::Parser};
+use sqlparser::{
+    ast::{DataType, Expr, Function},
+    dialect::PostgreSqlDialect,
+    parser::Parser,
+};
 use sqlparser_expr_eval::{
-    Callee, CalleeKind, NullInput, NullResult, Type, Volatility, bare_literals,
+    Callee, CalleeKind, Context, NullInput, NullResult, Resolved, Type, Volatility, bare_literals,
 };
 
 #[expect(dead_code, reason = "the casts read no built-in callee")]
@@ -22,6 +28,7 @@ fn charms() -> Ctx {
         ("t".to_string(), builtin(BuiltinType::Text)),
         ("v".to_string(), builtin(BuiltinType::Varchar(CharLength::new(10)))),
         ("c".to_string(), builtin(BuiltinType::Bpchar(CharLength::new(3)))),
+        ("ip".to_string(), builtin(BuiltinType::Inet)),
     ])
     .with_callee(
         "string_agg",
@@ -104,7 +111,32 @@ fn casts_changing_the_value_or_the_operator_are_kept() {
         "(v)::text = 'x'::character varying",
         "unknown_column = 'x'::text",
         "string_agg(t, 5::text) = 'a'",
+        "string_agg(t) = 'a'::character varying",
         "EXISTS (SELECT 1 FROM charms WHERE luck > (0.5)::double precision)",
+    ] {
+        assert_bare(kept, kept);
+    }
+}
+
+/// PostgreSQL relabels a `varchar` compared with a `text` as `text`, and the
+/// written `varchar(3)` truncating the literal stays.
+#[test]
+fn a_relabel_over_a_kept_cast_is_dropped() {
+    assert_bare("t = ('writer'::character varying(3))::text", "t = 'writer'::character varying(3)");
+    assert_bare("('writer'::character varying(3))::text = t", "'writer'::character varying(3) = t");
+    assert_bare("ip = ('10.0.0.0/8'::cidr)::inet", "ip = '10.0.0.0/8'::cidr");
+}
+
+/// Bare, a `text` compared with a `char(3)` reads it as `text` through the
+/// cast that drops its trailing spaces, and a `text` cast to `varchar(2)`
+/// truncates it.
+#[test]
+fn a_cast_over_a_kept_cast_changing_the_operator_or_the_value_stays() {
+    for kept in [
+        "c = ('x '::text)::bpchar",
+        "v = ('writer'::text)::varchar(2)",
+        "i = ('5'::text)::integer",
+        "(v)::text = 'x'",
     ] {
         assert_bare(kept, kept);
     }
@@ -114,6 +146,32 @@ fn casts_changing_the_value_or_the_operator_are_kept() {
 #[test]
 fn of_two_cast_literals_one_keeps_its_cast() {
     assert_bare("'2020-1-1'::date = '2020-01-01'::date", "'2020-1-1'::date = '2020-01-01'");
+}
+
+/// A context failing every reference.
+struct Unreadable;
+
+impl Context for Unreadable {
+    type Reference = String;
+    type Type = Infallible;
+    type Operator = Infallible;
+    type Function = Infallible;
+    type Cast = Infallible;
+    type OperatorFamily = Infallible;
+    type Error = &'static str;
+
+    fn reference(&mut self, _expression: &Expr) -> Result<Option<Resolved<String>>, &'static str> {
+        Err("unreadable")
+    }
+
+    fn callees(&mut self, _call: &Function) -> Result<Vec<Callee>, &'static str> {
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn an_operand_the_context_fails_to_read_fails_the_rewrite() {
+    assert_eq!(bare_literals(parse("t = 'x'::text"), None, &mut Unreadable), Err("unreadable"));
 }
 
 #[test]

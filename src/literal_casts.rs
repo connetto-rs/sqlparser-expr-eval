@@ -42,6 +42,10 @@ use crate::{
 /// - it is the whole expression and the cast's type is `destination` without
 ///   its modifier, a number qualifying only for a numeric `destination`.
 ///
+/// A cast PostgreSQL adds to relabel a `varchar` as `text`, or a `cidr` as
+/// `inet`, is dropped likewise over a kept cast compared with an operand of
+/// the relabelled type, as in `team = ('writer'::varchar(3))::text`.
+///
 /// A cast carrying a modifier, as `'writer'::varchar(3)`, is kept, and so is
 /// a number cast to another type than the one it resolves to, as
 /// `5::bigint` compared with a `bigint` is. Subqueries are left as they are,
@@ -70,13 +74,15 @@ pub fn bare_literals<C: Context>(
     Ok(expression)
 }
 
-/// The kind of literal under a cast.
+/// What a droppable cast casts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Literal {
     /// A string literal, of unknown type until its place resolves it.
     Text,
     /// A number, of the type PostgreSQL's lexer gives it.
     Number(BuiltinType),
+    /// A cast whose type PostgreSQL relabels as the outer cast's.
+    Relabel,
 }
 
 /// Drops the casts of the expressions outside every subquery.
@@ -153,21 +159,22 @@ impl<C: Context> Writer<'_, C> {
         self.bare(left, right, true)
     }
 
-    /// Drops the cast of the literal `operand`, a number only when `numbers`,
-    /// where PostgreSQL resolves the bare literal against `other` through it.
-    fn bare(&mut self, operand: &mut Expr, other: &Expr, numbers: bool) -> Result<(), C::Error> {
-        let Some((literal, target)) = literal_cast(operand) else {
+    /// Drops the cast of the literal `operand`, or the relabel over a cast,
+    /// where PostgreSQL resolves the bare operand against `other` through it.
+    /// Only a `compared` operand drops a cast of a number or a relabel.
+    fn bare(&mut self, operand: &mut Expr, other: &Expr, compared: bool) -> Result<(), C::Error> {
+        let Some((cast, target)) = literal_cast(operand).or_else(|| relabel(operand)) else {
             return Ok(());
         };
-        if !numbers && literal != Literal::Text {
+        if !compared && cast != Literal::Text {
             return Ok(());
         }
         let other = evaluate(other, &PostgreSqlDialect {}, self.context, &Guarantees::new())?;
         let Some(other) = other.ty().and_then(Type::builtin) else {
             return Ok(());
         };
-        let resolved = match literal {
-            Literal::Text => target == other.pg_type(),
+        let resolved = match cast {
+            Literal::Text | Literal::Relabel => target == other.pg_type(),
             Literal::Number(own) => {
                 (own == target && target == other.pg_type())
                     || (target == BuiltinType::DoublePrecision
@@ -217,7 +224,31 @@ fn literal_cast(expression: &Expr) -> Option<(Literal, BuiltinType)> {
     Some((literal, target))
 }
 
-/// Replaces the cast `expression` is with the literal it casts.
+/// The relabel `expression` writes over a cast, with the relabelled type.
+fn relabel(expression: &Expr) -> Option<(Literal, BuiltinType)> {
+    let Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr, data_type, format: None } =
+        unnest(expression)
+    else {
+        return None;
+    };
+    let Expr::Cast {
+        kind: CastKind::Cast | CastKind::DoubleColon,
+        data_type: source,
+        format: None,
+        ..
+    } = unnest(expr)
+    else {
+        return None;
+    };
+    let target = builtin_type(data_type)?;
+    matches!(
+        (builtin_type(source)?.pg_type(), target),
+        (BuiltinType::Varchar(None), BuiltinType::Text) | (BuiltinType::Cidr, BuiltinType::Inet)
+    )
+    .then_some((Literal::Relabel, target))
+}
+
+/// Replaces the cast `expression` is with what it casts.
 fn uncast(expression: &mut Expr) {
     let mut node = mem::replace(expression, Expr::Value(Value::Null.into()));
     let mut uncast = false;
