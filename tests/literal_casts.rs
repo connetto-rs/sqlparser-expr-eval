@@ -4,12 +4,13 @@ use core::convert::Infallible;
 
 use sql_values::postgres::{BuiltinType, CharLength};
 use sqlparser::{
-    ast::{DataType, Expr, Function},
+    ast::{DataType, Expr, Function, ObjectNamePart, Select, TableFactor},
     dialect::PostgreSqlDialect,
-    parser::Parser,
+    parser::{Parser, ParserError},
 };
 use sqlparser_expr_eval::{
-    Callee, CalleeKind, Context, NullInput, NullResult, Resolved, Type, Volatility, bare_literals,
+    Callee, CalleeKind, Context, Evaluation, NullInput, NullResult, Resolved, Type, Volatility,
+    bare_literals,
 };
 
 #[expect(dead_code, reason = "the casts read no built-in callee")]
@@ -180,6 +181,183 @@ fn a_number_spelled_as_its_own_type_is_written_as_the_number() {
     assert_bare("'-7'::integer", "-7");
     assert_bare("'7'::bigint", "'7'::bigint");
     assert_bare("'0x1F'::integer", "'0x1F'::integer");
+}
+
+/// The columns of a table with what each holds.
+type Columns = Vec<(String, Evaluation<String>)>;
+
+/// A row of `docs` with each `SELECT` from one known table entered over it.
+struct Scoped {
+    row: Ctx,
+    tables: Vec<(&'static str, Columns)>,
+    /// The tables of the entered selects, innermost last.
+    entered: Vec<usize>,
+}
+
+impl Scoped {
+    fn docs() -> Self {
+        let builtin = |ty| column(Type::Builtin(ty), true);
+        let columns = |columns: [(&str, BuiltinType); 2]| {
+            columns.into_iter().map(|(name, ty)| (name.to_string(), builtin(ty))).collect()
+        };
+        Self {
+            row: Ctx::with_columns(columns([
+                ("owner", BuiltinType::Text),
+                ("luck", BuiltinType::Numeric(None)),
+            ])),
+            tables: vec![
+                (
+                    "charms",
+                    columns([("luck", BuiltinType::DoublePrecision), ("team", BuiltinType::Text)]),
+                ),
+                ("members", columns([("team", BuiltinType::Text), ("rank", BuiltinType::Integer)])),
+            ],
+            entered: Vec::new(),
+        }
+    }
+}
+
+impl Context for Scoped {
+    type Reference = String;
+    type Type = String;
+    type Operator = Infallible;
+    type Function = Infallible;
+    type Cast = Infallible;
+    type OperatorFamily = Infallible;
+    type Error = ParserError;
+
+    fn reference(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<Resolved<String, String>>, ParserError> {
+        let (qualifier, name) = match expression {
+            Expr::Identifier(name) => (None, name),
+            Expr::CompoundIdentifier(parts) if parts.len() == 2 => (Some(&parts[0]), &parts[1]),
+            _ => return self.row.reference(expression),
+        };
+        if name.value == "broken" {
+            return Err(ParserError::ParserError("broken".to_string()));
+        }
+        let scopes = self
+            .entered
+            .iter()
+            .rev()
+            .map(|&table| (self.tables[table].0, &self.tables[table].1))
+            .chain([("docs", &self.row.columns)]);
+        for (table, columns) in scopes {
+            if qualifier.is_some_and(|qualifier| qualifier.value != table) {
+                continue;
+            }
+            let found = columns.iter().find(|(column, _)| *column == name.value);
+            if let Some((column, evaluation)) = found {
+                let reference = format!("{table}.{column}");
+                return Ok(Some(Resolved { reference, evaluation: evaluation.clone() }));
+            }
+            if qualifier.is_some() {
+                return Ok(None);
+            }
+        }
+        Ok(None)
+    }
+
+    fn callees(&mut self, call: &Function) -> Result<Vec<Callee<String>>, ParserError> {
+        self.row.callees(call)
+    }
+
+    fn enter_select(&mut self, select: &Select) -> Result<bool, ParserError> {
+        let [from] = select.from.as_slice() else {
+            return Ok(false);
+        };
+        let TableFactor::Table { name, .. } = &from.relation else {
+            return Ok(false);
+        };
+        let Some(name) = name.0.last().and_then(ObjectNamePart::as_ident) else {
+            return Ok(false);
+        };
+        let Some(table) = self.tables.iter().position(|(table, _)| *table == name.value) else {
+            return Ok(false);
+        };
+        if !from.joins.is_empty() {
+            return Ok(false);
+        }
+        self.entered.push(table);
+        Ok(true)
+    }
+
+    fn leave_select(&mut self) {
+        self.entered.pop().expect("every left select was entered");
+    }
+}
+
+/// `stored` as `bare_literals` writes it over a `docs` row, with every
+/// entered select left.
+fn bare_scoped(stored: &str) -> Result<String, ParserError> {
+    let mut context = Scoped::docs();
+    let written = bare_literals(parse(stored), None, &mut context);
+    assert!(context.entered.is_empty(), "{stored} leaves {:?} entered", context.entered);
+    written.map(|written| written.to_string())
+}
+
+fn assert_bare_scoped(stored: &str, written: &str) {
+    assert_eq!(bare_scoped(stored), Ok(parse(written).to_string()), "{stored}");
+}
+
+/// Each operand resolves in the select holding it, a correlated one in the
+/// scope around it.
+#[test]
+fn casts_in_an_entered_select_are_dropped_in_its_scope() {
+    for (stored, written) in [
+        (
+            "EXISTS (SELECT 1 FROM charms WHERE charms.luck > (0.5)::double precision)",
+            "EXISTS (SELECT 1 FROM charms WHERE charms.luck > 0.5)",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM members WHERE members.team = 'eng'::text)",
+            "EXISTS (SELECT 1 FROM members WHERE members.team = 'eng')",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM members WHERE team = owner AND owner = 'eng'::text)",
+            "EXISTS (SELECT 1 FROM members WHERE team = owner AND owner = 'eng')",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM charms WHERE luck > (0.5)::double precision) AND luck > (0.5)::double precision",
+            "EXISTS (SELECT 1 FROM charms WHERE luck > 0.5) AND luck > (0.5)::double precision",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM members WHERE EXISTS (SELECT 1 FROM charms WHERE luck > (1)::double precision AND members.team = 'eng'::text))",
+            "EXISTS (SELECT 1 FROM members WHERE EXISTS (SELECT 1 FROM charms WHERE luck > 1 AND members.team = 'eng'))",
+        ),
+        (
+            "owner IN (SELECT team FROM members WHERE rank = (1)::integer UNION SELECT team FROM charms WHERE luck > (0.5)::double precision)",
+            "owner IN (SELECT team FROM members WHERE rank = 1 UNION SELECT team FROM charms WHERE luck > 0.5)",
+        ),
+    ] {
+        assert_bare_scoped(stored, written);
+    }
+}
+
+/// A select the context does not enter keeps the selects inside it unread
+/// too, and a query's `ORDER BY` stands outside its select.
+#[test]
+fn casts_outside_an_entered_select_are_kept() {
+    for kept in [
+        "EXISTS (SELECT 1 FROM ledger WHERE owner = 'eng'::text)",
+        "EXISTS (SELECT 1 FROM ledger WHERE EXISTS (SELECT 1 FROM members WHERE members.team = 'eng'::text))",
+        "owner = (SELECT team FROM members ORDER BY team = 'eng'::text LIMIT 1)",
+        "EXISTS (SELECT 1 FROM members WHERE members.rank = 5::bigint)",
+    ] {
+        assert_bare_scoped(kept, kept);
+    }
+}
+
+#[test]
+fn an_operand_failing_in_an_entered_select_fails_the_rewrite_and_leaves_it() {
+    assert_eq!(
+        bare_scoped(
+            "EXISTS (SELECT 1 FROM members WHERE EXISTS (SELECT 1 FROM charms WHERE broken = 'x'::text))"
+        ),
+        Err(ParserError::ParserError("broken".to_string()))
+    );
 }
 
 #[test]
