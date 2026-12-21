@@ -686,7 +686,14 @@ fn quantified<C: Context>(
     any: bool,
 ) -> Result<Option<Evaluation<C::Type>>, C::Error> {
     let Some(resolution) = state.context.quantified_coercions(expression)? else {
-        return unresolved_operands(state, [left, right]);
+        if matches!(crate::syntax::unnest(right), Expr::Subquery(_)) {
+            return unresolved_operands(state, [left, right]);
+        }
+        let values = [forward(state, left)?, forward(state, right)?];
+        if let Some(refused) = state.non_array_operand(&values[1]) {
+            return Ok(Some(refused));
+        }
+        return Ok(Some(unresolved_values(state, &values)));
     };
     let (comparison, elements, array) = match resolution {
         crate::QuantifiedCoercions::Scalar { comparison, elements, array } => {
