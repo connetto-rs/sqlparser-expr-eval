@@ -46,6 +46,10 @@ use crate::{
 /// `inet`, is dropped likewise over a kept cast compared with an operand of
 /// the relabelled type, as in `team = ('writer'::varchar(3))::text`.
 ///
+/// A stored `x = ANY (ARRAY['a'::text, 'b'::text])` over literals is written
+/// as the list `x IN ('a', 'b')` where PostgreSQL parses that list to the
+/// stored array.
+///
 /// A cast carrying a modifier, as `'writer'::varchar(3)`, is kept, and so is
 /// a number cast to another type than the one it resolves to, as
 /// `5::bigint` compared with a `bigint` is.
@@ -81,7 +85,7 @@ pub fn bare_literals<C: Context>(
 
 /// What a droppable cast casts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Literal {
+pub(crate) enum Literal {
     /// A string literal, of unknown type until its place resolves it.
     Text,
     /// A number, of the type PostgreSQL's lexer gives it.
@@ -196,6 +200,7 @@ impl<C: Context> Writer<'_, C> {
                 }
                 Ok(())
             }
+            Expr::AnyOp { .. } => crate::in_list::listed(node, self.context),
             _ => Ok(()),
         }
     }
@@ -255,7 +260,7 @@ const fn compares(op: &BinaryOperator) -> bool {
 
 /// The literal `expression` casts and the unmodified built-in type it casts
 /// it to.
-fn literal_cast(expression: &Expr) -> Option<(Literal, BuiltinType)> {
+pub(crate) fn literal_cast(expression: &Expr) -> Option<(Literal, BuiltinType)> {
     let Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr, data_type, format: None } =
         unnest(expression)
     else {
@@ -297,7 +302,7 @@ fn relabel(expression: &Expr) -> Option<(Literal, BuiltinType)> {
 }
 
 /// Replaces the cast `expression` is with what it casts.
-fn uncast(expression: &mut Expr) {
+pub(crate) fn uncast(expression: &mut Expr) {
     let mut node = mem::replace(expression, Expr::Value(Value::Null.into()));
     let mut uncast = false;
     loop {
