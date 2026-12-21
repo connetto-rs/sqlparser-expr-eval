@@ -10,7 +10,7 @@ use core::{cmp::Ordering, convert::Infallible, fmt::Debug};
 
 use sql_values::postgres::{
     BuiltinType, CastError, CastValue, IntegerType, PgArray, PgFloat8, PgNumeric, PgValue,
-    PgValueRef, cast_value, number_constant,
+    PgValueRef, cast_value, number_constant, number_literal_type,
 };
 use sqlparser::ast::{ArrayElemTypeDef, DataType};
 #[cfg(test)]
@@ -584,14 +584,14 @@ pub(crate) fn text_length(value: &PgValue) -> Option<u64> {
 /// fits, `int8` when it fits, and `numeric` otherwise, while a literal with a
 /// point or an exponent is `numeric`.
 pub(crate) fn number_literal(text: &str, negated: bool) -> Option<(PgValue, BuiltinType)> {
-    let constant =
-        if negated { number_constant(&alloc::format!("-{text}")) } else { number_constant(text) };
-    let constant = constant.ok()?;
-    let ty = match constant {
-        CastValue::Integer(_) => BuiltinType::Integer,
-        CastValue::Bigint(_) => BuiltinType::Bigint,
-        _ => BuiltinType::Numeric(None),
+    let (digits, negative) = crate::literal_type::unsigned_number(text, negated);
+    let ty = number_literal_type(digits, negative)?;
+    let constant = if negative {
+        number_constant(&alloc::format!("-{digits}"))
+    } else {
+        number_constant(digits)
     };
+    let constant = constant.ok()?;
     let Cast::Folded(datum) = folded(constant) else { return None };
     Some((datum, ty))
 }

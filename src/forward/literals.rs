@@ -17,39 +17,31 @@ use crate::{CastResolution, Raises, raises::Parsing};
 
 /// The forward evaluation of a literal, typed the way PostgreSQL types it.
 pub(super) fn value<H: Clone + Ord + core::fmt::Debug>(value: &ValueWithSpan) -> Evaluation<H> {
-    match &value.value {
-        Value::Number(number, _) => {
-            match scalar::number_literal(number, false) {
-                Some((datum, ty)) => {
-                    Evaluation::known(datum, Type::Builtin(ty))
-                        .with_numeric_scale(crate::postgres::literal_numeric_scale(number))
-                }
-                None => Evaluation::unknown(None),
+    if let Value::Number(number, _) = &value.value {
+        return match scalar::number_literal(number, false) {
+            Some((datum, ty)) => {
+                Evaluation::known(datum, Type::Builtin(ty))
+                    .with_numeric_scale(crate::postgres::literal_numeric_scale(number))
             }
-        }
-        Value::Null => Evaluation::null(None),
-        Value::Boolean(true) => {
-            Evaluation::known(PgValue::Boolean(true), Type::Builtin(BuiltinType::Boolean))
-        }
-        Value::Boolean(false) => {
-            Evaluation::known(PgValue::Boolean(false), Type::Builtin(BuiltinType::Boolean))
-        }
+            None => Evaluation::unknown(None),
+        };
+    }
+    let Some(ty) = crate::literal_type(&value.value).map(Type::Builtin) else {
+        return Evaluation::unknown(None);
+    };
+    match &value.value {
+        Value::Null => Evaluation::null(ty),
+        Value::Boolean(value) => Evaluation::known(PgValue::Boolean(*value), ty),
         Value::SingleQuotedString(text) | Value::EscapedStringLiteral(text) => {
-            Evaluation::known(PgValue::Text(text.clone()), Type::Builtin(BuiltinType::Unknown))
+            Evaluation::known(PgValue::Text(text.clone()), ty)
         }
         Value::NationalStringLiteral(text) => {
-            Evaluation::known(
-                PgValue::Bpchar(PgBpchar::new(text.clone())),
-                Type::Builtin(BuiltinType::Bpchar(None)),
-            )
+            Evaluation::known(PgValue::Bpchar(PgBpchar::new(text.clone())), ty)
         }
         Value::DollarQuotedString(dollar) => {
-            Evaluation::known(
-                PgValue::Text(dollar.value.clone()),
-                Type::Builtin(BuiltinType::Unknown),
-            )
+            Evaluation::known(PgValue::Text(dollar.value.clone()), ty)
         }
-        _ => Evaluation::unknown(None),
+        _ => Evaluation::unknown(ty),
     }
 }
 
@@ -343,6 +335,26 @@ mod tests {
 
     fn ctx() -> ColumnContext {
         ColumnContext::new()
+    }
+
+    #[test]
+    fn bit_literals_have_postgres_bit_type() {
+        use sql_values::postgres::BuiltinType;
+        use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+
+        let dialect = PostgreSqlDialect {};
+        for text in ["X'1F'", "B'101'"] {
+            let expression =
+                Parser::new(&dialect).try_with_sql(text).unwrap().parse_expr().unwrap();
+            let evaluation =
+                crate::evaluate(&expression, &dialect, &mut ctx(), &crate::Guarantees::new())
+                    .unwrap();
+            assert_eq!(
+                evaluation.ty(),
+                Some(&crate::Type::Builtin(BuiltinType::Bit(None))),
+                "{text}"
+            );
+        }
     }
 
     #[test]
