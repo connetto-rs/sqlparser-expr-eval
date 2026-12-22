@@ -103,7 +103,7 @@ fn casts_the_bare_literal_resolves_to_are_dropped() {
 #[test]
 fn casts_changing_the_value_or_the_operator_are_kept() {
     for kept in [
-        "t = 'writer'::varchar(3)",
+        "t = 'writer'::character varying(3)",
         "i = 1.5::integer",
         "b = 5::bigint",
         "n > '1.50'::numeric(5,2)",
@@ -218,9 +218,11 @@ fn a_cast_beside_a_concatenated_bitwise_operator_is_dropped() {
 /// truncates it.
 #[test]
 fn a_cast_over_a_kept_cast_changing_the_operator_or_the_value_stays() {
-    for kept in
-        ["c = ('x '::text)::bpchar", "v = ('writer'::text)::varchar(2)", "i = ('5'::text)::integer"]
-    {
+    for kept in [
+        "c = ('x '::text)::bpchar",
+        "v = ('writer'::text)::character varying(2)",
+        "i = ('5'::text)::integer",
+    ] {
         assert_bare(kept, kept);
     }
 }
@@ -508,7 +510,7 @@ fn a_default_loses_the_cast_to_its_destination_type() {
         ("''::text", "text", "''"),
         ("'x'::character varying", "varchar(10)", "'x'"),
         ("(0.5)::double precision", "double precision", "0.5"),
-        ("'writer'::varchar(3)", "varchar(10)", "'writer'::varchar(3)"),
+        ("'writer'::varchar(3)", "varchar(10)", "'writer'::character varying(3)"),
         ("'x'::text", "varchar(10)", "'x'::text"),
         ("5::text", "text", "5::text"),
     ] {
@@ -644,23 +646,23 @@ fn a_range_name_the_bare_table_name_would_rebind_is_kept() {
     for (stored, written) in [
         (
             "EXISTS (SELECT 1 FROM docs docs_1 WHERE docs_1.owner = docs.owner)",
-            "EXISTS (SELECT 1 FROM docs docs_1 WHERE owner = docs.owner)",
+            "EXISTS (SELECT 1 FROM docs AS docs_1 WHERE owner = docs.owner)",
         ),
         (
             "EXISTS (SELECT 1 FROM docs docs_1 WHERE EXISTS (SELECT 1 FROM charms WHERE charms.luck = docs.luck))",
-            "EXISTS (SELECT 1 FROM docs docs_1 WHERE EXISTS (SELECT 1 FROM charms WHERE luck = docs.luck))",
+            "EXISTS (SELECT 1 FROM docs AS docs_1 WHERE EXISTS (SELECT 1 FROM charms WHERE luck = docs.luck))",
         ),
         (
             "EXISTS (SELECT 1 FROM docs docs_1 WHERE f(docs) AND docs_1.owner = 'x')",
-            "EXISTS (SELECT 1 FROM docs docs_1 WHERE f(docs) AND owner = 'x')",
+            "EXISTS (SELECT 1 FROM docs AS docs_1 WHERE f(docs) AND owner = 'x')",
         ),
         (
             "EXISTS (SELECT 1 FROM docs docs_1 WHERE (docs_1.owner = 'a'::text) UNION SELECT 1 FROM docs docs_1 WHERE (docs_1.owner = docs.owner))",
-            "EXISTS (SELECT 1 FROM docs WHERE (owner = 'a') UNION SELECT 1 FROM docs docs_1 WHERE (owner = docs.owner))",
+            "EXISTS (SELECT 1 FROM docs WHERE (owner = 'a') UNION SELECT 1 FROM docs AS docs_1 WHERE (owner = docs.owner))",
         ),
         (
             "EXISTS (SELECT 1 FROM docs docs_1, docs docs_2 WHERE docs_1.owner = docs_2.owner)",
-            "EXISTS (SELECT 1 FROM docs docs_1, docs docs_2 WHERE docs_1.owner = docs_2.owner)",
+            "EXISTS (SELECT 1 FROM docs AS docs_1, docs AS docs_2 WHERE docs_1.owner = docs_2.owner)",
         ),
         (
             "EXISTS (SELECT 1 FROM (docs docs_1 JOIN charms ON ((charms.luck = docs_1.luck))) WHERE (docs_1.owner = docs.owner))",
@@ -672,20 +674,20 @@ fn a_range_name_the_bare_table_name_would_rebind_is_kept() {
         ),
         (
             "EXISTS (SELECT 1 FROM docs docs_1 WHERE EXISTS (SELECT 1 FROM ledger docs_1 WHERE docs_1.owner = 'x'))",
-            "EXISTS (SELECT 1 FROM docs docs_1 WHERE EXISTS (SELECT 1 FROM ledger docs_1 WHERE docs_1.owner = 'x'))",
+            "EXISTS (SELECT 1 FROM docs AS docs_1 WHERE EXISTS (SELECT 1 FROM ledger AS docs_1 WHERE docs_1.owner = 'x'))",
         ),
-        ("EXISTS (SELECT docs_1 FROM docs docs_1)", "EXISTS (SELECT docs_1 FROM docs docs_1)"),
+        ("EXISTS (SELECT docs_1 FROM docs docs_1)", "EXISTS (SELECT docs_1 FROM docs AS docs_1)"),
         (
             "EXISTS (SELECT 1 FROM docs docs_1(o, l) WHERE docs_1.o = 'x')",
-            "EXISTS (SELECT 1 FROM docs docs_1(o, l) WHERE docs_1.o = 'x')",
+            "EXISTS (SELECT 1 FROM docs AS docs_1(o, l) WHERE docs_1.o = 'x')",
         ),
         (
             "EXISTS (SELECT 1 FROM docs earlier WHERE earlier.owner = 'x')",
-            "EXISTS (SELECT 1 FROM docs earlier WHERE owner = 'x')",
+            "EXISTS (SELECT 1 FROM docs AS earlier WHERE owner = 'x')",
         ),
         (
             "EXISTS (SELECT 1 FROM docs docs_x WHERE docs_x.owner = 'x')",
-            "EXISTS (SELECT 1 FROM docs docs_x WHERE owner = 'x')",
+            "EXISTS (SELECT 1 FROM docs AS docs_x WHERE owner = 'x')",
         ),
     ] {
         assert_ranges(stored, written);

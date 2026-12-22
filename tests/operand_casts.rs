@@ -337,10 +337,10 @@ fn an_argument_cast_to_another_type_is_kept() {
         "coalesce(v, (''::text)::character varying)",
         "coalesce(t, ('a'::character varying)::text)",
         "coalesce(v, 'a'::character varying(3))",
-        "coalesce((d)::timestamp, '2020-01-01 00:00:00'::timestamp(3))",
+        "coalesce((d)::timestamp without time zone, '2020-01-01 00:00:00'::timestamp(3) without time zone)",
         "coalesce(na, (''::text)::name)",
         "nullif(na, ''::text)",
-        "nullif(d, '2020-01-01 00:00:00'::timestamp)",
+        "nullif(d, '2020-01-01 00:00:00'::timestamp without time zone)",
         "coalesce(t, v)",
     ] {
         assert_bare(kept, kept);

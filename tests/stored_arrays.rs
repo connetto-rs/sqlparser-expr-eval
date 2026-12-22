@@ -259,7 +259,7 @@ fn a_subquery_naming_no_column_reads_as_a_list_element() {
 #[test]
 fn an_array_whose_list_reads_otherwise_stays() {
     for kept in [
-        "k = ANY (ARRAY[current_user, 'x'::NAME])",
+        "k = ANY (ARRAY[current_user, 'x'::name])",
         "nm = ANY (ARRAY[current_setting('a'), 'x'::TEXT])",
         "v = ANY (ARRAY[current_setting('a'), 'x'::TEXT])",
         "c = ANY (ARRAY[current_setting('a'), 'x'::TEXT])",
@@ -277,15 +277,15 @@ fn an_array_whose_list_reads_otherwise_stays() {
         "k = ALL (ARRAY[current_setting('a'), 'x'::TEXT])",
         "k <> ALL (current_setting('a')::TEXT[])",
         "(first, second) = ANY (ARRAY[row(1, 2), row(3, 4)])",
-        "v = ANY (ARRAY['a'::VARCHAR, 'b'::VARCHAR]::TEXT[])",
-        "v::VARCHAR = ANY (ARRAY['a'::VARCHAR, 'b'::VARCHAR]::TEXT[])",
-        "k::TEXT = ANY (ARRAY['a'::VARCHAR, 'b'::VARCHAR]::TEXT[])",
+        "v = ANY (ARRAY['a'::CHARACTER VARYING, 'b'::CHARACTER VARYING]::TEXT[])",
+        "v::CHARACTER VARYING = ANY (ARRAY['a'::CHARACTER VARYING, 'b'::CHARACTER VARYING]::TEXT[])",
+        "k::TEXT = ANY (ARRAY['a'::CHARACTER VARYING, 'b'::CHARACTER VARYING]::TEXT[])",
         "v::TEXT = ANY (ARRAY['a'::TEXT, 'b'::TEXT]::TEXT[])",
-        "v::TEXT = ANY (ARRAY['a'::VARCHAR, 'b'::VARCHAR]::TEXT[]::TEXT[])",
-        "m = ANY (ARRAY['sad'::VARCHAR, 'ok'::VARCHAR]::mood[])",
-        "nm::TEXT = ANY (ARRAY[current_user, 'x'::NAME])",
-        "k::TEXT = ANY (ARRAY[current_user, 'x'::NAME])",
-        "v::TEXT = ANY (ARRAY['a'::NAME, 'x'::NAME])",
+        "v::TEXT = ANY (ARRAY['a'::CHARACTER VARYING, 'b'::CHARACTER VARYING]::TEXT[]::TEXT[])",
+        "m = ANY (ARRAY['sad'::CHARACTER VARYING, 'ok'::CHARACTER VARYING]::mood[])",
+        "nm::TEXT = ANY (ARRAY[current_user, 'x'::name])",
+        "k::TEXT = ANY (ARRAY[current_user, 'x'::name])",
+        "v::TEXT = ANY (ARRAY['a'::name, 'x'::name])",
         "c::TEXT = ANY (ARRAY['a'::bpchar, 'x'::bpchar])",
     ] {
         let written = minimal_parentheses(parse(kept)).to_string();
