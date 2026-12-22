@@ -12,7 +12,7 @@ use sqlparser::{
     dialect::PostgreSqlDialect,
     parser::Parser,
 };
-use sqlparser_walk::{WalkMut, walk_expressions_mut, walk_mut};
+use sqlparser_walk::{WalkMut, walk_expressions, walk_expressions_mut, walk_mut};
 
 use crate::{
     Context, Guarantees, Type, builtin_type, call_arguments,
@@ -21,6 +21,7 @@ use crate::{
     predicate::{normalize_identifier, string_value},
     range_names::drop_invented_ranges,
     scalar::number_literal,
+    stored_forms::stored_forms,
     syntax::{signed_number, unnest},
 };
 
@@ -76,6 +77,8 @@ use crate::{
 /// `docs_1` of `FROM docs docs_1`, is dropped where the table's own name
 /// reaches the same range from every reference in its scope.
 ///
+/// The result is then read through [`stored_forms`].
+///
 /// # Errors
 ///
 /// Returns the context's error when an operand fails to resolve.
@@ -97,7 +100,7 @@ pub fn bare_literals<C: Context>(
     {
         uncast(&mut expression);
     }
-    Ok(expression)
+    Ok(stored_forms(expression))
 }
 
 /// What a droppable cast casts.
@@ -398,6 +401,8 @@ fn spelled_number(expression: &Expr) -> Option<Expr> {
 /// Each pair is tried in turn by printing the outermost expression holding
 /// it without it and parsing that SQL back under [`PostgreSqlDialect`], so
 /// an expression whose SQL does not parse back to it keeps every pair.
+/// `NOT EXISTS (...)` is read as PostgreSQL reads it, `NOT` over all of
+/// `EXISTS (...) IS NULL`, so `(NOT EXISTS (...)) IS NULL` keeps its pair.
 /// Parentheses around anything else, as a join, stay.
 #[must_use]
 pub fn minimal_parentheses<N: WalkMut>(mut node: N) -> N {
@@ -438,7 +443,7 @@ fn minimal_expression(mut expression: Expr) -> Expr {
         if !unwrapped(&mut candidate, position) {
             return expression;
         }
-        if reads_back(&candidate) {
+        if reads_back(&candidate) && negated_exists_reads_back(&candidate) {
             expression = candidate;
         } else {
             position += 1;
@@ -469,6 +474,39 @@ fn reads_back(expression: &Expr) -> bool {
         .try_with_sql(&expression.to_string())
         .and_then(|mut parser| parser.parse_expr())
         .is_ok_and(|read| read == *expression)
+}
+
+/// Whether `expression` reads back with each negated `EXISTS` written
+/// `NOT (EXISTS (...))`.
+///
+/// `sqlparser` applies an operator after `NOT EXISTS (...)` to the negated
+/// `EXISTS`, where PostgreSQL applies `NOT` last, as `sqlparser` does for the
+/// parenthesized spelling (row C24 of
+/// <https://github.com/apache/datafusion-sqlparser-rs/issues/2840>).
+fn negated_exists_reads_back(expression: &Expr) -> bool {
+    let met = walk_expressions(expression, |node| {
+        if matches!(node, Expr::Exists { negated: true, .. }) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    if met.is_continue() {
+        return true;
+    }
+    let mut spelled = expression.clone();
+    let _: ControlFlow<Infallible> = walk_expressions_mut(&mut spelled, |node| {
+        if let Expr::Exists { negated: negated @ true, .. } = node {
+            *negated = false;
+            let exists = mem::replace(node, Expr::Value(Value::Null.into()));
+            *node = Expr::UnaryOp {
+                op: UnaryOperator::Not,
+                expr: Box::new(Expr::Nested(Box::new(exists))),
+            };
+        }
+        ControlFlow::Continue(())
+    });
+    reads_back(&spelled)
 }
 
 /// Whether `target` is a number type.

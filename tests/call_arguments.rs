@@ -1,14 +1,17 @@
 //! Casts PostgreSQL stores on the literal arguments of a call, dropped where
 //! the call reads the bare literal alike.
 
+use core::convert::Infallible;
+
 use sql_values::postgres::BuiltinType;
 use sqlparser::{
-    ast::{Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments},
+    ast::{DataType, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments},
     parser::ParserError,
 };
 use sqlparser_expr_eval::{
     CallCoercions, CallResolution, Callee, Coercion, CoercionStep, Context, Resolved, Type,
     bare_literals,
+    predicate::{Columns, Condition, clause_implies},
 };
 
 #[expect(dead_code, reason = "the calls read no built-in callee")]
@@ -114,7 +117,7 @@ impl Context for Calls {
         self.row.callees(call)
     }
 
-    fn data_type(&self, data_type: &sqlparser::ast::DataType) -> Option<Type<String>> {
+    fn data_type(&self, data_type: &DataType) -> Option<Type<String>> {
         self.row.data_type(data_type)
     }
 
@@ -143,7 +146,10 @@ impl Context for Calls {
         for argument in &list.args {
             let (named, FunctionArgExpr::Expr(value)) = (match argument {
                 FunctionArg::Unnamed(value) => (None, value),
-                FunctionArg::ExprNamed { name, arg, .. } => (Some(name.to_string()), arg),
+                FunctionArg::ExprNamed { name: Expr::Identifier(name), arg, .. } => {
+                    (Some(name.value.clone()), arg)
+                }
+                FunctionArg::ExprNamed { .. } => return Ok(None),
                 FunctionArg::Named { name, arg, .. } => (Some(name.value.clone()), arg),
             }) else {
                 return Ok(None);
@@ -270,4 +276,122 @@ fn a_call_the_context_fails_to_resolve_fails_the_rewrite() {
         bare_literals(parse("broken('write'::text)"), None, &mut Calls::new()),
         Err(ParserError::ParserError("broken".to_string()))
     );
+}
+
+/// The calls of [`Calls`] as a condition's comparison asks for them.
+struct Known(Calls);
+
+impl Context for Known {
+    type Reference = String;
+    type Type = String;
+    type Operator = u32;
+    type Function = usize;
+    type Cast = u32;
+    type OperatorFamily = u32;
+    type Error = Infallible;
+
+    fn reference(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<Resolved<String, String>>, Infallible> {
+        Ok(self.0.reference(expression).expect("the reference reads"))
+    }
+
+    fn callees(&mut self, call: &Function) -> Result<Vec<Callee<String>>, Infallible> {
+        Ok(self.0.callees(call).expect("the callees read"))
+    }
+
+    fn data_type(&self, data_type: &DataType) -> Option<Type<String>> {
+        self.0.data_type(data_type)
+    }
+
+    fn call_resolution(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<CallResolution<usize, u32, String>>, Infallible> {
+        Ok(self.0.call_resolution(expression).expect("the call reads"))
+    }
+}
+
+/// Columns named alike by the condition and the filter, with a catalog
+/// resolving the calls of [`Calls`] where `catalog` holds.
+struct Row {
+    catalog: bool,
+}
+
+impl Columns for Row {
+    type Tested = String;
+    type Error = Infallible;
+
+    fn is_set_within(&self, narrower: &Expr, wider: &Expr) -> Result<bool, Infallible> {
+        Ok(narrower == wider)
+    }
+
+    fn tested(&self, column: &Expr) -> Option<String> {
+        Some(column.to_string())
+    }
+
+    fn tests(&self, column: &Expr, tested: &String) -> bool {
+        column.to_string() == *tested
+    }
+
+    fn call_context(&self) -> Option<impl Context<Error = Infallible>> {
+        self.catalog.then(|| Known(Calls::new()))
+    }
+}
+
+/// Whether `clause` implies `condition` and the other way round.
+fn implied_both_ways(catalog: bool, condition: &str, clause: &str) -> [bool; 2] {
+    let row = Row { catalog };
+    let (condition, clause) = (parse(condition), parse(clause));
+    [(&clause, &condition), (&condition, &clause)].map(|(clause, condition)| {
+        let Ok(implied) = clause_implies(&row, clause, &Condition::new(&row, condition), &[]);
+        implied
+    })
+}
+
+#[test]
+fn a_condition_is_stated_by_its_calls_with_bare_literal_arguments() {
+    for (stored, written) in [
+        ("(SELECT docs_text('write'::text) AS docs_text)", "(SELECT docs_text('write'))"),
+        ("docs_text(min_role => 'write'::text)", "docs_text(min_role => 'write')"),
+        ("NOT docs_labelled('write'::character varying)", "NOT docs_labelled('write')"),
+        ("docs_with('write'::doc_role)", "docs_with('write')"),
+        ("pick('a'::text)", "pick('a')"),
+        (
+            "owner IN (SELECT docs_text.owner FROM docs_text('a'::text) docs_text(owner))",
+            "owner IN (SELECT * FROM docs_text('a'))",
+        ),
+        (
+            "NOT (owner IN (SELECT docs_text.owner FROM docs_text('a'::text) docs_text(owner)))",
+            "NOT (owner IN (SELECT * FROM docs_text('a')))",
+        ),
+        (
+            "(owner, docs_text('a'::text)) IN (SELECT * FROM pair('a', 'b'))",
+            "(owner, docs_text('a')) IN (SELECT * FROM pair('a', 'b'))",
+        ),
+    ] {
+        assert_eq!(implied_both_ways(true, stored, written), [true; 2], "{stored} / {written}");
+        assert_eq!(implied_both_ways(false, stored, written), [false; 2], "{stored} / {written}");
+    }
+}
+
+/// On PostgreSQL 18.7 `pick('a')` runs the `text` overload and
+/// `pick('a'::varchar)` the other, and `docs_labelled` reads
+/// `'write'::varchar(3)` as `wri`.
+#[test]
+fn a_call_running_another_function_or_reading_another_value_states_no_condition() {
+    for (stored, written) in [
+        ("pick('a'::character varying)", "pick('a')"),
+        ("pick('a'::character varying)", "pick('a'::text)"),
+        ("docs_labelled('write'::character varying(3))", "docs_labelled('write')"),
+        ("docs_text('write'::text)", "docs_text('read')"),
+        ("nowhere('write'::text)", "nowhere('write')"),
+        (
+            "owner IN (SELECT * FROM pick('a'::character varying))",
+            "owner IN (SELECT * FROM pick('a'))",
+        ),
+    ] {
+        assert_eq!(implied_both_ways(true, stored, written), [false; 2], "{stored} / {written}");
+    }
 }
