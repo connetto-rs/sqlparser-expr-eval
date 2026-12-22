@@ -37,6 +37,9 @@ struct Calls {
     row: Ctx,
     /// Each function's name and parameters.
     functions: Vec<(&'static str, Parameters)>,
+    /// Whether an argument passed unconverted is answered as a coercion with
+    /// no steps to its own type, modifier included, rather than as `None`.
+    stepless: bool,
 }
 
 impl Calls {
@@ -56,7 +59,12 @@ impl Calls {
                 ("pick", vec![("x", TEXT)]),
                 ("pick", vec![("x", VARCHAR)]),
             ],
+            stepless: false,
         }
+    }
+
+    fn stepless() -> Self {
+        Self { stepless: true, ..Self::new() }
     }
 
     /// The coercion of an argument of type `argument`, `None` for a bare
@@ -83,7 +91,9 @@ impl Calls {
             };
         };
         if identity(argument) == *parameter {
-            return Ok(None);
+            return Ok(self
+                .stepless
+                .then(|| Coercion { target: argument.clone(), steps: Vec::new() }));
         }
         match (identity(argument), parameter) {
             (TEXT, &VARCHAR) | (VARCHAR, &TEXT) => coercion(vec![CoercionStep::Relabel(0)]),
@@ -180,7 +190,9 @@ impl Context for Calls {
                 let Some((_, parameter)) = parameter else { break };
                 let Ok(coercion) = self.coercion(ty.as_ref(), parameter) else { break };
                 match ty {
-                    Some(_) if coercion.is_none() => score.0 += 1,
+                    Some(_) if coercion.as_ref().is_none_or(|made| made.steps.is_empty()) => {
+                        score.0 += 1;
+                    }
                     None if *parameter == TEXT => score.1 += 1,
                     _ => {}
                 }
@@ -206,7 +218,9 @@ fn bare_in<C: Context<Error = ParserError>>(stored: &str, context: &mut C) -> St
 }
 
 fn assert_bare(stored: &str, written: &str) {
-    assert_eq!(bare_in(stored, &mut Calls::new()), parse(written).to_string(), "{stored}");
+    let written = parse(written).to_string();
+    assert_eq!(bare_in(stored, &mut Calls::new()), written, "{stored}");
+    assert_eq!(bare_in(stored, &mut Calls::stepless()), written, "{stored} with no steps");
 }
 
 /// Each stored spelling is the one PostgreSQL 18.7 prints for the written
