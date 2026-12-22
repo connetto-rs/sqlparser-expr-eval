@@ -398,3 +398,54 @@ fn a_name_part_a_function_computes_stays() {
         read("SELECT * FROM IDENTIFIER('App').listed(1)")
     );
 }
+
+/// PostgreSQL 18.7 prints each first spelling for the second.
+#[test]
+fn a_stored_not_in_over_a_subquery_reads_as_the_written_one() {
+    for (stored, written) in [
+        ("NOT (id IN (SELECT e.id FROM e))", "id NOT IN (SELECT e.id FROM e)"),
+        ("NOT id IN (SELECT e.id FROM e)", "id NOT IN (SELECT e.id FROM e)"),
+        (
+            "NOT ((org_id, kind) IN (SELECT c.org_id, c.kind FROM authz.capped_kinds() c))",
+            "(org_id, kind) NOT IN (SELECT c.org_id, c.kind FROM authz.capped_kinds() c)",
+        ),
+        ("NOT ((id + 1) IN (SELECT e.id FROM e))", "(id + 1) NOT IN (SELECT e.id FROM e)"),
+        ("NOT ((NOT a) IN (SELECT true))", "(NOT a) NOT IN (SELECT true)"),
+        ("NOT (NOT (id IN (SELECT 1)))", "NOT (id NOT IN (SELECT 1))"),
+        ("(NOT (id IN (SELECT 1))) IS NULL", "(id NOT IN (SELECT 1)) IS NULL"),
+        (
+            "NOT (id IN (SELECT 1 WHERE (NOT (id IN (SELECT 2)))))",
+            "id NOT IN (SELECT 1 WHERE (id NOT IN (SELECT 2)))",
+        ),
+    ] {
+        assert_forms(stored, written);
+    }
+}
+
+/// On PostgreSQL 18.7 each is stored apart from a `NOT IN` over the subquery.
+#[test]
+fn a_not_over_more_than_an_in_over_a_subquery_stays() {
+    for kept in [
+        "id IN (SELECT 1)",
+        "NOT ((id IN (SELECT 1)) IS NULL)",
+        "NOT (id IN (SELECT 1) AND a)",
+        "NOT (id <> ANY (SELECT 1))",
+        "NOT (id IN (1, 2))",
+    ] {
+        assert_forms(kept, kept);
+    }
+}
+
+/// PostgreSQL 18.7 stores each written spelling as the first one, whose
+/// parentheses the `NOT IN` needs none of.
+#[test]
+fn a_not_in_over_a_subquery_that_is_an_operand_needs_no_parentheses() {
+    for (stored, written) in [
+        ("((NOT (id IN (SELECT 1))) IS NULL)", "id NOT IN (SELECT 1) IS NULL"),
+        ("((NOT (id IN (SELECT 1))) = false)", "id NOT IN (SELECT 1) = false"),
+        ("(a = (NOT (id IN (SELECT 1))))", "a = id NOT IN (SELECT 1)"),
+        ("(NOT ((id = 1) IN (SELECT true)))", "(id = 1) NOT IN (SELECT true)"),
+    ] {
+        assert_eq!(minimal_parentheses(stored_forms(parse(stored))), parse(written), "{stored}");
+    }
+}

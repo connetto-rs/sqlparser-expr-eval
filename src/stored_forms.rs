@@ -3,7 +3,7 @@
 use core::{convert::Infallible, mem, ops::ControlFlow};
 
 use sqlparser::ast::{
-    Expr, ObjectName, ObjectNamePart, TableFactor, UnaryOperator, Value, VisitorMut,
+    Expr, InTarget, ObjectName, ObjectNamePart, TableFactor, UnaryOperator, Value, VisitorMut,
 };
 use sqlparser_walk::{WalkMut, walk_mut};
 
@@ -13,7 +13,8 @@ use crate::stored_predicates;
 /// that a written expression and the one `pg_get_expr` prints for it compare
 /// equal.
 ///
-/// - `NOT (EXISTS (...))` is written `NOT EXISTS (...)`.
+/// - `NOT (EXISTS (...))` is written `NOT EXISTS (...)`, and `NOT (x IN (SELECT
+///   ...))` is written `x NOT IN (SELECT ...)`.
 /// - The name of a function called in an expression or in `FROM` is written in
 ///   lower case, as PostgreSQL folds it, so `COALESCE(k, '')` is written
 ///   `coalesce(k, '')`. A quoted part of the name keeps its case and quotes.
@@ -53,8 +54,8 @@ pub fn stored_forms<N: WalkMut>(mut node: N) -> N {
     node
 }
 
-/// Writes each `NOT (EXISTS (...))` and each function name in `node` as
-/// [`stored_forms`] does.
+/// Writes each `NOT (EXISTS (...))`, `NOT (x IN (SELECT ...))` and function
+/// name in `node` as [`stored_forms`] does.
 pub(crate) fn respell<N: WalkMut>(node: &mut N) {
     let _ = walk_mut(node, &mut Forms);
 }
@@ -78,21 +79,23 @@ impl VisitorMut for Forms {
         if let Expr::Function(call) = node {
             fold(&mut call.name);
         } else {
-            negate_exists(node);
+            negate_subquery(node);
         }
         ControlFlow::Continue(())
     }
 }
 
-/// Writes `expression`, a `NOT` over a parenthesized `EXISTS`, as the negated
-/// `EXISTS`.
-pub(crate) fn negate_exists(expression: &mut Expr) {
+/// Writes `expression`, a `NOT` over an `EXISTS` or an `IN` over a subquery, as
+/// the negated `EXISTS` or `IN`.
+pub(crate) fn negate_subquery(expression: &mut Expr) {
     let Expr::UnaryOp { op: UnaryOperator::Not, expr } = expression else { return };
     let mut operand = expr.as_mut();
     while let Expr::Nested(inner) = operand {
         operand = inner;
     }
-    if let Expr::Exists { negated: negated @ false, .. } = operand {
+    if let Expr::Exists { negated: negated @ false, .. }
+    | Expr::In { target: InTarget::Subquery(_), negated: negated @ false, .. } = operand
+    {
         *negated = true;
         *expression = mem::replace(operand, Expr::Value(Value::Null.into()));
     }
