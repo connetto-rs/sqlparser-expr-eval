@@ -257,6 +257,13 @@ fn a_relabel_over_a_literal_cast_is_dropped() {
     }
 }
 
+/// PostgreSQL 18.7 stores `docs_tagged('write'::doc_tag)` with a cast to the
+/// type under the domain.
+#[test]
+fn a_literal_cast_to_a_domain_parameter_keeps_the_domain_cast_alone() {
+    assert_bare("docs_tagged(('write'::text)::doc_tag)", "docs_tagged('write'::doc_tag)");
+}
+
 /// A cast picking another overload than the bare literal does, one whose
 /// modifier may cut the literal, one to another type than the parameter's
 /// and a domain's checks stay, as do casts of a call nothing resolves or
@@ -267,7 +274,6 @@ fn casts_changing_the_function_or_the_value_are_kept() {
         "pick('a'::character varying)",
         "docs_labelled('write'::character varying(3))",
         "docs_with(('write'::text)::doc_role)",
-        "docs_tagged(('write'::text)::doc_tag)",
         "docs_tagged('write'::doc_tag)",
         "docs_text(owner::text)",
         "nowhere('write'::text)",
