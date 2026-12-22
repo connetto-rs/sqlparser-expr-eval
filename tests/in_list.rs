@@ -71,17 +71,30 @@ fn a_list_whose_in_form_reads_otherwise_stays() {
         "r = ANY (ARRAY[(0.5)::double precision, (1)::double precision])",
         "i = ANY (ARRAY[(1)::bigint, (2)::bigint])",
         "b = ANY (ARRAY[1, 2])",
-        "t = ANY (ARRAY['a'::text])",
-        "t = ANY (ARRAY['a'::text, t])",
-        "t = ANY (ARRAY[t, 'a'::text])",
         "t = ANY (ARRAY[(1)::text, (2)::text])",
-        "v = ANY (ARRAY['a'::text, 'b'::text])",
-        "unknown_column = ANY (ARRAY['a'::text, 'b'::text])",
-        "t <> ANY (ARRAY['a'::text, 'b'::text])",
-        "t = ALL (ARRAY['a'::text, 'b'::text])",
         "luck = ANY ((ARRAY[0.5, 1.5])::double precision[])",
     ] {
         assert_bare(kept, kept);
+    }
+}
+
+/// PostgreSQL 18.7 stores each array alike with and without the casts.
+#[test]
+fn an_array_that_is_no_list_loses_its_literal_casts() {
+    for (stored, written) in [
+        ("t = ANY (ARRAY['a'::text])", "t = ANY (ARRAY['a'])"),
+        ("t = ANY (ARRAY['a'::text, t])", "t = ANY (ARRAY['a', t])"),
+        ("t = ANY (ARRAY[t, 'a'::text])", "t = ANY (ARRAY[t, 'a'])"),
+        ("v = ANY (ARRAY['a'::text, 'b'::text])", "v = ANY (ARRAY['a', 'b'])"),
+        (
+            "unknown_column = ANY (ARRAY['a'::text, 'b'::text])",
+            "unknown_column = ANY (ARRAY['a', 'b'])",
+        ),
+        ("t <> ANY (ARRAY['a'::text, 'b'::text])", "t <> ANY (ARRAY['a', 'b'])"),
+        ("t = ALL (ARRAY['a'::text, 'b'::text])", "t = ALL (ARRAY['a', 'b'])"),
+    ] {
+        assert_bare(stored, written);
+        assert_bare(written, written);
     }
 }
 

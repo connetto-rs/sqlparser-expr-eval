@@ -15,7 +15,7 @@ use sqlparser::{
 use sqlparser_walk::{WalkMut, walk_expressions, walk_expressions_mut, walk_mut};
 
 use crate::{
-    Context, Evaluation, Guarantees, builtin_type, call_arguments,
+    Context, Evaluation, Guarantees, Type, builtin_type, call_arguments,
     forward::evaluate,
     operand_casts,
     postgres::{catalog_name, spells},
@@ -64,14 +64,23 @@ use crate::{
 /// [`Context::call_resolution`] resolves the call without it to the same
 /// function, reading the argument as the same value.
 ///
-/// A string literal operand of any other binary operator, or of one of those
-/// comparisons over another type, loses its cast, as in `name || '!'::text`,
-/// where [`Context::operator_coercions`] resolves the expression without it
-/// to the same operator, reading the bare literal as the cast's type.
+/// An operand of a binary operator, or of a comparison with `ANY` or `ALL`,
+/// loses its cast, as in `name || '!'::text` and `(label)::text ~~ ANY (...)`,
+/// where [`Context::operator_coercions`] or [`Context::quantified_coercions`]
+/// resolves the expression without it to the same operator, converting the
+/// bare operand to the cast's type.
+///
+/// A string literal element of the `ARRAY[...]` such a comparison reads loses
+/// its cast where the cast's type is the one the other elements join into,
+/// `text` for literals alone.
 ///
 /// A string literal argument of `COALESCE`, `GREATEST`, `LEAST` or `NULLIF`
 /// loses its cast, as in `COALESCE(state, ''::text)`, where the cast's type
 /// is the one PostgreSQL joins the other arguments into.
+///
+/// A string literal cast to a domain loses the cast to the type under the
+/// domain, as in `('write'::text)::doc_tag`, where [`Context::domain_base`]
+/// answers that type. The cast to the domain stays.
 ///
 /// A cast carrying a modifier, as `'writer'::varchar(3)`, is kept, and so is
 /// a number cast to another type than the one it resolves to, as
@@ -260,7 +269,19 @@ impl<C: Context> Writer<'_, C> {
                 }
                 Ok(())
             }
-            Expr::AnyOp { .. } | Expr::AllOp { .. } => stored_arrays::listed(node, self.context),
+            Expr::AnyOp { .. } | Expr::AllOp { .. } => {
+                stored_arrays::listed(node, self.context)?;
+                operand_casts::operator(node, self.context)?;
+                match node {
+                    Expr::AnyOp { right, .. } | Expr::AllOp { right, .. } => {
+                        operand_casts::elements(right, self.context)
+                    }
+                    _ => Ok(()),
+                }
+            }
+            Expr::Like { any: true, pattern, .. } | Expr::ILike { any: true, pattern, .. } => {
+                operand_casts::elements(pattern, self.context)
+            }
             Expr::Function(call) => {
                 match simple_name(&call.name).as_deref() {
                     Some("coalesce" | "greatest" | "least" | "nullif") => {
@@ -269,8 +290,43 @@ impl<C: Context> Writer<'_, C> {
                     _ => call_arguments::bare(node, self.context),
                 }
             }
+            Expr::Cast {
+                kind: CastKind::Cast | CastKind::DoubleColon,
+                expr,
+                data_type,
+                format: None,
+            } => {
+                if self.converts_through(expr, data_type) {
+                    uncast(expr);
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
+    }
+
+    /// Whether `operand` is a string literal cast to the type PostgreSQL reads
+    /// the bare literal as before it converts it to the domain `domain`.
+    fn converts_through(&self, operand: &Expr, domain: &DataType) -> bool {
+        let Expr::Cast {
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            expr: literal,
+            data_type,
+            format: None,
+        } = unnest(operand)
+        else {
+            return false;
+        };
+        if !matches!(unnest(literal), Expr::Value(value) if string_value(&value.value).is_some()) {
+            return false;
+        }
+        let Some(domain) = self.context.data_type(domain) else { return false };
+        let Cow::Owned(underlying) = domain.base(&*self.context) else { return false };
+        let read = match underlying {
+            Type::Builtin(builtin) => Type::Builtin(builtin.pg_type()),
+            catalog @ Type::Catalog(_) => catalog,
+        };
+        self.context.data_type(data_type) == Some(read)
     }
 
     /// Drops the relabel of either operand, then the cast of either literal

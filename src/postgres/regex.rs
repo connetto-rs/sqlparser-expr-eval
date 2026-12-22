@@ -36,9 +36,9 @@ pub(super) fn regex_match<C: Context>(
     if subject.is_impossible() || pattern.is_impossible() {
         return Some(Evaluation::impossible(Type::Builtin(BuiltinType::Boolean)));
     }
-    let raises = subject.raises() | pattern.raises();
+    let raises = subject.errors() | pattern.errors();
     if subject.is_always_null() || pattern.is_always_null() {
-        return Some(Evaluation::null(Type::Builtin(BuiltinType::Boolean)).with_raises(raises));
+        return Some(Evaluation::null(Type::Builtin(BuiltinType::Boolean)).with_errors(raises));
     }
     TextRules::resolved(subject.collation(), pattern.collation())
         .filter(|rules| rules.identity_equality)?;
@@ -79,7 +79,7 @@ pub(super) fn regex_match<C: Context>(
             outcomes.falsity = true;
         }
     }
-    Some(Evaluation::condition(outcomes, raises))
+    Some(Evaluation::deciding(outcomes, raises))
 }
 
 #[cfg(test)]

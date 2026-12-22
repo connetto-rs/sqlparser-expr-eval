@@ -9,22 +9,23 @@ use sqlstate::{SqlState, pg};
 
 use super::{State, fold, forward, functions, resolved};
 use crate::{
-    Context, ContextFreeDialect, Evaluation, Outcomes, Raises, Type, raises::Parsing, refusal,
-    support,
+    Context, ContextFreeDialect, Evaluation, Outcomes, Type,
+    raises::{Errors, Parsing},
+    refusal, support,
 };
 
 /// The field readings of a row comparison combined under `AND` or `OR`.
 struct Chain {
     and: bool,
     outcomes: Outcomes,
-    raises: Raises,
+    raises: Errors,
     deciding: bool,
 }
 
 impl Chain {
     fn new(and: bool) -> Self {
         let outcomes = if and { Outcomes::TRUE } else { Outcomes::FALSE };
-        Self { and, outcomes, raises: Raises::Never, deciding: false }
+        Self { and, outcomes, raises: Errors::default(), deciding: false }
     }
 
     fn push<Handle: Clone + Ord + core::fmt::Debug>(&mut self, field: &Evaluation<Handle>) {
@@ -32,7 +33,7 @@ impl Chain {
         let combine = if self.and { support::and_outcomes_set } else { support::or_outcomes_set };
         self.outcomes = combine(self.outcomes, outcomes);
         self.deciding |= if self.and { outcomes.falsity } else { outcomes.truth };
-        self.raises |= field.raises();
+        self.raises |= field.errors();
     }
 
     /// The combined reading, where a field that decides the chain may run
@@ -40,7 +41,7 @@ impl Chain {
     fn finish<Handle: Clone + Ord + core::fmt::Debug>(self) -> Evaluation<Handle> {
         let decided = if self.and { Outcomes::FALSE } else { Outcomes::TRUE };
         let outcomes = if self.deciding { self.outcomes.union(decided) } else { self.outcomes };
-        Evaluation::condition(outcomes, self.raises)
+        Evaluation::deciding(outcomes, self.raises)
     }
 }
 
@@ -184,7 +185,7 @@ pub(super) fn distinct<C: Context>(
     }
     let distinct = chain.finish();
     Ok(if negated {
-        Evaluation::condition(support::not_outcomes(distinct.outcomes()), distinct.raises())
+        Evaluation::deciding(support::not_outcomes(distinct.outcomes()), distinct.errors())
     } else {
         distinct
     })

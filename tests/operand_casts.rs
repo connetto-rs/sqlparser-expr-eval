@@ -5,11 +5,12 @@
 
 use sql_values::postgres::{BuiltinType, CharLength, IntervalTypmod};
 use sqlparser::{
-    ast::{DataType, Expr, Function},
+    ast::{BinaryOperator, DataType, Expr, Function},
     parser::ParserError,
 };
 use sqlparser_expr_eval::{
-    Callee, Coercion, CoercionStep, Context, OperatorCoercions, Resolved, Type, bare_literals,
+    Callee, Coercion, CoercionStep, Context, OperatorCoercions, QuantifiedCoercions,
+    QuantifiedElements, Resolved, Type, bare_literals,
 };
 
 #[expect(dead_code, reason = "the operands read no built-in callee")]
@@ -381,4 +382,318 @@ fn an_argument_the_context_fails_to_read_fails_the_rewrite() {
         ),
         Err(ParserError::ParserError("broken".to_string()))
     );
+}
+
+/// A row and the operators each pair of its types selects, answered as
+/// `pg_operator` and `pg_cast` have them.
+struct Relabels {
+    row: Ctx,
+    answer: Answer,
+    first: Option<Resolution>,
+}
+
+impl Relabels {
+    fn new(answer: Answer) -> Self {
+        use BuiltinType as Ty;
+        let mut row = Operators::new(answer).row;
+        for (name, ty) in [("ci", Ty::Cidr), ("ip", Ty::Inet), ("b", Ty::Bigint)] {
+            row.columns.push((name.to_string(), column(Type::Builtin(ty), true)));
+        }
+        for (name, domain, base) in
+            [("dv", "short_text", Ty::Varchar(CharLength::new(4))), ("dt", "long_text", Ty::Text)]
+        {
+            row.columns.push((name.into(), column(Type::Catalog(domain.into()), true)));
+            row.domains.push((domain.into(), Type::Builtin(base)));
+        }
+        row.columns.push(("varr".into(), column(Type::Catalog("varchar[]".into()), true)));
+        Self { row, answer, first: None }
+    }
+
+    /// The unmodified type of `operand`, `None` for a bare literal.
+    fn operand_type(&self, operand: &Expr) -> Result<Option<Type<String>>, ParserError> {
+        let ty = match operand {
+            Expr::Nested(inner) => return self.operand_type(inner),
+            Expr::Value(_) => return Ok(None),
+            Expr::Cast { data_type, .. } => self.row.data_type(data_type),
+            Expr::BinaryOp { op: BinaryOperator::Plus, .. } => {
+                Some(Type::Builtin(BuiltinType::Bigint))
+            }
+            Expr::BinaryOp { .. } => Some(Type::Builtin(BuiltinType::Text)),
+            Expr::Array(array) => {
+                let mut element = Type::Builtin(BuiltinType::Text);
+                for held in &array.elem {
+                    if let Some(ty) = self.operand_type(held)? {
+                        element = ty;
+                    }
+                }
+                Some(match element {
+                    Type::Builtin(BuiltinType::Text) => Type::Builtin(BuiltinType::TextArray),
+                    _ => Type::Catalog("varchar[]".to_string()),
+                })
+            }
+            Expr::Identifier(name) if name.value == "broken" => {
+                return Err(ParserError::ParserError("broken".to_string()));
+            }
+            Expr::Identifier(name) => {
+                let known = self.row.columns.iter().find(|(key, _)| *key == name.value);
+                known.map_or_else(
+                    || Some(Type::Catalog(name.value.clone())),
+                    |(_, evaluation)| evaluation.ty().cloned(),
+                )
+            }
+            _ => None,
+        };
+        Ok(ty.map(|ty| {
+            match ty {
+                Type::Builtin(builtin) => Type::Builtin(builtin.pg_type()),
+                Type::Catalog(_) => ty,
+            }
+        }))
+    }
+
+    /// The operator over `left` and `right`, by the type it reads each as.
+    fn select(
+        &self,
+        op: &str,
+        left: Option<Type<String>>,
+        right: Option<Type<String>>,
+    ) -> Option<Resolution> {
+        use BuiltinType as Ty;
+        let base = |ty: &Option<Type<String>>| {
+            match ty {
+                None => Some(Ty::Unknown),
+                Some(ty) => ty.base(&self.row).builtin().map(BuiltinType::pg_type),
+            }
+        };
+        let string = |ty| matches!(ty, Ty::Text | Ty::Varchar(_) | Ty::Name | Ty::Unknown);
+        let number = |ty| matches!(ty, Ty::Integer | Ty::Bigint | Ty::Numeric(_));
+        let (operator, reads) = match (op, base(&left)?, base(&right)?) {
+            ("~" | "~~" | "=", Ty::Bpchar(_), Ty::Text | Ty::Unknown) if op != "=" => {
+                (1, [Ty::Bpchar(None), Ty::Text])
+            }
+            ("=", Ty::Bpchar(_), _) | ("=", _, Ty::Bpchar(_)) => (1, [Ty::Bpchar(None); 2]),
+            ("||", Ty::Bpchar(_), right) if string(right) => (2, [Ty::Text; 2]),
+            ("||", left, Ty::Integer) if string(left) => (3, [Ty::Text, Ty::Integer]),
+            ("||", Ty::Integer, right) if string(right) => (4, [Ty::Integer, Ty::Text]),
+            ("~" | "~~" | "~~*" | "!~~" | "^@" | "||" | "=" | "<", left, right)
+                if string(left) && string(right) =>
+            {
+                (2, [Ty::Text; 2])
+            }
+            ("<<" | "&&", Ty::Cidr | Ty::Inet, _) => (5, [Ty::Inet; 2]),
+            ("+", left, right) if number(left) && number(right) => {
+                match (left, right) {
+                    (Ty::Numeric(_), _) | (_, Ty::Numeric(_)) => (6, [Ty::Numeric(None); 2]),
+                    (Ty::Bigint, Ty::Bigint) => (7, [Ty::Bigint; 2]),
+                    _ => (8, [left, right]),
+                }
+            }
+            _ => return None,
+        };
+        let coercion = |target: Ty, ty: Option<Type<String>>| {
+            let target = Type::Builtin(target);
+            let steps = match ty {
+                None => vec![CoercionStep::LiteralInput { type_name: target.clone() }],
+                Some(ty) if ty != target => vec![CoercionStep::Relabel(0)],
+                Some(_) if self.answer == Answer::None => return None,
+                Some(_) => Vec::new(),
+            };
+            Some(Coercion { target, steps })
+        };
+        Some(OperatorCoercions {
+            operator,
+            left: coercion(reads[0], left),
+            right: coercion(reads[1], right),
+        })
+    }
+}
+
+impl Context for Relabels {
+    type Reference = String;
+    type Type = String;
+    type Operator = usize;
+    type Function = u32;
+    type Cast = u32;
+    type OperatorFamily = u32;
+    type Error = ParserError;
+
+    fn reference(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<Resolved<String, String>>, ParserError> {
+        self.row.reference(expression)
+    }
+
+    fn data_type(&self, data_type: &DataType) -> Option<Type<String>> {
+        self.row.data_type(data_type)
+    }
+
+    fn domain_base(&self, handle: &String) -> Option<Type<String>> {
+        self.row.domain_base(handle)
+    }
+
+    fn operator_coercions(&mut self, expression: &Expr) -> Result<Option<Resolution>, ParserError> {
+        let Expr::BinaryOp { left, op, right } = expression else { return Ok(None) };
+        let selected =
+            self.select(&op.to_string(), self.operand_type(left)?, self.operand_type(right)?);
+        if self.answer == Answer::Stored {
+            self.first = self.first.take().or(selected);
+            return Ok(self.first.clone());
+        }
+        Ok(selected)
+    }
+
+    fn quantified_coercions(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<QuantifiedCoercions<usize, u32, String>>, ParserError> {
+        let (Expr::AnyOp { left, compare_op, right, .. } | Expr::AllOp { left, compare_op, right }) =
+            expression
+        else {
+            return Ok(None);
+        };
+        let array = self.operand_type(right)?;
+        let text_array = Type::Builtin(BuiltinType::TextArray);
+        let element = match &array {
+            None => None,
+            Some(ty) if *ty == text_array => Some(Type::Builtin(BuiltinType::Text)),
+            Some(Type::Catalog(name)) if name == "varchar[]" => {
+                Some(Type::Builtin(BuiltinType::Varchar(None)))
+            }
+            Some(_) => return Ok(None),
+        };
+        let selected = self.select(&compare_op.to_string(), self.operand_type(left)?, element);
+        Ok(selected.map(|comparison| {
+            let array = comparison
+                .right
+                .filter(|element| !element.steps.is_empty())
+                .map(|_| Coercion { target: text_array, steps: vec![CoercionStep::Relabel(1)] });
+            QuantifiedCoercions::Scalar {
+                comparison: OperatorCoercions { right: None, ..comparison },
+                elements: QuantifiedElements::Whole,
+                array,
+            }
+        }))
+    }
+}
+
+fn assert_relabelled(stored: &str, written: &str) {
+    let written = parse(written).to_string();
+    for answer in [Answer::None, Answer::Stepless] {
+        for sql in [stored, &written] {
+            assert_eq!(bare_in(sql, &mut Relabels::new(answer)), written, "{sql}");
+        }
+    }
+}
+
+#[test]
+fn an_operand_cast_the_operator_applies_itself_is_dropped() {
+    for (stored, written) in [
+        ("(v)::text || '!'::text", "v || '!'"),
+        ("'!'::text || (v)::text", "'!' || v"),
+        ("(v)::text || (v)::text", "v || v"),
+        ("(dv)::text || t", "dv || t"),
+        ("(dt)::text || 'a'::text", "dt || 'a'"),
+        ("(c)::text || 'a'::text", "c || 'a'"),
+        ("(na)::text || 'a'::text", "na || 'a'"),
+        ("(v)::text || i", "v || i"),
+        ("((v)::text || 'a'::text) || (v)::text", "(v || 'a') || v"),
+        ("(v)::text ~ 'a'::text", "v ~ 'a'"),
+        ("(dv)::text ^@ 'a'::text", "dv ^@ 'a'"),
+        ("t || ('x'::character varying)::text", "t || 'x'::character varying"),
+        ("((v)::character varying(3))::text || 'a'::text", "(v)::character varying(3) || 'a'"),
+        ("(ci)::inet << '10.0.0.0/8'::inet", "ci << '10.0.0.0/8'"),
+        ("(ci)::inet && ip", "ci && ip"),
+        ("(i)::numeric + n", "i + n"),
+        ("n + ((i + b))::numeric", "n + (i + b)"),
+        ("CAST(i + b AS numeric) + n", "(i + b) + n"),
+    ] {
+        assert_relabelled(stored, written);
+    }
+}
+
+/// PostgreSQL 18.7 stores each otherwise than without the cast.
+#[test]
+fn an_operand_cast_picking_the_operator_is_kept() {
+    for kept in [
+        "(c)::text ~ 'a'",
+        "(c)::text = v",
+        "(i)::bigint + b",
+        "t || (i)::text",
+        "(v)::character varying(3) || 'a'",
+        "(v)::text || nowhere",
+        "(c)::text ~ ANY (ARRAY['a', 'b'])",
+        "(c)::text ~~ ANY (arr)",
+        "(v)::text ~~ ANY (nowhere)",
+    ] {
+        assert_relabelled(kept, kept);
+    }
+}
+
+#[test]
+fn an_answer_for_the_stored_operand_keeps_its_relabel() {
+    let stored = "(v)::text || t";
+    assert_eq!(bare_in(stored, &mut Relabels::new(Answer::Stored)), parse(stored).to_string());
+}
+
+#[test]
+fn the_casts_of_a_quantified_comparison_are_dropped() {
+    for (stored, written) in [
+        ("t ~~ ANY (ARRAY['a%'::text, 'b%'::text])", "t ~~ ANY (ARRAY['a%', 'b%'])"),
+        ("(v)::text ~~ ANY (ARRAY['a%'::text, 'b%'::text])", "v ~~ ANY (ARRAY['a%', 'b%'])"),
+        ("(dv)::text !~~ ALL (ARRAY['a%'::text])", "dv !~~ ALL (ARRAY['a%'])"),
+        ("c ~~ ANY (ARRAY['a%'::text])", "c ~~ ANY (ARRAY['a%'])"),
+        ("(v)::text ~ ANY (ARRAY[t, 'b'::text])", "v ~ ANY (ARRAY[t, 'b'])"),
+        ("(v)::text < ANY ('{a,b}'::text[])", "v < ANY ('{a,b}')"),
+        ("(v)::text ~~* ANY (arr)", "v ~~* ANY (arr)"),
+        ("(c)::text = ANY ('{a,b}'::text[])", "(c)::text = ANY ('{a,b}')"),
+        ("(c)::text = ANY ((varr)::text[])", "(c)::text = ANY (varr)"),
+        ("(v)::text ~~ ANY ((varr)::text[])", "v ~~ ANY (varr)"),
+        ("t ~~ ANY ((ARRAY['a'::character varying, v])::text[])", "t ~~ ANY (ARRAY['a', v])"),
+        (
+            "t ~~ ANY ((ARRAY['a'::character varying, 'b'::character varying])::text[])",
+            "t ~~ ANY (ARRAY['a'::character varying, 'b'])",
+        ),
+        (
+            "t ~~ ANY (ARRAY['a'::text, ('b'::character varying)::text])",
+            "t ~~ ANY (ARRAY['a', ('b'::character varying)::text])",
+        ),
+        ("t LIKE ANY (ARRAY['a%'::text, 'b%'::text])", "t LIKE ANY (ARRAY['a%', 'b%'])"),
+        ("t ILIKE ANY (ARRAY['a%'::text])", "t ILIKE ANY (ARRAY['a%'])"),
+    ] {
+        assert_relabelled(stored, written);
+    }
+}
+
+/// The elements of a cast array take the cast's type.
+#[test]
+fn an_array_reading_otherwise_without_a_cast_is_kept() {
+    for kept in [
+        "t ~~ ANY (ARRAY['a'::character varying(3)])",
+        "t ~~ ANY (ARRAY['a'::text, 'b'::text]::text[])",
+        "t ~~ ANY (ARRAY[t, nowhere, 'a'::text])",
+    ] {
+        assert_relabelled(kept, kept);
+    }
+}
+
+/// A context resolving no quantified comparison still reads the elements.
+#[test]
+fn a_context_resolving_no_comparison_keeps_the_operand_relabel() {
+    let mut row = Relabels::new(Answer::None).row;
+    assert_eq!(
+        bare_in("(v)::text ~~ ANY (ARRAY['a'::text])", &mut row),
+        parse("(v)::text ~~ ANY (ARRAY['a'])").to_string()
+    );
+}
+
+#[test]
+fn a_quantified_operand_the_context_fails_to_read_fails_the_rewrite() {
+    let broken = Err(ParserError::ParserError("broken".to_string()));
+    for stored in ["(broken)::text || t", "(v)::text ~~ ANY (broken)"] {
+        let read = bare_literals(parse(stored), None, &mut Relabels::new(Answer::None));
+        assert_eq!(read, broken, "{stored}");
+    }
+    let stored = parse("t ~~ ANY (ARRAY[broken, 'a'::text])");
+    assert_eq!(bare_literals(stored, None, &mut Operators::new(Answer::None)), broken);
 }

@@ -860,9 +860,9 @@ fn field_access<C: Context>(
         evaluation = if evaluation.values().is_empty() {
             Evaluation::null(identity)
                 .with_null(evaluation.may_be_null())
-                .with_raises(evaluation.raises())
+                .with_errors(evaluation.errors())
         } else {
-            Evaluation::unknown(identity).with_raises(evaluation.raises())
+            Evaluation::unknown(identity).with_errors(evaluation.errors())
         };
         evaluation.normalise(state.context);
     }

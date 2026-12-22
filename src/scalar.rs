@@ -15,9 +15,9 @@ use sql_values::postgres::{
 use sqlparser::ast::{ArrayElemTypeDef, DataType};
 #[cfg(test)]
 use sqlparser::ast::{GeometricTypeKind, TimezoneInfo};
-use sqlstate::{SqlState, pg};
+use sqlstate::pg;
 
-use crate::{Context, Raises};
+use crate::{Context, Raises, raises::Errors, refusal};
 
 /// What a text collation lets the evaluator decide about text values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -204,7 +204,7 @@ impl CollationMismatch {
         match self {
             Self::Never | Self::Possible => crate::raises::Parsing::may(self.raises()),
             // The names of the two collations are unknown.
-            Self::Certain => crate::raises::Parsing::refusing(self.raises(), None),
+            Self::Certain => crate::raises::Parsing::refusing(self.raises()),
         }
     }
 }
@@ -618,8 +618,8 @@ pub(crate) enum Cast {
     Folded(PgValue),
     /// The cast yields `NULL`, as a `jsonb` `null` cast to a scalar type does.
     Null,
-    /// The cast raises an error reported with this SQLSTATE.
-    Raises(SqlState),
+    /// The cast raises this error.
+    Raises(Errors),
     /// The cast's result is not decided by the value.
     Unknown,
     /// The input function reads the value, whose result the session's
@@ -628,10 +628,17 @@ pub(crate) enum Cast {
 }
 
 impl Cast {
-    /// The cast that raises `error`, undecided where this crate does not
-    /// model it.
-    fn refused(error: CastError) -> Self {
-        error.sqlstate().map_or(Self::Unknown, Self::Raises)
+    /// The cast of `datum` that raises `error`, undecided where this crate
+    /// does not model it.
+    fn refused(error: &CastError, datum: &PgValue) -> Self {
+        error.sqlstate().map_or(Self::Unknown, |sqlstate| {
+            Self::Raises(Errors::new(sqlstate, refusal::cast(error, datum)))
+        })
+    }
+
+    /// PostgreSQL has no cast between the two types.
+    fn missing() -> Self {
+        Self::Raises(Raises::Only(pg::CANNOT_COERCE).into())
     }
 }
 
@@ -643,7 +650,7 @@ pub(crate) struct CastFold {
     /// A cast yields `NULL`.
     pub null: bool,
     /// The errors the casts raise.
-    pub raises: Raises,
+    pub errors: Errors,
     /// A cast's result is undecided.
     pub undecided: bool,
     /// A cast may raise an error the fold does not name.
@@ -655,7 +662,7 @@ pub(crate) fn cast_datums(datums: &BTreeSet<PgValue>, cast: impl Fn(&PgValue) ->
     let mut fold = CastFold {
         values: BTreeSet::new(),
         null: false,
-        raises: Raises::Never,
+        errors: Errors::default(),
         undecided: false,
         undecided_raise: false,
     };
@@ -665,7 +672,7 @@ pub(crate) fn cast_datums(datums: &BTreeSet<PgValue>, cast: impl Fn(&PgValue) ->
                 fold.values.insert(value);
             }
             Cast::Null => fold.null = true,
-            Cast::Raises(sqlstate) => fold.raises |= Raises::Only(sqlstate),
+            Cast::Raises(errors) => fold.errors |= errors,
             Cast::Unknown => {
                 fold.undecided = true;
                 fold.undecided_raise = true;
@@ -715,7 +722,7 @@ pub(crate) fn cast<C: Context>(
         return match (to_scalar, datum.output()) {
             (ScalarType::Text(_), Some(output)) => Cast::Folded(PgValue::Text(output.to_string())),
             (ScalarType::Text(_) | ScalarType::Unknown | ScalarType::Other, _) => Cast::Unknown,
-            _ => Cast::Raises(pg::CANNOT_COERCE),
+            _ => Cast::missing(),
         };
     }
     let target = match to_scalar {
@@ -745,14 +752,14 @@ pub(crate) fn cast<C: Context>(
             {
                 Cast::Accepted
             }
-            Err(error) => Cast::refused(error),
+            Err(error) => Cast::refused(&error, datum),
         };
     }
     let Some(source) = cast_source(datum, &from_scalar) else { return Cast::Unknown };
     match cast_value(source, target) {
         Ok(Some(value)) => folded(value),
         Ok(None) => Cast::Null,
-        Err(error) => Cast::refused(error),
+        Err(error) => Cast::refused(&error, datum),
     }
 }
 
@@ -790,7 +797,10 @@ fn enum_cast<C: Context>(
                     if labels.contains(label) {
                         Cast::Folded(datum.clone())
                     } else {
-                        Cast::Raises(pg::INVALID_TEXT_REPRESENTATION)
+                        Cast::Raises(Errors::new(
+                            pg::INVALID_TEXT_REPRESENTATION,
+                            refusal::enum_label(label, target, context),
+                        ))
                     }
                 }
                 _ => Cast::Unknown,
@@ -802,7 +812,7 @@ fn enum_cast<C: Context>(
             ScalarType::Enum,
             ScalarType::Unknown | ScalarType::UnknownLiteral | ScalarType::Other,
         ) => Cast::Unknown,
-        (_, ScalarType::Enum) | (ScalarType::Enum, _) => Cast::Raises(pg::CANNOT_COERCE),
+        (_, ScalarType::Enum) | (ScalarType::Enum, _) => Cast::missing(),
         _ => return None,
     })
 }
@@ -824,13 +834,13 @@ pub(crate) fn is_double_precision<C: Context>(ty: Option<&Type<C::Type>>, contex
 }
 
 /// `datum` of type `from` read as `double precision` through PostgreSQL's
-/// implicit cast, `Err` with the SQLSTATE the cast raises, or `Err(None)`
+/// implicit cast, `Err` with what the cast raises, or `Err(None)`
 /// when it is undecided or `from` has no implicit cast to `double precision`.
 pub(crate) fn float8<C: Context>(
     datum: &PgValue,
     from: Option<&Type<C::Type>>,
     context: &C,
-) -> Result<PgFloat8, Option<SqlState>> {
+) -> Result<PgFloat8, Option<Errors>> {
     let implicit = matches!(
         from.map(|ty| ty.scalar(context)),
         Some(
@@ -842,7 +852,7 @@ pub(crate) fn float8<C: Context>(
     );
     match cast(datum, from, Some(&Type::Builtin(BuiltinType::DoublePrecision)), context) {
         Cast::Folded(PgValue::Float8(value)) if implicit => Ok(value),
-        Cast::Raises(sqlstate) if implicit => Err(Some(sqlstate)),
+        Cast::Raises(errors) if implicit => Err(Some(errors)),
         _ => Err(None),
     }
 }
@@ -853,11 +863,15 @@ pub(crate) fn array_cast(datum: &PgValue, element: BuiltinType) -> Cast {
     let cast = match datum {
         PgValue::Text(text) => PgArray::parse(text, element),
         PgValue::Array(array) => array.cast(element),
-        _ => return Cast::Raises(pg::CANNOT_COERCE),
+        _ => return Cast::missing(),
     };
     match cast {
         Ok(array) => Cast::Folded(PgValue::Array(array)),
-        Err(error) => Cast::refused(error),
+        Err(error) => {
+            error.sqlstate().map_or(Cast::Unknown, |sqlstate| {
+                Cast::Raises(Errors::new(sqlstate, refusal::array_cast(&error, datum, element)))
+            })
+        }
     }
 }
 
@@ -986,6 +1000,11 @@ mod tests {
         date(year, month, day).to_timestamp().unwrap()
     }
 
+    /// Whether a cast raises an error reported with `sqlstate`.
+    fn raises(cast: &Cast, sqlstate: sqlstate::SqlState) -> bool {
+        matches!(cast, Cast::Raises(errors) if errors.raises() == Raises::Only(sqlstate))
+    }
+
     #[test]
     fn number_literals_are_typed_as_make_const_types_them() {
         let int4 = BuiltinType::Integer;
@@ -1029,36 +1048,36 @@ mod tests {
             cast(&PgValue::Integer(1), &int4, &Type::Builtin(BuiltinType::Boolean)),
             Cast::Folded(PgValue::Boolean(true))
         );
-        assert_eq!(
-            cast(&PgValue::Integer(1), &int2, &Type::Builtin(BuiltinType::Boolean)),
-            Cast::Raises(pg::CANNOT_COERCE)
-        );
-        assert_eq!(
-            cast(&PgValue::Integer(1), &int8, &Type::Builtin(BuiltinType::Boolean)),
-            Cast::Raises(pg::CANNOT_COERCE)
-        );
+        assert!(raises(
+            &cast(&PgValue::Integer(1), &int2, &Type::Builtin(BuiltinType::Boolean)),
+            pg::CANNOT_COERCE
+        ));
+        assert!(raises(
+            &cast(&PgValue::Integer(1), &int8, &Type::Builtin(BuiltinType::Boolean)),
+            pg::CANNOT_COERCE
+        ));
         assert_eq!(
             cast(&PgValue::Boolean(true), &Type::Builtin(BuiltinType::Boolean), &int4),
             Cast::Folded(PgValue::Integer(1))
         );
-        assert_eq!(
-            cast(&PgValue::Boolean(true), &Type::Builtin(BuiltinType::Boolean), &int2),
-            Cast::Raises(pg::CANNOT_COERCE)
-        );
-        assert_eq!(
-            cast(&PgValue::Integer(32768), &int4, &int2),
-            Cast::Raises(pg::NUMERIC_VALUE_OUT_OF_RANGE)
-        );
+        assert!(raises(
+            &cast(&PgValue::Boolean(true), &Type::Builtin(BuiltinType::Boolean), &int2),
+            pg::CANNOT_COERCE
+        ));
+        assert!(raises(
+            &cast(&PgValue::Integer(32768), &int4, &int2),
+            pg::NUMERIC_VALUE_OUT_OF_RANGE
+        ));
         // An integer under a `numeric` type is a `numeric`, which no boolean
         // cast takes.
-        assert_eq!(
-            cast(
+        assert!(raises(
+            &cast(
                 &PgValue::Integer(1),
                 &Type::Builtin(BuiltinType::Numeric(None)),
                 &Type::Builtin(BuiltinType::Boolean)
             ),
-            Cast::Raises(pg::CANNOT_COERCE)
-        );
+            pg::CANNOT_COERCE
+        ));
         assert_eq!(
             cast(
                 &PgValue::Numeric(numeric("2.5")),
@@ -1071,19 +1090,16 @@ mod tests {
             cast(&PgValue::Integer(42), &int4, &Type::Builtin(BuiltinType::Numeric(None))),
             Cast::Folded(PgValue::Numeric(numeric("42")))
         );
-        assert_eq!(
-            cast(
+        assert!(raises(
+            &cast(
                 &PgValue::Numeric(PgNumeric::NAN),
                 &Type::Builtin(BuiltinType::Numeric(None)),
                 &int4
             ),
-            Cast::Raises(pg::FEATURE_NOT_SUPPORTED)
-        );
+            pg::FEATURE_NOT_SUPPORTED
+        ));
         assert_eq!(cast(&text(" 42 "), &text_type, &int4), Cast::Folded(PgValue::Integer(42)));
-        assert_eq!(
-            cast(&text("4.2"), &text_type, &int4),
-            Cast::Raises(pg::INVALID_TEXT_REPRESENTATION)
-        );
+        assert!(raises(&cast(&text("4.2"), &text_type, &int4), pg::INVALID_TEXT_REPRESENTATION));
         assert_eq!(
             cast(&text("of"), &text_type, &Type::Builtin(BuiltinType::Boolean)),
             Cast::Folded(PgValue::Boolean(false))
@@ -1101,10 +1117,10 @@ mod tests {
             cast(&text("Jan 29 2024"), &text_type, &Type::Builtin(BuiltinType::Date)),
             Cast::Folded(PgValue::Date(date(2024, 1, 29)))
         );
-        assert_eq!(
-            cast(&text("2023-02-29"), &text_type, &Type::Builtin(BuiltinType::Date)),
-            Cast::Raises(pg::DATETIME_FIELD_OVERFLOW)
-        );
+        assert!(raises(
+            &cast(&text("2023-02-29"), &text_type, &Type::Builtin(BuiltinType::Date)),
+            pg::DATETIME_FIELD_OVERFLOW
+        ));
         // The `DateStyle` field order decides `01/02/2024`, and the current
         // time decides `today`.
         assert_eq!(
@@ -1123,14 +1139,14 @@ mod tests {
             ),
             Cast::Folded(PgValue::Timestamp(midnight(2026, 1, 1)))
         );
-        assert_eq!(
-            cast(
+        assert!(raises(
+            &cast(
                 &PgValue::Date(date(294_277, 1, 1)),
                 &Type::Builtin(BuiltinType::Date),
                 &Type::Builtin(BuiltinType::Timestamp(None))
             ),
-            Cast::Raises(pg::DATETIME_FIELD_OVERFLOW)
-        );
+            pg::DATETIME_FIELD_OVERFLOW
+        ));
         assert_eq!(
             cast(
                 &PgValue::Timestamp(midnight(2026, 1, 1)),
@@ -1143,14 +1159,14 @@ mod tests {
             cast(&PgValue::Date(date(2026, 1, 1)), &Type::Builtin(BuiltinType::Date), &text_type),
             Cast::Unknown
         );
-        assert_eq!(
-            cast(
+        assert!(raises(
+            &cast(
                 &PgValue::Date(date(2026, 1, 1)),
                 &Type::Builtin(BuiltinType::Date),
                 &Type::Builtin(BuiltinType::Integer)
             ),
-            Cast::Raises(pg::CANNOT_COERCE)
-        );
+            pg::CANNOT_COERCE
+        ));
     }
 
     #[test]
@@ -1183,7 +1199,7 @@ mod tests {
         assert_eq!(cast(&jsonb("null"), &from, &int4), Cast::Null);
         assert_eq!(cast(&jsonb("null"), &from, &Type::Builtin(BuiltinType::Boolean)), Cast::Null);
         assert_eq!(cast(&jsonb("42"), &from, &int4), Cast::Folded(PgValue::Integer(42)));
-        assert_eq!(cast(&jsonb("true"), &from, &int4), Cast::Raises(pg::INVALID_PARAMETER_VALUE));
+        assert!(raises(&cast(&jsonb("true"), &from, &int4), pg::INVALID_PARAMETER_VALUE));
         let text_type = Type::Builtin(BuiltinType::Text);
         assert_eq!(cast(&jsonb("null"), &from, &text_type), Cast::Folded(text("null")));
     }
@@ -1482,10 +1498,7 @@ mod tests {
     /// Only text and arrays cast to an array.
     #[test]
     fn only_text_and_arrays_cast_to_an_array() {
-        assert_eq!(
-            array_cast(&PgValue::Integer(1), BuiltinType::Integer),
-            Cast::Raises(pg::CANNOT_COERCE)
-        );
+        assert!(raises(&array_cast(&PgValue::Integer(1), BuiltinType::Integer), pg::CANNOT_COERCE));
         assert!(matches!(array_cast(&text("{1}"), BuiltinType::Integer), Cast::Folded(_)));
     }
 

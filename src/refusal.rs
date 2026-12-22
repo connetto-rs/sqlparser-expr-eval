@@ -1,5 +1,6 @@
 //! The primary messages PostgreSQL 18 reports for what it refuses while it
-//! parses an expression, `None` where a type or a text it names is unknown.
+//! parses an expression and for the casts that raise, `None` where a type or a
+//! text it names is unknown.
 
 use alloc::{
     borrow::Cow,
@@ -7,7 +8,9 @@ use alloc::{
     string::{String, ToString},
 };
 
-use sql_values::postgres::{BuiltinType, CastError, Literal, cast_literal};
+use sql_values::postgres::{
+    BuiltinType, CastError, ExtractError, IntervalError, Literal, PgArray, PgValue, cast_literal,
+};
 use sqlparser::ast::{BinaryOperator, DataType, Expr, Function, UnaryOperator};
 use sqlstate::{SqlState, pg};
 
@@ -271,40 +274,74 @@ pub(crate) fn modifier(data_type: &DataType) -> Option<String> {
     })
 }
 
-/// The refusal of the one text an untyped literal holds by the input
-/// function of `target`, `None` for a literal that may hold another.
-pub(crate) fn literal_input<C: Context>(
-    literal: &Evaluation<C::Type>,
-    target: Option<&Type<C::Type>>,
-    context: &C,
-) -> Option<String> {
-    text_input(literal.constant()?.as_text()?, target?, context)
+/// PostgreSQL's words for `error`, what casting `datum` of a built-in type
+/// raises.
+pub(crate) fn cast(error: &CastError, datum: &PgValue) -> Option<String> {
+    use BuiltinType as B;
+    let quoted = || datum.output().map(|text| format!("\"{text}\""));
+    match error {
+        CastError::Jsonb(error) if error.sqlstate() == pg::UNTRANSLATABLE_CHARACTER => {
+            Some(String::from("unsupported Unicode escape sequence"))
+        }
+        CastError::Jsonb(_) => Some(String::from("invalid input syntax for type json")),
+        CastError::ValueOutOfRange(real @ (B::Real | B::DoublePrecision)) => {
+            // PostgreSQL quotes the number without the blanks around it.
+            let text = datum.output()?.to_string();
+            let number = text.trim_matches([' ', '\t', '\n', '\u{b}', '\u{c}', '\r']);
+            Some(format!("\"{number}\" is out of range for type {}", real.diagnostic_name()))
+        }
+        CastError::ValueOutOfRange(integer) => {
+            Some(format!(
+                "value {} is out of range for type {}",
+                quoted()?,
+                integer.diagnostic_name()
+            ))
+        }
+        // PostgreSQL words the errors of a bit string and `json` apart.
+        CastError::InvalidInputSyntax(B::Bit(_) | B::Varbit(_) | B::Json)
+        // The type of a value may be a domain's or an enum's.
+        | CastError::CannotCast { .. }
+        | CastError::Unsupported => None,
+        CastError::InvalidInputSyntax(_)
+        | CastError::DateTimeFieldOutOfRange
+        | CastError::DateOutOfRange
+        | CastError::TimestampOutOfRange
+        | CastError::TimeZoneDisplacementOutOfRange
+        | CastError::IntervalFieldValueOutOfRange
+        | CastError::MalformedArrayLiteral => Some(format!("{error}: {}", quoted()?)),
+        _ => Some(error.to_string()),
+    }
 }
 
-/// The refusal of `text` by the input function of `target`.
-pub(crate) fn text_input<C: Context>(
-    text: &str,
-    target: &Type<C::Type>,
-    context: &C,
+/// PostgreSQL's words for `error`, what casting `datum` to an array of
+/// `element` raises, which name the first element refused.
+pub(crate) fn array_cast(
+    error: &CastError,
+    datum: &PgValue,
+    element: BuiltinType,
 ) -> Option<String> {
-    let target = &target.base(context);
-    if target.scalar(context) == ScalarType::Enum {
-        let name = type_name(target, context)?;
-        return Some(format!("invalid input value for enum {name}: \"{text}\""));
+    if let PgValue::Array(array) = datum {
+        return array
+            .elements()
+            .iter()
+            .flatten()
+            .find_map(|value| {
+                let error = PgArray::new(vec![Some(value.clone())]).cast(element).err()?;
+                Some(cast(&error, value))
+            })
+            .flatten();
     }
-    if let Some(element) = target.element(context) {
-        let element = scalar::cast_target(Some(&element), context)?;
-        return array_input(text, element);
-    }
-    builtin_input(text, target.builtin()?)
-}
-
-/// The refusal of `text` by the input function of an array of `element`,
-/// which names the text of the element it cannot read.
-fn array_input(text: &str, element: BuiltinType) -> Option<String> {
-    let error = sql_values::postgres::PgArray::parse(text, element).err()?;
-    if error == CastError::MalformedArrayLiteral {
-        return Some(format!("malformed array literal: \"{text}\""));
+    let text = datum.as_text()?;
+    if matches!(
+        error,
+        CastError::MalformedArrayLiteral
+            | CastError::ArrayDimensionsExceeded
+            | CastError::UpperBoundLessThanLower
+            | CastError::ArrayUpperBoundTooLarge(_)
+            | CastError::ArraySizeExceeded
+            | CastError::ArrayBoundOutOfRange
+    ) {
+        return cast(error, datum);
     }
     let elements = text.trim().strip_prefix('{')?.strip_suffix('}')?;
     if elements.contains(['{', '}', '"', '\\']) {
@@ -313,44 +350,51 @@ fn array_input(text: &str, element: BuiltinType) -> Option<String> {
     elements
         .split(',')
         .map(str::trim)
-        .filter(|element| !element.eq_ignore_ascii_case("null"))
-        .find(|text| cast_literal(Literal::Quoted(text), element).is_err())
-        .and_then(|text| builtin_input(text, element))
+        .filter(|text| !text.eq_ignore_ascii_case("null"))
+        .find_map(|text| {
+            let error = cast_literal(Literal::Quoted(text), element).err()?;
+            Some(cast(&error, &PgValue::Text(text.into())))
+        })
+        .flatten()
 }
 
-fn builtin_input(text: &str, target: BuiltinType) -> Option<String> {
-    use BuiltinType as B;
-    let error = cast_literal(Literal::Quoted(text), target).err()?;
+/// The refusal of `text` where `context` declares no such label of the enum
+/// `ty`.
+pub(crate) fn enum_label<C: Context>(
+    text: &str,
+    ty: Option<&Type<C::Type>>,
+    context: &C,
+) -> Option<String> {
+    Some(format!("invalid input value for enum {}: \"{text}\"", type_name(ty?, context)?))
+}
+
+/// PostgreSQL's words for `error`, what reading the interval `text` raises.
+pub(crate) fn interval(error: IntervalError, text: &str) -> String {
     match error {
-        CastError::Jsonb(error) => {
-            (error.sqlstate() == pg::INVALID_TEXT_REPRESENTATION)
-                .then(|| String::from("invalid input syntax for type json"))
+        IntervalError::InvalidSyntax | IntervalError::FieldValueOutOfRange => {
+            format!("{error}: \"{text}\"")
         }
-        CastError::ValueOutOfRange(real @ (B::Real | B::DoublePrecision)) => {
-            Some(format!("\"{text}\" is out of range for type {}", real.diagnostic_name()))
-        }
-        CastError::ValueOutOfRange(integer) => {
-            Some(format!("value \"{text}\" is out of range for type {}", integer.diagnostic_name()))
-        }
-        CastError::NumericFormatOverflow | CastError::IntervalOutOfRange => Some(error.to_string()),
-        _ => {
-            // PostgreSQL words the errors of a bit string and `json` apart.
-            let quotes_text = match error {
-                CastError::InvalidInputSyntax(ty) => {
-                    !matches!(ty, B::Bit(_) | B::Varbit(_) | B::Json)
-                }
-                _ => {
-                    matches!(
-                        error,
-                        CastError::DateTimeFieldOutOfRange
-                            | CastError::DateOutOfRange
-                            | CastError::TimestampOutOfRange
-                            | CastError::TimeZoneDisplacementOutOfRange
-                            | CastError::IntervalFieldValueOutOfRange
-                    )
-                }
-            };
-            quotes_text.then(|| format!("{error}: \"{text}\""))
-        }
+        IntervalError::OutOfRange | IntervalError::DivisionByZero => error.to_string(),
     }
+}
+
+/// PostgreSQL's words for `error`, what an `extract` of the unit written
+/// `unit` raises.
+pub(crate) fn extract(error: &ExtractError, unit: &str) -> Option<String> {
+    // PostgreSQL folds the case of the unit under the locale and cuts it to
+    // an identifier's 63 bytes.
+    if let ExtractError::UnsupportedField { input_type, .. } = error
+        && unit.is_ascii()
+        && unit.len() < 64
+    {
+        let unit = unit.to_ascii_lowercase();
+        return Some(format!("unit \"{unit}\" not supported for type {input_type}"));
+    }
+    None
+}
+
+/// PostgreSQL's words for a result past the range of the integer type `ty`.
+pub(crate) fn out_of_range(ty: ScalarType) -> Option<String> {
+    let ScalarType::Integer(integer) = ty else { return None };
+    Some(CastError::OutOfRange(integer.into()).to_string())
 }
