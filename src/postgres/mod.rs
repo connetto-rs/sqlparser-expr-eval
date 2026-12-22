@@ -157,10 +157,10 @@ impl<C: Context> EvalDialect<C> for PostgreSqlDialect {
         }
         known.then(|| {
             let null = left.may_be_null() || right.may_be_null();
-            Evaluation::new(
+            Evaluation::reading(
                 Type::Builtin(BuiltinType::Text),
                 null,
-                left.raises() | right.raises(),
+                left.errors() | right.errors(),
                 Values::Listed(out),
             )
         })
@@ -227,7 +227,7 @@ impl<C: Context> EvalDialect<C> for PostgreSqlDialect {
         context: &C,
     ) -> Option<Evaluation<C::Type>> {
         calls::value_function(name, arguments, context).or_else(|| {
-            let raises = arguments.iter().map(Evaluation::raises).collect();
+            let raises = arguments.iter().map(Evaluation::errors).collect();
             calls::name_recognised(name, arguments, raises, context)
         })
     }

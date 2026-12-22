@@ -76,7 +76,7 @@ pub fn implied<C: Context>(
         let (expression, negated) = unwrapped(expression);
         let (evaluation, outcomes) = if negated {
             (
-                Evaluation::condition(evaluation.outcomes().negated(), evaluation.raises()),
+                Evaluation::deciding(evaluation.outcomes().negated(), evaluation.errors()),
                 outcomes.negated(),
             )
         } else {
@@ -2107,7 +2107,7 @@ fn reinterpreted_as<C: Context>(
         return None;
     }
     let null = source.may_be_null() || fold.null;
-    Some(Evaluation::new(target.cloned(), null, source.raises(), Values::Listed(fold.values)))
+    Some(Evaluation::reading(target.cloned(), null, source.errors(), Values::Listed(fold.values)))
 }
 
 /// Whether the categories can compare as values.

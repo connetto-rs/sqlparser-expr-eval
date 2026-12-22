@@ -11,10 +11,8 @@ use crate::{
     Raises,
     context::Context,
     domain::{Evaluation, Unlisted, Values},
-    forward::fold::{
-        datetime_common, datetime_widened, datetime_widens, literal_input_type, reinterpret_unknown,
-    },
-    raises::Parsing,
+    forward::fold::{datetime_common, datetime_widened, datetime_widens, reinterpret_unknown},
+    raises::{Errors, Parsing},
     scalar::{Collation, ScalarType, TextRules, Type, ValueOrder},
     support,
 };
@@ -68,7 +66,7 @@ pub(super) fn folds_by_name(name: &str) -> bool {
 pub(super) fn name_recognised<C: Context>(
     name: &str,
     argument_evaluations: &[Evaluation<C::Type>],
-    raises: Raises,
+    raises: Errors,
     context: &C,
 ) -> Option<Evaluation<C::Type>> {
     if !folds_by_name(name) {
@@ -83,8 +81,7 @@ pub(super) fn name_recognised<C: Context>(
         let compared = super::comparison::comparison(left.clone(), equals, right.clone(), context);
         if compared.parsing.refused {
             return Some(
-                Evaluation::raising(first.ty().cloned(), compared.raises.sqlstate())
-                    .with_parsing(compared.parsing),
+                Evaluation::impossible(first.ty().cloned()).with_parsing(compared.parsing),
             );
         }
         parsing.unmodelled = compared.parsing.unmodelled;
@@ -109,39 +106,32 @@ pub(super) fn name_recognised<C: Context>(
     // its input function cannot read refuses the whole call while
     // PostgreSQL parses it.
     let coerced: Vec<Evaluation<C::Type>>;
-    let arguments = if argument_evaluations
-        .iter()
-        .any(|argument| converts(argument, ty.as_ref(), context))
-    {
-        let compared = operands.as_ref().map(|(_, right)| right);
-        coerced = argument_evaluations
-            .iter()
-            .enumerate()
-            .map(|(position, argument)| {
-                let target = compared.filter(|_| position == 1).or(ty.as_ref());
-                coerce(argument, target, context)
-            })
-            .collect();
-        let unreadable = argument_evaluations
-            .iter()
-            .zip(&coerced)
-            .find(|(argument, coerced)| {
-                argument.scalar(context) == ScalarType::UnknownLiteral && coerced.always_raises()
-            })
-            .map(|(argument, coerced)| {
-                let input = ty.as_ref().map(|ty| literal_input_type(ty, context));
-                let message = crate::refusal::literal_input(argument, input.as_deref(), context);
-                Parsing::refusing(coerced.raises(), message)
-            });
-        if let Some(unreadable) = unreadable {
-            return Some(
-                Evaluation::raising(ty, unreadable.raises.sqlstate()).with_parsing(unreadable),
-            );
-        }
-        coerced.as_slice()
-    } else {
-        argument_evaluations
-    };
+    let arguments =
+        if argument_evaluations.iter().any(|argument| converts(argument, ty.as_ref(), context)) {
+            let compared = operands.as_ref().map(|(_, right)| right);
+            coerced = argument_evaluations
+                .iter()
+                .enumerate()
+                .map(|(position, argument)| {
+                    let target = compared.filter(|_| position == 1).or(ty.as_ref());
+                    coerce(argument, target, context)
+                })
+                .collect();
+            let unreadable = argument_evaluations
+                .iter()
+                .zip(&coerced)
+                .find(|(argument, coerced)| {
+                    argument.scalar(context) == ScalarType::UnknownLiteral
+                        && coerced.always_raises()
+                })
+                .map(|(_, coerced)| Parsing::refusing(coerced.errors()));
+            if let Some(unreadable) = unreadable {
+                return Some(Evaluation::impossible(ty).with_parsing(unreadable));
+            }
+            coerced.as_slice()
+        } else {
+            argument_evaluations
+        };
     // `NULLIF` compares its arguments through `=`, which PostgreSQL has
     // between no `text` and `varchar` arrays, though the two join.
     let text_arrays = name == "nullif"
@@ -156,7 +146,7 @@ pub(super) fn name_recognised<C: Context>(
         raises
             | Raises::Any.when(unsure || text_arrays)
             | Raises::Only(pg::INDETERMINATE_COLLATION).when(unordered),
-        |raises, argument| raises | argument.raises(),
+        |raises, argument| raises | argument.errors(),
     );
     let collation = Evaluation::derived_collation(arguments, context);
     match name {
@@ -241,9 +231,9 @@ pub(super) fn value_function<C: Context>(
         }
     };
     let _ = context;
-    let raises = arguments.iter().map(Evaluation::raises).collect();
+    let raises: Errors = arguments.iter().map(Evaluation::errors).collect();
     Some(
-        Evaluation::new(
+        Evaluation::reading(
             Type::Builtin(ty),
             null,
             raises,
@@ -392,10 +382,10 @@ fn coerce<C: Context>(
         ScalarType::UnknownLiteral => reinterpret_unknown(argument.clone(), ty, context),
         // An integer always fits a `float`, a `numeric` may lie past its range.
         from @ (ScalarType::Integer(_) | ScalarType::Numeric) if target == ScalarType::Float => {
-            Evaluation::new(
+            Evaluation::reading(
                 ty.cloned(),
                 argument.may_be_null(),
-                argument.raises()
+                argument.errors()
                     | Raises::Only(pg::NUMERIC_VALUE_OUT_OF_RANGE)
                         .when(from == ScalarType::Numeric),
                 Values::Unlisted(Unlisted::any()),
@@ -550,12 +540,12 @@ pub(crate) fn common_type<C: Context>(
 fn coalesce<Handle: Clone + Ord + core::fmt::Debug>(
     argument_evaluations: &[Evaluation<Handle>],
     ty: Option<Type<Handle>>,
-    raises: Raises,
+    raises: Errors,
 ) -> Evaluation<Handle> {
     let Some(first) =
         argument_evaluations.iter().position(|evaluation| !evaluation.is_always_null())
     else {
-        return Evaluation::null(ty).with_raises(raises);
+        return Evaluation::null(ty).with_errors(raises);
     };
     let evaluation = if let Some(datum) = argument_evaluations[first].constant() {
         Evaluation::known(datum.clone(), ty)
@@ -567,10 +557,10 @@ fn coalesce<Handle: Clone + Ord + core::fmt::Debug>(
             .map_or(argument_evaluations.len(), |last| first + last + 1);
         let reached = &argument_evaluations[first..reached];
         let null = reached.iter().all(Evaluation::may_be_null);
-        Evaluation::new(ty, null, raises, values_hull(reached.iter()))
+        Evaluation::new(ty, null, Raises::Never, values_hull(reached.iter()))
             .with_numeric_scale(numeric_scale_hull(reached.iter()))
     };
-    evaluation.with_raises(raises)
+    evaluation.with_errors(raises)
 }
 
 /// `NULLIF`: `NULL` when both constant arguments agree, the left value
@@ -578,7 +568,7 @@ fn coalesce<Handle: Clone + Ord + core::fmt::Debug>(
 fn nullif<C: Context>(
     argument_evaluations: &[Evaluation<C::Type>],
     ty: Option<Type<C::Type>>,
-    raises: Raises,
+    raises: Errors,
     context: &C,
 ) -> Option<Evaluation<C::Type>> {
     let [left, right] = argument_evaluations else {
@@ -589,10 +579,10 @@ fn nullif<C: Context>(
         (Some(left_value), Some(_)) => Evaluation::known(left_value.clone(), ty),
         _ => {
             let null = left.may_be_null() || support::values_share(left, right, context);
-            Evaluation::new(ty, null, raises, left.values().clone())
+            Evaluation::new(ty, null, Raises::Never, left.values().clone())
         }
     };
-    Some(evaluation.with_raises(raises).with_numeric_scale(left.numeric_scale_range().clone()))
+    Some(evaluation.with_errors(raises).with_numeric_scale(left.numeric_scale_range().clone()))
 }
 
 /// `GREATEST` and `LEAST`: the extremum of the constant arguments when all
@@ -601,13 +591,13 @@ pub(crate) fn extremum<C: Context>(
     least: bool,
     argument_evaluations: &[Evaluation<C::Type>],
     ty: Option<Type<C::Type>>,
-    raises: Raises,
+    raises: Errors,
     context: &C,
 ) -> Evaluation<C::Type> {
     let non_null: Vec<&Evaluation<C::Type>> =
         argument_evaluations.iter().filter(|evaluation| !evaluation.is_always_null()).collect();
     if non_null.is_empty() {
-        return Evaluation::null(ty).with_raises(raises);
+        return Evaluation::null(ty).with_errors(raises);
     }
     let collation = Evaluation::derived_collation(non_null.iter().copied(), context)
         .rules
@@ -640,7 +630,7 @@ pub(crate) fn extremum<C: Context>(
             .with_values(values)
             .with_numeric_scale(numeric_scale_hull(non_null.iter().copied()))
     };
-    evaluation.with_raises(raises)
+    evaluation.with_errors(raises)
 }
 
 /// The display scales of the evaluations' non-null values.
@@ -683,6 +673,7 @@ mod tests {
     use crate::{
         Raises,
         domain::{Evaluation, Unlisted, Values},
+        raises::Errors,
         scalar::{TextRules, Type},
         test_context::ColumnContext,
     };
@@ -728,7 +719,8 @@ mod tests {
     #[test]
     fn coalesce_without_arguments_resolves_nothing() {
         assert!(
-            super::name_recognised("coalesce", &[], Raises::Never, &ColumnContext::new()).is_none()
+            super::name_recognised("coalesce", &[], Errors::default(), &ColumnContext::new())
+                .is_none()
         );
     }
 
@@ -738,7 +730,7 @@ mod tests {
         let evaluation = super::name_recognised(
             "coalesce",
             &[Evaluation::null(Some(Type::Builtin(BuiltinType::Integer))), int(5)],
-            Raises::Never,
+            Errors::default(),
             &ColumnContext::new(),
         )
         .expect("the call resolves");
@@ -752,7 +744,7 @@ mod tests {
         let evaluation = super::name_recognised(
             "coalesce",
             &[null.clone(), null],
-            Raises::Never,
+            Errors::default(),
             &ColumnContext::new(),
         )
         .expect("the call resolves");
@@ -765,7 +757,7 @@ mod tests {
         let evaluation = super::name_recognised(
             "coalesce",
             &[column(Some(Type::Builtin(BuiltinType::Integer))), int(5)],
-            Raises::Never,
+            Errors::default(),
             &ColumnContext::new(),
         )
         .expect("the call resolves");
@@ -780,7 +772,7 @@ mod tests {
         let evaluation = super::name_recognised(
             "coalesce",
             &[column(ty.clone()), column(ty)],
-            Raises::Never,
+            Errors::default(),
             &ColumnContext::new(),
         )
         .expect("the call resolves");
@@ -793,7 +785,7 @@ mod tests {
         let evaluation = super::name_recognised(
             "coalesce",
             &[date(), timestamp()],
-            Raises::Never,
+            Errors::default(),
             &ColumnContext::new(),
         )
         .expect("the call resolves");
@@ -812,7 +804,7 @@ mod tests {
         let call = super::name_recognised(
             "coalesce",
             &[literal("t"), literal("f")],
-            Raises::Never,
+            Errors::default(),
             &ColumnContext::new(),
         )
         .expect("resolves");
@@ -827,7 +819,7 @@ mod tests {
             super::name_recognised(
                 "concat",
                 &[text("a"), int(1)],
-                Raises::Never,
+                Errors::default(),
                 &ColumnContext::new()
             )
             .is_none()
@@ -840,7 +832,7 @@ mod tests {
             super::name_recognised(
                 "concat",
                 &[literal, int(1)],
-                Raises::Never,
+                Errors::default(),
                 &ColumnContext::new()
             )
             .is_none()
@@ -861,9 +853,13 @@ mod tests {
         ] {
             for arguments in [[text_null.clone(), int(5)], [date(), int(5)], [flag.clone(), int(1)]]
             {
-                let call =
-                    super::name_recognised(name, &arguments, Raises::Never, &ColumnContext::new())
-                        .expect("resolves");
+                let call = super::name_recognised(
+                    name,
+                    &arguments,
+                    Errors::default(),
+                    &ColumnContext::new(),
+                )
+                .expect("resolves");
                 assert!(call.always_raises(), "{name}");
                 assert_eq!(call.raises(), Raises::Only(sqlstate), "{name}");
             }
@@ -876,7 +872,7 @@ mod tests {
         for name in ["coalesce", "nullif", "greatest", "least"] {
             let arguments = [column(Some(Type::Builtin(BuiltinType::Uuid))), int(5)];
             let call =
-                super::name_recognised(name, &arguments, Raises::Never, &ColumnContext::new())
+                super::name_recognised(name, &arguments, Errors::default(), &ColumnContext::new())
                     .expect("resolves");
             assert!(call.may_raise(), "{name}");
             assert!(!call.always_raises(), "{name}");
@@ -890,7 +886,7 @@ mod tests {
         let call = super::name_recognised(
             "coalesce",
             &[null_int, column(Some(Type::Builtin(BuiltinType::DoublePrecision)))],
-            Raises::Never,
+            Errors::default(),
             &ColumnContext::new(),
         )
         .expect("resolves");
@@ -899,7 +895,7 @@ mod tests {
         let call = super::name_recognised(
             "greatest",
             &[int(5), column(Some(Type::Builtin(BuiltinType::DoublePrecision)))],
-            Raises::Never,
+            Errors::default(),
             &ColumnContext::new(),
         )
         .expect("resolves");
@@ -909,7 +905,7 @@ mod tests {
         let call = super::name_recognised(
             "least",
             &[num("1.5"), column(Some(Type::Builtin(BuiltinType::DoublePrecision)))],
-            Raises::Never,
+            Errors::default(),
             &ColumnContext::new(),
         )
         .expect("resolves");
@@ -922,9 +918,13 @@ mod tests {
         let small =
             Evaluation::known(PgValue::Integer(1), Some(Type::Builtin(BuiltinType::Smallint)));
         let big = Evaluation::known(PgValue::Integer(2), Some(Type::Builtin(BuiltinType::Bigint)));
-        let call =
-            super::name_recognised("greatest", &[small, big], Raises::Never, &ColumnContext::new())
-                .expect("resolves");
+        let call = super::name_recognised(
+            "greatest",
+            &[small, big],
+            Errors::default(),
+            &ColumnContext::new(),
+        )
+        .expect("resolves");
         assert_eq!(call.ty().cloned(), Some(Type::Builtin(BuiltinType::Bigint)));
         assert_eq!(call.constant(), Some(&PgValue::Integer(2)));
     }
@@ -937,7 +937,7 @@ mod tests {
         let call = super::name_recognised(
             "greatest",
             &[default, bytewise],
-            Raises::Never,
+            Errors::default(),
             &ColumnContext::new(),
         )
         .expect("resolves");
@@ -952,7 +952,7 @@ mod tests {
         let evaluation = super::name_recognised(
             "coalesce",
             &[num("1.5"), int(5)],
-            Raises::Never,
+            Errors::default(),
             &ColumnContext::new(),
         )
         .expect("the call resolves");
@@ -968,7 +968,7 @@ mod tests {
             let late = super::name_recognised(
                 name,
                 &[date_on(294_277), timestamp()],
-                Raises::Never,
+                Errors::default(),
                 &ColumnContext::new(),
             )
             .expect("the call resolves");
@@ -976,7 +976,7 @@ mod tests {
             let column = super::name_recognised(
                 name,
                 &[column(Some(Type::Builtin(BuiltinType::Date))), timestamp()],
-                Raises::Never,
+                Errors::default(),
                 &ColumnContext::new(),
             )
             .expect("the call resolves");
@@ -984,7 +984,7 @@ mod tests {
             let early = super::name_recognised(
                 name,
                 &[date(), timestamp()],
-                Raises::Never,
+                Errors::default(),
                 &ColumnContext::new(),
             )
             .expect("the call resolves");
@@ -999,7 +999,7 @@ mod tests {
         let evaluation = super::name_recognised(
             "nullif",
             &[date(), timestamp()],
-            Raises::Never,
+            Errors::default(),
             &ColumnContext::new(),
         )
         .expect("the call resolves");
@@ -1012,7 +1012,7 @@ mod tests {
         let evaluation = super::name_recognised(
             "nullif",
             &[int(5), int(6)],
-            Raises::Never,
+            Errors::default(),
             &ColumnContext::new(),
         )
         .expect("the call resolves");
@@ -1026,7 +1026,7 @@ mod tests {
             super::name_recognised(
                 "nullif",
                 &[int(1), int(2), int(3)],
-                Raises::Never,
+                Errors::default(),
                 &ColumnContext::new()
             )
             .is_none()
@@ -1039,7 +1039,7 @@ mod tests {
         let evaluation = super::name_recognised(
             "nullif",
             &[column(Some(Type::Builtin(BuiltinType::Integer))), int(6)],
-            Raises::Never,
+            Errors::default(),
             &ColumnContext::new(),
         )
         .expect("the call resolves");
@@ -1052,11 +1052,12 @@ mod tests {
     fn greatest_and_least_of_constants() {
         let args = [int(3), int(5), int(1)];
         let greatest =
-            super::name_recognised("greatest", &args, Raises::Never, &ColumnContext::new())
+            super::name_recognised("greatest", &args, Errors::default(), &ColumnContext::new())
                 .expect("the call resolves");
         assert_eq!(greatest.constant(), Some(&PgValue::Integer(5)));
-        let least = super::name_recognised("least", &args, Raises::Never, &ColumnContext::new())
-            .expect("the call resolves");
+        let least =
+            super::name_recognised("least", &args, Errors::default(), &ColumnContext::new())
+                .expect("the call resolves");
         assert_eq!(least.constant(), Some(&PgValue::Integer(1)));
     }
 
@@ -1065,7 +1066,7 @@ mod tests {
     fn greatest_of_default_text_leaves_the_values() {
         let args = [text("a"), text("b")];
         let evaluation =
-            super::name_recognised("greatest", &args, Raises::Never, &ColumnContext::new())
+            super::name_recognised("greatest", &args, Errors::default(), &ColumnContext::new())
                 .expect("the call resolves");
         assert!(!evaluation.may_be_null());
         assert!(evaluation.may_be(&PgValue::Text("a".to_string())));
@@ -1080,7 +1081,7 @@ mod tests {
             Evaluation::null(Some(Type::Builtin(BuiltinType::Integer))),
         ];
         let evaluation =
-            super::name_recognised("greatest", &args, Raises::Never, &ColumnContext::new())
+            super::name_recognised("greatest", &args, Errors::default(), &ColumnContext::new())
                 .expect("the call resolves");
         assert!(evaluation.is_always_null());
     }
@@ -1112,7 +1113,7 @@ mod tests {
             let call = super::name_recognised(
                 name,
                 &[literal("a"), int(5)],
-                Raises::Never,
+                Errors::default(),
                 &ColumnContext::new(),
             )
             .expect("the call resolves");
@@ -1121,7 +1122,7 @@ mod tests {
         let late = super::name_recognised(
             "coalesce",
             &[Evaluation::null(None), literal("a"), int(5)],
-            Raises::Never,
+            Errors::default(),
             &ColumnContext::new(),
         )
         .expect("the call resolves");
@@ -1136,7 +1137,7 @@ mod tests {
         let equal = super::name_recognised(
             "nullif",
             &[literal("5"), int(5)],
-            Raises::Never,
+            Errors::default(),
             &ColumnContext::new(),
         )
         .expect("the call resolves");
@@ -1144,7 +1145,7 @@ mod tests {
         let swapped = super::name_recognised(
             "nullif",
             &[int(5), literal("5")],
-            Raises::Never,
+            Errors::default(),
             &ColumnContext::new(),
         )
         .expect("the call resolves");
@@ -1152,7 +1153,7 @@ mod tests {
         let unequal = super::name_recognised(
             "nullif",
             &[literal("5"), int(6)],
-            Raises::Never,
+            Errors::default(),
             &ColumnContext::new(),
         )
         .expect("the call resolves");
@@ -1160,7 +1161,7 @@ mod tests {
         let first = super::name_recognised(
             "coalesce",
             &[literal("5"), num("6.5")],
-            Raises::Never,
+            Errors::default(),
             &ColumnContext::new(),
         )
         .expect("the call resolves");
@@ -1169,7 +1170,7 @@ mod tests {
         let greatest = super::name_recognised(
             "greatest",
             &[literal("3"), int(5)],
-            Raises::Never,
+            Errors::default(),
             &ColumnContext::new(),
         )
         .expect("the call resolves");
@@ -1190,7 +1191,7 @@ mod tests {
         let call = super::name_recognised(
             "coalesce",
             &[never_null, int(5)],
-            Raises::Never,
+            Errors::default(),
             &ColumnContext::new(),
         )
         .expect("the call resolves");
@@ -1199,7 +1200,7 @@ mod tests {
         let nullable = super::name_recognised(
             "coalesce",
             &[column(int4), int(5)],
-            Raises::Never,
+            Errors::default(),
             &ColumnContext::new(),
         )
         .expect("the call resolves");

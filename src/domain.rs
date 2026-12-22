@@ -9,7 +9,7 @@ use sql_values::postgres::{
 
 use super::{
     Context, Raises, ScalarType, TextRules, Type,
-    raises::Parsing,
+    raises::{Errors, Parsing},
     scalar::{CollationMismatch, Derived},
 };
 
@@ -496,7 +496,7 @@ pub struct Evaluation<Handle = Infallible> {
     ty: Option<Type<Handle>>,
     collation: TextRules,
     null: bool,
-    raises: Raises,
+    errors: Errors,
     values: Values,
     numeric_scale: Interval<u32>,
     parsing: Parsing,
@@ -511,6 +511,17 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
         raises: Raises,
         values: Values,
     ) -> Self {
+        Self::reading(ty, null, raises, values)
+    }
+
+    /// [`Self::new`] of errors that may carry their message.
+    #[must_use]
+    pub(crate) fn reading(
+        ty: impl Into<Option<Type<Handle>>>,
+        null: bool,
+        errors: impl Into<Errors>,
+        values: Values,
+    ) -> Self {
         let ty = ty.into();
         let collation = if ty == Some(Type::Builtin(BuiltinType::Name)) {
             TextRules::C
@@ -521,7 +532,7 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
             ty,
             collation,
             null,
-            raises,
+            errors: errors.into(),
             values,
             numeric_scale: Interval::unbounded(),
             parsing: Parsing::default(),
@@ -558,6 +569,12 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
         Self::new(ty, false, Raises::of(sqlstate), Values::none())
     }
 
+    /// Always raises one of `errors`.
+    #[must_use]
+    pub(crate) fn failing(ty: impl Into<Option<Type<Handle>>>, errors: impl Into<Errors>) -> Self {
+        Self::reading(ty, false, errors, Values::none())
+    }
+
     /// Refused with `sqlstate` while PostgreSQL parses the expression,
     /// whatever decides it, with `message` where it is known.
     #[must_use]
@@ -566,8 +583,7 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
         sqlstate: sqlstate::SqlState,
         message: Option<String>,
     ) -> Self {
-        let raises = Raises::Only(sqlstate);
-        Self::raising(ty, Some(sqlstate)).with_parsing(Parsing::refusing(raises, message))
+        Self::impossible(ty).with_parsing(Parsing::refusing(Errors::new(sqlstate, message)))
     }
 
     /// No outcome at all, what an expression evaluates to over no row.
@@ -579,6 +595,12 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
     /// A condition taking `outcomes`, raising what `raises` names.
     #[must_use]
     pub fn condition(outcomes: Outcomes, raises: Raises) -> Self {
+        Self::deciding(outcomes, raises)
+    }
+
+    /// [`Self::condition`] of errors that may carry their message.
+    #[must_use]
+    pub(crate) fn deciding(outcomes: Outcomes, errors: impl Into<Errors>) -> Self {
         let mut values = BTreeSet::new();
         if outcomes.truth {
             values.insert(PgValue::Boolean(true));
@@ -586,10 +608,10 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
         if outcomes.falsity {
             values.insert(PgValue::Boolean(false));
         }
-        Self::new(
+        Self::reading(
             Type::Builtin(BuiltinType::Boolean),
             outcomes.null,
-            raises,
+            errors,
             Values::Listed(values),
         )
     }
@@ -720,14 +742,28 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
     /// Whether it may raise an error.
     #[must_use]
     pub fn may_raise(&self) -> bool {
-        self.raises.may_raise()
+        self.errors.may_raise()
     }
 
     /// The errors it may raise. Where it always raises, a single SQLSTATE
     /// is the one PostgreSQL reports on every row.
     #[must_use]
     pub fn raises(&self) -> Raises {
-        self.raises
+        self.errors.raises()
+    }
+
+    /// The primary message PostgreSQL 18 reports every error of
+    /// [`Self::raises`] with, as PostgreSQL words it, and `None` where no
+    /// single message is known. Where it always raises, this is the message
+    /// of the error every row raises.
+    #[must_use]
+    pub fn raises_message(&self) -> Option<&str> {
+        self.errors.message()
+    }
+
+    /// [`Self::raises`] with the message the errors share.
+    pub(crate) fn errors(&self) -> Errors {
+        self.errors.clone()
     }
 
     /// Whether every evaluation that does not raise is `NULL`.
@@ -767,7 +803,7 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
     pub fn is_uninformative(&self) -> bool {
         self.ty.is_none()
             && self.null
-            && self.raises == Raises::Any
+            && self.raises() == Raises::Any
             && matches!(self.values, Values::Unlisted(_))
     }
 
@@ -885,8 +921,14 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
 
     /// The same values raising what `raises` names.
     #[must_use]
-    pub fn with_raises(mut self, raises: Raises) -> Self {
-        self.raises = raises;
+    pub fn with_raises(self, raises: Raises) -> Self {
+        self.with_errors(raises)
+    }
+
+    /// The same values raising `errors`.
+    #[must_use]
+    pub(crate) fn with_errors(mut self, errors: impl Into<Errors>) -> Self {
+        self.errors = errors.into();
         self
     }
 
@@ -900,8 +942,8 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
     /// `None` where it may accept it.
     #[must_use]
     pub fn parse_refusal(&self) -> Option<Raises> {
-        let Parsing { raises, refused, .. } = self.parsing;
-        (refused && raises.may_raise()).then_some(raises)
+        let raises = self.parsing.errors.raises();
+        (self.parsing.refused && raises.may_raise()).then_some(raises)
     }
 
     /// The primary message PostgreSQL 18 reports for
@@ -909,7 +951,7 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
     /// single message is known.
     #[must_use]
     pub fn parse_refusal_message(&self) -> Option<&str> {
-        self.parsing.message.as_deref()
+        self.parsing.errors.message().filter(|_| self.parsing.refused)
     }
 
     /// The same facts where PostgreSQL may raise `parsing` while it parses
@@ -934,9 +976,9 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
         if self.parsing.refused {
             self.null = false;
             self.values = Values::none();
-            self.raises = self.parsing.raises;
+            self.errors = self.parsing.errors.clone();
         } else {
-            self.raises |= self.parsing.raises;
+            self.errors |= self.parsing.errors.clone();
         }
         self
     }
@@ -964,10 +1006,10 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
     #[must_use]
     pub fn meet(&self, other: &Self) -> Self {
         let ty = if self.untyped_type() { &other.ty } else { &self.ty };
-        Self::new(
+        Self::reading(
             ty.clone(),
             self.null && other.null,
-            self.raises.meet(other.raises),
+            self.errors().meet(other.errors()),
             self.values.meet(&other.values),
         )
         .with_numeric_scale(self.numeric_scale.meet(&other.numeric_scale))
@@ -984,10 +1026,10 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
         } else {
             None
         };
-        Self::new(
+        Self::reading(
             ty,
             self.null || other.null,
-            self.raises | other.raises,
+            self.errors() | other.errors(),
             self.values.join(&other.values),
         )
         .with_numeric_scale(if !self.has_finite_numbers() {

@@ -64,6 +64,7 @@ let read = |sql: &str| {
 assert!(!read("id NOT IN (1, NULL)")?.may_be_true());
 assert!(read("note = NULL")?.is_always_null());
 assert!(read("2147483647 + 1")?.always_raises());
+assert_eq!(read("2147483647 + 1")?.raises_message(), Some("integer out of range"));
 assert_eq!(
     read("id = 'abc'")?.parse_refusal_message(),
     Some("invalid input syntax for type integer: \"abc\""),

@@ -64,7 +64,7 @@ pub(crate) fn string_converted<C: Context>(
     } else {
         // No implicit cast between strings raises.
         crate::coercion::convert(context, evaluation.clone(), target, false)
-            .with_raises(evaluation.raises())
+            .with_errors(evaluation.errors())
     })
 }
 

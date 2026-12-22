@@ -611,10 +611,10 @@ pub(crate) fn prune<C: Context>(
         // keeps its exclusions.
         Values::Unlisted(_) => evaluation.values().clone(),
     };
-    let mut pruned = Evaluation::new(
+    let mut pruned = Evaluation::reading(
         evaluation.ty().cloned(),
         evaluation.may_be_null() && outcomes.null,
-        evaluation.raises(),
+        evaluation.errors(),
         values,
     )
     .with_collation(evaluation.collation());

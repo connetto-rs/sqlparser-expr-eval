@@ -13,7 +13,7 @@ use sqlstate::pg;
 use crate::{
     Context, Raises,
     domain::{Evaluation, Unlisted, Values},
-    raises::Parsing,
+    raises::{Errors, Parsing},
     scalar::{self, ScalarType, Type},
 };
 
@@ -27,15 +27,15 @@ pub(super) fn cast<C: Context>(
     context: &C,
 ) -> Evaluation<C::Type> {
     if source.is_impossible() {
-        return Evaluation::impossible(to).with_raises(source.raises());
+        return Evaluation::impossible(to).with_errors(source.errors());
     }
     if !matches!(kind, CastKind::Cast | CastKind::DoubleColon) {
-        return Evaluation::unknown(to).with_raises(source.raises());
+        return Evaluation::unknown(to).with_errors(source.errors());
     }
     if let DataType::Array(definition) = data_type {
         // An array without a stated element type casts nothing we can fold.
         let Some(element) = scalar::array_element(definition) else {
-            return Evaluation::unknown(to).with_raises(source.raises());
+            return Evaluation::unknown(to).with_errors(source.errors());
         };
         let element_type = to.as_ref().and_then(|ty| ty.element(context));
         return cast_array(element, element_type.as_ref(), to, source, context);
@@ -49,7 +49,7 @@ pub(super) fn cast<C: Context>(
         && cast_raises(source, to.as_ref(), context);
     let refuse_missing = || {
         let message = crate::refusal::missing_cast(source.ty(), to.as_ref(), context);
-        Parsing::refusing(missing, message)
+        Parsing::refusing(Errors::new(pg::CANNOT_COERCE, message))
     };
     let mut parsing = if uncastable { refuse_missing() } else { Parsing::default() };
     if !uncastable
@@ -61,17 +61,17 @@ pub(super) fn cast<C: Context>(
     {
         parsing.unmodelled = true;
     }
-    let mut raises = source.raises();
+    let mut raises = source.errors();
     let mut null = source.may_be_null();
     let values = match source.values() {
         Values::Listed(listed) => {
             let fold = scalar::cast_datums(listed, |datum| {
                 scalar::cast(datum, source.ty(), to.as_ref(), context)
             });
-            let read = fold.raises
+            let read = fold.errors.clone()
                 | Raises::Any
                     .when(fold.undecided_raise && cast_raises(source, to.as_ref(), context));
-            raises |= read;
+            raises |= read.clone();
             null |= fold.null;
             let values = if fold.undecided {
                 unlisted_cast(source, to.as_ref(), context)
@@ -79,7 +79,7 @@ pub(super) fn cast<C: Context>(
                 Values::Listed(fold.values)
             };
             // A missing cast refuses every value of the type alike.
-            if fold.raises == missing {
+            if fold.errors.raises() == missing {
                 parsing.unmodelled = false;
                 parsing = parsing.then(refuse_missing());
             } else if source.scalar(context) == ScalarType::UnknownLiteral {
@@ -94,7 +94,7 @@ pub(super) fn cast<C: Context>(
             unlisted_cast(source, to.as_ref(), context)
         }
     };
-    let mut evaluation = Evaluation::new(to, null, raises, values);
+    let mut evaluation = Evaluation::reading(to, null, raises, values);
     if let Some(scale) = cast_scale(source, &evaluation, context) {
         evaluation = evaluation.with_numeric_scale(scale);
     }
@@ -114,10 +114,13 @@ pub(super) fn cast<C: Context>(
             );
         }
         Modifier::Numeric(typmod) => {
-            let overflows = !source.is_always_null() && numeric_typmod_raises(source, typmod);
+            // The listed values are rounded one by one.
+            let overflows = matches!(evaluation.values(), Values::Unlisted(_))
+                && !source.is_always_null()
+                && numeric_typmod_raises(source, typmod);
             let raises =
-                evaluation.raises() | Raises::Only(pg::NUMERIC_VALUE_OUT_OF_RANGE).when(overflows);
-            evaluation = round_numeric(evaluation, typmod).with_raises(raises);
+                evaluation.errors() | Raises::Only(pg::NUMERIC_VALUE_OUT_OF_RANGE).when(overflows);
+            evaluation = round_numeric(evaluation, typmod).with_errors(raises);
         }
         Modifier::None => {
             // A modifier on an unmodelled type may refuse a value of the type
@@ -127,7 +130,7 @@ pub(super) fn cast<C: Context>(
                 && states_modifier(data_type)
                 && !source.is_always_null()
             {
-                evaluation = evaluation.with_raises(Raises::Any);
+                evaluation = evaluation.with_errors(Raises::Any);
             }
         }
     }
@@ -164,28 +167,24 @@ fn cast_scale<C: Context>(
 fn literal_parsing<C: Context>(
     source: &Evaluation<C::Type>,
     to: Option<&Type<C::Type>>,
-    read: Raises,
+    read: Errors,
     refused: bool,
     context: &C,
 ) -> Parsing {
     // PostgreSQL reads the literal without the modifier and checks it as the
     // cast runs.
     let unmodified = Type::Builtin(BuiltinType::Numeric(None));
-    let (raises, refused, input) = match (to.and_then(Type::builtin), source.values()) {
+    let (errors, refused) = match (to.and_then(Type::builtin), source.values()) {
         (Some(BuiltinType::Numeric(Some(_))), Values::Listed(listed)) => {
             let input = scalar::cast_datums(listed, |datum| {
                 scalar::cast(datum, source.ty(), Some(&unmodified), context)
             });
             let refused = !input.null && !input.undecided && input.values.is_empty();
-            (input.raises, refused, Some(&unmodified))
+            (input.errors, refused)
         }
-        _ => (read, refused, to),
+        _ => (read, refused),
     };
-    if refused && raises.may_raise() {
-        Parsing::refusing(raises, crate::refusal::literal_input(source, input, context))
-    } else {
-        Parsing::may(raises)
-    }
+    Parsing { refused: refused && errors.may_raise(), ..Parsing::may(errors) }
 }
 
 /// The values a cast of `source` to `to` takes when they are not listed. A
@@ -236,7 +235,7 @@ fn cast_array<C: Context>(
         ElementTarget::Cast(target) => Some(target),
     };
     if source.is_always_null() {
-        return Evaluation::null(array).with_raises(source.raises());
+        return Evaluation::null(array).with_errors(source.errors());
     }
     // A type the evaluator does not model may have no cast to the array.
     let unmodelled = source.scalar(context).is_unmodelled() && !source.is_untyped();
@@ -253,7 +252,7 @@ fn cast_array<C: Context>(
         });
     };
     let fold = scalar::cast_datums(listed, |datum| scalar::array_cast(datum, target));
-    let read = fold.raises | Raises::Any.when(unmodelled || fold.undecided_raise);
+    let read = fold.errors | Raises::Any.when(unmodelled || fold.undecided_raise);
     let values = if fold.undecided {
         Values::Unlisted(Unlisted::any())
     } else {
@@ -262,12 +261,11 @@ fn cast_array<C: Context>(
     let null = source.may_be_null() || fold.null;
     let untyped = source.scalar(context) == ScalarType::UnknownLiteral;
     let parsing = if untyped && !null && values.is_empty() && read.may_raise() {
-        let message = crate::refusal::literal_input(source, array.as_ref(), context);
-        Parsing::refusing(read, message)
+        Parsing::refusing(read.clone())
     } else {
-        Parsing { unmodelled, ..Parsing::may(read.when(untyped)) }
+        Parsing { unmodelled, ..Parsing::may(read.clone().when(untyped)) }
     };
-    Evaluation::new(array, null, source.raises() | read, values).with_parsing(parsing)
+    Evaluation::reading(array, null, source.errors() | read, values).with_parsing(parsing)
 }
 
 /// How an array's element type reads as a cast target.
@@ -401,10 +399,14 @@ fn states_modifier(data_type: &DataType) -> bool {
 
 /// The value cast to `numeric` under `typmod`, `Err` with what the cast
 /// raises.
-fn apply_typmod(value: &PgNumeric, typmod: NumericTypmod) -> Result<PgNumeric, Raises> {
+fn apply_typmod(value: &PgNumeric, typmod: NumericTypmod) -> Result<PgNumeric, Errors> {
     match cast_value(CastValue::Numeric(value.clone()), BuiltinType::Numeric(Some(typmod))) {
         Ok(Some(CastValue::Numeric(rounded))) => Ok(rounded),
-        result => Err(Raises::of(result.err().and_then(|error| error.sqlstate()))),
+        result => {
+            let worded =
+                result.err().and_then(|error| Some(Errors::worded(error.sqlstate()?, error)));
+            Err(worded.unwrap_or(Raises::Any.into()))
+        }
     }
 }
 
@@ -542,11 +544,11 @@ fn truncate_text<Handle: Clone + Ord + Debug>(
     evaluation: &Evaluation<Handle>,
     limit: usize,
 ) -> Evaluation<Handle> {
-    let (null, raises, ty) = (evaluation.may_be_null(), evaluation.raises(), evaluation.ty());
+    let (null, raises, ty) = (evaluation.may_be_null(), evaluation.errors(), evaluation.ty());
     match evaluation.values() {
         Values::Listed(listed) => {
             let kept: BTreeSet<PgValue> = listed.iter().map(|value| clip(value, limit)).collect();
-            Evaluation::new(ty.cloned(), null, raises, Values::Listed(kept))
+            Evaluation::reading(ty.cloned(), null, raises, Values::Listed(kept))
         }
         Values::Unlisted(unlisted) => {
             let cap = u64::try_from(limit).unwrap_or(u64::MAX);
@@ -561,7 +563,7 @@ fn truncate_text<Handle: Clone + Ord + Debug>(
             };
             let mut narrowed = unlisted.clone();
             narrowed.length.high = high;
-            Evaluation::new(ty.cloned(), null, raises, Values::Unlisted(narrowed))
+            Evaluation::reading(ty.cloned(), null, raises, Values::Unlisted(narrowed))
         }
     }
 }
@@ -594,11 +596,11 @@ fn round_numeric<Handle: Clone + Ord + Debug>(
         return evaluation;
     };
     let mut kept = BTreeSet::new();
-    let mut raises = evaluation.raises();
+    let mut raises = evaluation.errors();
     for value in values {
         let rounded = match value {
             PgValue::Numeric(numeric) => apply_typmod(numeric, typmod),
-            _ => Err(Raises::Any),
+            _ => Err(Raises::Any.into()),
         };
         match rounded {
             Ok(rounded) => {
@@ -607,7 +609,7 @@ fn round_numeric<Handle: Clone + Ord + Debug>(
             Err(refused) => raises |= refused,
         }
     }
-    evaluation.with_values(Values::Listed(kept)).with_raises(raises)
+    evaluation.with_values(Values::Listed(kept)).with_errors(raises)
 }
 
 #[cfg(test)]

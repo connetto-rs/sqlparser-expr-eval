@@ -156,7 +156,7 @@ pub trait EvalDialect<C: Context>: ContextFreeDialect {
         right: Evaluation<C::Type>,
         context: &C,
     ) -> Comparison {
-        let raises = left.raises() | right.raises();
+        let raises = left.errors() | right.errors();
         standard_comparison(&left, op, &right, raises, context)
     }
 
@@ -268,7 +268,7 @@ pub trait EvalDialect<C: Context>: ContextFreeDialect {
             // A typed `NULL` may name a cast that does not exist.
             let typed = !source.is_untyped();
             let refused = typed && to.as_ref() != source.ty();
-            return Evaluation::null(to).with_raises(source.raises() | Raises::Any.when(refused));
+            return Evaluation::null(to).with_errors(source.errors() | Raises::Any.when(refused));
         }
         // A `numeric(p, s)` typmod, a narrower `float` or a `varchar(0)` may
         // refuse the value.
@@ -287,8 +287,8 @@ pub trait EvalDialect<C: Context>: ContextFreeDialect {
                     }))
                     | DataType::CharVarying(Some(CharacterLength::IntegerLength { length: 0, .. }))
             );
-        let raises = source.raises() | Raises::Any.when(to.as_ref() != source.ty() || bounded);
-        source.with_type(to).with_values(Values::Unlisted(Unlisted::any())).with_raises(raises)
+        let raises = source.errors() | Raises::Any.when(to.as_ref() != source.ty() || bounded);
+        source.with_type(to).with_values(Values::Unlisted(Unlisted::any())).with_errors(raises)
     }
 
     /// The result of a call the dialect recognises by name before the context
@@ -510,7 +510,7 @@ impl<C: Context> EvalDialect<C> for sqlparser::dialect::SQLiteDialect {
         }
         let null = subject.may_be_null() || pattern.may_be_null();
         let outcomes = Outcomes { truth: true, falsity: true, null };
-        Some(Evaluation::condition(outcomes, subject.raises() | pattern.raises()))
+        Some(Evaluation::deciding(outcomes, subject.errors() | pattern.errors()))
     }
 
     /// The one-argument `date`, `time` and `datetime` answer text of fixed
@@ -540,7 +540,7 @@ impl<C: Context> EvalDialect<C> for sqlparser::dialect::SQLiteDialect {
         }
         let length = Interval { low: Bound::Included(shortest), high: Bound::Included(longest) };
         let values = Values::Unlisted(Unlisted { length, ..Unlisted::any() });
-        Some(Evaluation::new(text, true, argument.raises(), values))
+        Some(Evaluation::reading(text, true, argument.errors(), values))
     }
 }
 
