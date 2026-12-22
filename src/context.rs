@@ -686,7 +686,9 @@ pub trait Context {
     /// candidates.
     ///
     /// Where it refuses a comparison of two rows, the first field
-    /// [`Self::row_coercions`] leaves unproved is the refused one.
+    /// [`Self::row_coercions`] leaves unproved is the refused one. Where it
+    /// refuses the lower comparison of a range, it does so whatever the upper
+    /// bound, since PostgreSQL resolves that comparison first.
     ///
     /// Only a dialect that resolves operators while it parses asks.
     ///

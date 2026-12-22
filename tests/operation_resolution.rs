@@ -843,8 +843,10 @@ fn a_catalog_refusal_names_the_operator_and_its_operand_types() {
 /// The columns `n bigint`, `b boolean`, `d date`, `ts timestamp`,
 /// `tz timestamptz` and the enum `m` of a catalog that compares through the
 /// column's type, reading an untyped literal through that type's input
-/// function, joins only inputs of one type, and reads a literal root as
-/// `numeric(3,1)`.
+/// function, joins only inputs of one type, reads a literal root as
+/// `numeric(3,1)`, resolves no range, list or `NULLIF`, refuses `- NULL`,
+/// `NULL + NULL` and a range over `n` whose lower bound is `b`, and knows `%`
+/// to divide by zero as it runs.
 struct Table;
 
 /// The enum type of `m`.
@@ -880,6 +882,39 @@ impl Context for Table {
 
     fn enum_labels(&self, handle: &u32) -> Option<&[String]> {
         (*handle == MOOD).then_some(MOODS.as_slice())
+    }
+
+    fn expression(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<sqlparser_expr_eval::Evaluation<u32>>, Self::Error> {
+        Ok(matches!(expression, Expr::BinaryOp { op: sqlparser::ast::BinaryOperator::Modulo, .. })
+            .then(|| {
+                sqlparser_expr_eval::Evaluation::raising(
+                    Type::Builtin(BuiltinType::Bigint),
+                    Some(sqlstate::pg::DIVISION_BY_ZERO),
+                )
+            }))
+    }
+
+    fn parse_refusal(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<sqlstate::SqlState>, Self::Error> {
+        let null = |operand: &Expr| matches!(operand, Expr::Value(value) if value.value == sqlparser::ast::Value::Null);
+        Ok(match expression {
+            Expr::UnaryOp { op: sqlparser::ast::UnaryOperator::Minus, expr } => {
+                null(expr).then_some(sqlstate::pg::AMBIGUOUS_FUNCTION)
+            }
+            Expr::BinaryOp { left, op: sqlparser::ast::BinaryOperator::Plus, right } => {
+                (null(left) && null(right)).then_some(sqlstate::pg::AMBIGUOUS_FUNCTION)
+            }
+            Expr::Between { low, .. } => {
+                (column_type(low) == Some(BuiltinType::Boolean))
+                    .then_some(sqlstate::pg::UNDEFINED_FUNCTION)
+            }
+            _ => None,
+        })
     }
 
     fn callees(&mut self, _: &Function) -> Result<Vec<Callee<Self::Type>>, Self::Error> {
@@ -1003,18 +1038,23 @@ fn input_conversion(expression: &Expr, target: BuiltinType) -> Coercion<u32, u32
     Coercion { target, steps }
 }
 
+/// `sql` read over [`Table`] under `dialect`.
+fn read_table(
+    dialect: &dyn sqlparser_expr_eval::EvalDialect<Table>,
+    sql: &str,
+) -> sqlparser_expr_eval::Evaluation<u32> {
+    let expression = Parser::new(&PostgreSqlDialect {})
+        .try_with_sql(sql)
+        .expect("SQL parses")
+        .parse_expr()
+        .expect("expression parses");
+    evaluate(&expression, dialect, &mut Table, &Guarantees::new()).expect("infallible")
+}
+
 /// PostgreSQL 18.7 refuses each of these over an empty table while it parses
 /// it, and runs each sibling without the refused term.
 #[test]
 fn a_catalog_reads_parse_refusals_whatever_the_rows() {
-    let read = |dialect: &dyn sqlparser_expr_eval::EvalDialect<Table>, sql: &str| {
-        let expression = Parser::new(&PostgreSqlDialect {})
-            .try_with_sql(sql)
-            .expect("SQL parses")
-            .parse_expr()
-            .expect("expression parses");
-        evaluate(&expression, dialect, &mut Table, &Guarantees::new()).expect("infallible")
-    };
     let postgres = PostgreSqlDialect {};
     let pg = |sqlstate| Some(Raises::Only(sqlstate));
     for (sql, refusal) in [
@@ -1048,7 +1088,7 @@ fn a_catalog_reads_parse_refusals_whatever_the_rows() {
         ("n = ANY(ARRAY[n])", None),
         ("n = ANY(SELECT n)", None),
     ] {
-        assert_eq!(read(&postgres, sql).parse_refusal(), refusal, "{sql}");
+        assert_eq!(read_table(&postgres, sql).parse_refusal(), refusal, "{sql}");
     }
     for (sql, message) in [
         ("COALESCE(n, TRUE) = 1", "COALESCE types bigint and boolean cannot be matched"),
@@ -1056,14 +1096,15 @@ fn a_catalog_reads_parse_refusals_whatever_the_rows() {
         ("n > 0 OR n = 'abc'", "invalid input syntax for type bigint: \"abc\""),
         ("n > 0 OR n = ANY(n)", "op ANY/ALL (array) requires array on right side"),
     ] {
-        assert_eq!(read(&postgres, sql).parse_refusal_message(), Some(message), "{sql}");
+        assert_eq!(read_table(&postgres, sql).parse_refusal_message(), Some(message), "{sql}");
     }
     // PostgreSQL reads `n = 'abc'` before it joins the results.
-    let case = read(&postgres, "CASE WHEN n = 'abc' THEN 1 ELSE TRUE END = 1").parse_refusal();
+    let case =
+        read_table(&postgres, "CASE WHEN n = 'abc' THEN 1 ELSE TRUE END = 1").parse_refusal();
     assert!(case.is_some_and(|raises| raises != Raises::Only(sqlstate::pg::DATATYPE_MISMATCH)));
     // The input function reads the root without its modifier, which the
     // assignment checks as it runs.
-    let overflow = read(&postgres, "'12345'");
+    let overflow = read_table(&postgres, "'12345'");
     assert_eq!(overflow.parse_refusal(), None);
     assert_eq!(overflow.raises(), Raises::Only(sqlstate::pg::NUMERIC_VALUE_OUT_OF_RANGE));
     let generic = sqlparser::dialect::GenericDialect {};
@@ -1075,7 +1116,7 @@ fn a_catalog_reads_parse_refusals_whatever_the_rows() {
         "ARRAY[n, TRUE] IS NULL",
         "'abc'",
     ] {
-        assert_eq!(read(&generic, sql).parse_refusal(), None, "{sql}");
+        assert_eq!(read_table(&generic, sql).parse_refusal(), None, "{sql}");
     }
 }
 
@@ -1372,5 +1413,63 @@ fn row_subquery_plans_apply_each_field_conversion() {
                 .expect("resolution is infallible");
         assert!(unresolved.constant().is_none(), "{sql}");
         assert!(unresolved.may_raise(), "{sql}");
+    }
+}
+
+/// PostgreSQL 18.7 parses every operand of a range, a list, `NULLIF` and
+/// `CASE`, those a row may leave unread included.
+#[test]
+fn an_unresolved_operation_reads_the_refusals_of_operands_it_may_skip() {
+    let postgres = PostgreSqlDialect {};
+    let pg = |sqlstate| Some(Raises::Only(sqlstate));
+    for (sql, refusal) in [
+        ("n BETWEEN (- NULL) AND 1", pg(sqlstate::pg::AMBIGUOUS_FUNCTION)),
+        ("(- NULL) BETWEEN n AND 1", pg(sqlstate::pg::AMBIGUOUS_FUNCTION)),
+        ("n BETWEEN 1 AND (- NULL)", pg(sqlstate::pg::AMBIGUOUS_FUNCTION)),
+        ("n BETWEEN NULL AND (- NULL)", pg(sqlstate::pg::AMBIGUOUS_FUNCTION)),
+        ("n NOT BETWEEN 1 AND (- NULL)", pg(sqlstate::pg::AMBIGUOUS_FUNCTION)),
+        ("NOT (n BETWEEN NULL AND (- NULL))", pg(sqlstate::pg::AMBIGUOUS_FUNCTION)),
+        ("NOT (n BETWEEN 1 AND (NULL + NULL))", pg(sqlstate::pg::AMBIGUOUS_FUNCTION)),
+        ("n IN (1, NULL + NULL)", pg(sqlstate::pg::AMBIGUOUS_FUNCTION)),
+        // PostgreSQL resolves `n >= b` before it reads the upper bound.
+        ("n BETWEEN b AND (- NULL)", pg(sqlstate::pg::UNDEFINED_FUNCTION)),
+        ("n BETWEEN 1 AND 2", None),
+        ("n % 0 BETWEEN 1 AND (- NULL)", pg(sqlstate::pg::AMBIGUOUS_FUNCTION)),
+        ("n IN (1, - NULL)", pg(sqlstate::pg::AMBIGUOUS_FUNCTION)),
+        ("n NOT IN (1, 2, - NULL)", pg(sqlstate::pg::AMBIGUOUS_FUNCTION)),
+        ("n IN (1, 2)", None),
+        ("NULLIF(n, - NULL) IS NULL", pg(sqlstate::pg::AMBIGUOUS_FUNCTION)),
+        ("NULLIF(n, 1) IS NULL", None),
+        (
+            "CASE WHEN b THEN d WHEN (- NULL) IS NULL THEN ts END IS NULL",
+            pg(sqlstate::pg::AMBIGUOUS_FUNCTION),
+        ),
+        (
+            "CASE n WHEN 1 THEN d WHEN - NULL THEN ts END IS NULL",
+            pg(sqlstate::pg::AMBIGUOUS_FUNCTION),
+        ),
+        ("CASE WHEN b THEN d WHEN n THEN ts END IS NULL", pg(sqlstate::pg::DATATYPE_MISMATCH)),
+        ("CASE WHEN b THEN d WHEN b THEN ts END IS NULL", None),
+    ] {
+        assert_eq!(read_table(&postgres, sql).parse_refusal(), refusal, "{sql}");
+    }
+    for (sql, message) in [
+        ("n BETWEEN 1 AND (- NULL)", "operator is not unique: - unknown"),
+        ("n NOT BETWEEN 1 AND (- NULL)", "operator is not unique: - unknown"),
+        ("n BETWEEN 1 AND (NULL + NULL)", "operator is not unique: unknown + unknown"),
+    ] {
+        assert_eq!(read_table(&postgres, sql).parse_refusal_message(), Some(message), "{sql}");
+    }
+    // An operand the operation may skip raises only where it runs.
+    for (sql, always_raises) in [
+        ("n % 0 BETWEEN 1 AND 2", true),
+        ("n BETWEEN n % 0 AND 2", true),
+        ("n BETWEEN 1 AND n % 0", false),
+        ("n IN (n % 0, 1)", true),
+        ("n IN (1, n % 0)", false),
+        ("CASE n % 0 WHEN 1 THEN d WHEN 2 THEN ts END", true),
+        ("CASE n WHEN 1 THEN d WHEN n % 0 THEN ts END", false),
+    ] {
+        assert_eq!(read_table(&postgres, sql).always_raises(), always_raises, "{sql}");
     }
 }
