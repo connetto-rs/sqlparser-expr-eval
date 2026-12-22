@@ -1747,7 +1747,8 @@ enum Member {
 
 impl Member {
     fn of(expression: &Expr) -> Self {
-        let mut walk = MemberWalk { depth: 0, nested: false };
+        let mut walk =
+            MemberWalk { depth: 0, nested: false, names: syntax::ArgumentNames::default() };
         if sqlparser_walk::walk(expression, &mut walk).is_break() {
             Self::Column
         } else if walk.nested {
@@ -1762,6 +1763,8 @@ impl Member {
 struct MemberWalk {
     depth: usize,
     nested: bool,
+    /// The argument names outside every nested query.
+    names: syntax::ArgumentNames,
 }
 
 impl sqlparser::ast::Visitor for MemberWalk {
@@ -1779,7 +1782,13 @@ impl sqlparser::ast::Visitor for MemberWalk {
     }
 
     fn pre_visit_expr(&mut self, expression: &Expr) -> core::ops::ControlFlow<()> {
-        if self.depth == 0 && crate::predicate::is_column_reference(expression) {
+        if self.depth > 0 || self.names.meets(expression) {
+            return core::ops::ControlFlow::Continue(());
+        }
+        if let Expr::Function(call) = expression {
+            self.names.enter_call(call);
+        }
+        if crate::predicate::is_column_reference(expression) {
             core::ops::ControlFlow::Break(())
         } else {
             core::ops::ControlFlow::Continue(())

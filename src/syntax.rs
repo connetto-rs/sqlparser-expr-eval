@@ -25,9 +25,12 @@
 //! assert!(plain_arguments(&aggregate).is_none());
 //! ```
 
+use core::ptr;
+
 use sqlparser::ast::{
     BinaryOperator, CeilFloorKind, DataType, DateTimeField, Expr, Function, FunctionArg,
-    FunctionArgExpr, FunctionArguments, ObjectNamePart, UnaryOperator, Value, ValueWithSpan,
+    FunctionArgExpr, FunctionArgOperator, FunctionArguments, ObjectNamePart, TableFactor,
+    UnaryOperator, Value, ValueWithSpan,
 };
 
 /// The operands, in written order, of a `CEIL`, `FLOOR` or `SUBSTRING`
@@ -146,6 +149,56 @@ pub fn argument_expression(argument: &FunctionArg) -> Option<&Expr> {
         | FunctionArg::Named { arg: FunctionArgExpr::Expr(expr), .. }
         | FunctionArg::ExprNamed { arg: FunctionArgExpr::Expr(expr), .. } => Some(expr),
         _ => None,
+    }
+}
+
+/// The name `argument` is passed under, where the parser holds it as an
+/// expression a walk meets like a column. The key of a `json_object` pair,
+/// written `key : value` or `key VALUE value`, is evaluated and is no name.
+fn argument_name(argument: &FunctionArg) -> Option<&Expr> {
+    match argument {
+        FunctionArg::ExprNamed {
+            operator: FunctionArgOperator::Colon | FunctionArgOperator::Value,
+            ..
+        } => None,
+        FunctionArg::ExprNamed { name: name @ Expr::Identifier(_), .. } => Some(name),
+        _ => None,
+    }
+}
+
+/// The argument names a walk has still to meet in the calls it has entered,
+/// the next one last. A walk enters each call before its arguments.
+#[derive(Default)]
+pub(crate) struct ArgumentNames(alloc::vec::Vec<*const Expr>);
+
+impl ArgumentNames {
+    /// Enters `call`.
+    pub(crate) fn enter_call(&mut self, call: &Function) {
+        // The walk meets the parameters before the arguments.
+        for arguments in [&call.args, &call.parameters] {
+            if let FunctionArguments::List(list) = arguments {
+                self.enter(&list.args);
+            }
+        }
+    }
+
+    /// Enters the call `factor` reads, if any.
+    pub(crate) fn enter_factor(&mut self, factor: &TableFactor) {
+        match factor {
+            TableFactor::Table { args: Some(arguments), .. } => self.enter(&arguments.args),
+            TableFactor::Function { args, .. } => self.enter(args),
+            _ => {}
+        }
+    }
+
+    fn enter(&mut self, arguments: &[FunctionArg]) {
+        self.0.extend(arguments.iter().rev().filter_map(argument_name).map(ptr::from_ref));
+    }
+
+    /// Whether `expression`, which the walk meets, is the next name, which it
+    /// then leaves behind.
+    pub(crate) fn meets(&mut self, expression: &Expr) -> bool {
+        self.0.pop_if(|name| ptr::eq(*name, expression)).is_some()
     }
 }
 

@@ -656,6 +656,97 @@ fn renaming_resolves_columns_and_parameters_without_capture() {
 }
 
 #[test]
+fn renaming_keeps_the_name_an_argument_is_passed_under() {
+    let rename = |column: &Expr| {
+        match column.to_string().as_str() {
+            "owner" | "item.owner" => Some(Term::Column("key".into())),
+            "input" => Some(Term::Parameter(0)),
+            _ => None,
+        }
+    };
+    for (source, expected) in [
+        ("f(table_name => 'items')", Some("f(table_name => 'items')")),
+        ("f(owner => owner)", Some("f(owner => \"key\")")),
+        ("f(input => input, owner := input)", Some("f(input => $1, owner := $1)")),
+        (
+            "f(first => g(input => item.owner, h(owner => 1)), second => owner) = owner",
+            Some("f(first => g(input => \"key\", h(owner => 1)), second => \"key\") = \"key\""),
+        ),
+        (
+            "EXISTS (SELECT 1 FROM grants g WHERE f(user_id => g.id, id => user_id))",
+            Some(
+                "EXISTS (SELECT 1 FROM public.grants AS \"1.0\" \
+                 WHERE f(user_id => \"1.0\".\"id\", id => \"1.0\".\"user_id\"))",
+            ),
+        ),
+        (
+            "owner IN (SELECT f.id FROM f(owner => owner, input => g(id => input)) f(id))",
+            Some(
+                "\"key\" IN (SELECT \"1.0\".\"id\" \
+                 FROM f(owner => \"0\".\"key\", input => g(id => $1)) AS \"1.0\" (\"id\"))",
+            ),
+        ),
+        (
+            "owner IN (SELECT f.id FROM LATERAL f(owner => input) f(id))",
+            Some(
+                "\"key\" IN (SELECT \"1.0\".\"id\" \
+                 FROM LATERAL f(owner => $1) AS \"1.0\" (\"id\"))",
+            ),
+        ),
+        ("f(table_name => missing)", None),
+        // PostgreSQL evaluates the key of a `json_object` pair.
+        ("json_object(owner : input)", Some("json_object(\"key\" : $1)")),
+        ("json_object(owner VALUE input)", Some("json_object(\"key\" VALUE $1)")),
+        ("json_object(missing : input)", None),
+    ] {
+        assert_eq!(
+            renamed(&expression(source), rename, stored, |_| None, |_| None),
+            expected.map(expression),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn a_condition_passing_an_argument_by_name_is_met_by_its_own_text() {
+    // `Names` resolves no column named `unresolved`.
+    for condition in [
+        "scope_allows(unresolved => 'items')",
+        "scope_allows(unresolved => owner)",
+        "owner = scope_owner(unresolved => 'items')",
+        "id IN (SELECT m.organization_id FROM memberships m \
+         WHERE scope_allows(unresolved => m.user_id))",
+    ] {
+        assert_eq!(implies(condition, condition), Ok(true), "{condition}");
+    }
+    assert_eq!(
+        implies("scope_allows(unresolved => 'items')", "scope_allows(unresolved => 'other')"),
+        Ok(false)
+    );
+    assert_eq!(
+        implies("scope_allows(unresolved => 'items')", "scope_allows(other => 'items')"),
+        Ok(false)
+    );
+}
+
+#[test]
+fn a_value_passing_a_constant_by_name_reads_no_column() {
+    for (source, members) in [
+        ("owner = f(owner => 'items')", Some("f(owner => 'items')")),
+        ("owner = f(owner => g(id := 1), id => 2)", Some("f(owner => g(id := 1), id => 2)")),
+        ("owner = f(id => owner)", None),
+        ("owner = json_object(id : 1)", None),
+        ("owner IN (SELECT f.id FROM f(owner => 'items') f(id))", Some("f(owner => 'items')")),
+    ] {
+        assert_eq!(
+            membership(&expression(source)).map(|(_, members)| members.into_owned()),
+            members.map(expression),
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn renaming_writes_a_with_item_read_whole_as_its_body() {
     let bodies = [
         ("visible", query("SELECT * FROM memberships WHERE user_id = input")),
@@ -1353,7 +1444,8 @@ fn filtered_or_multiple_row_sources_remain_unread() {
 #[test]
 fn literal_and_parameter_readers_keep_their_structural_contract() {
     use sqlparser_expr_eval::predicate::{
-        is_column, literal, parameter, parameter_ordinal, reads_column_or_parameter, unwrapped,
+        call_reads_column_or_parameter, is_column, literal, parameter, parameter_ordinal,
+        reads_column_or_parameter, unwrapped,
     };
     for source in ["1", "'text'::text", "DATE '2020-01-01'", "((NULL))"] {
         assert!(literal(&expression(source)).is_some());
@@ -1365,6 +1457,18 @@ fn literal_and_parameter_readers_keep_their_structural_contract() {
     assert_eq!(unwrapped(&expression("((1::int))")), &expression("1"));
     for source in ["id", "item.id", "call($1)"] {
         assert!(reads_column_or_parameter(&expression(source)));
+    }
+    for (source, reads) in [
+        ("f(id => 1)", false),
+        ("f(id => g(id => 1), other := 2)", false),
+        ("f(id => id)", true),
+        ("f(id => $1)", true),
+        ("json_object(id : 1)", true),
+    ] {
+        let parsed = expression(source);
+        assert_eq!(reads_column_or_parameter(&parsed), reads, "{source}");
+        let Expr::Function(call) = &parsed else { panic!("{source}") };
+        assert_eq!(call_reads_column_or_parameter(call), reads, "{source}");
     }
     assert_eq!(parameter(3), expression("$4"));
     for source in ["$0", "'literal'", "identifier"] {
