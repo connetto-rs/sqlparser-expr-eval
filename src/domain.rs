@@ -956,19 +956,25 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
     }
 
     /// The same facts where PostgreSQL may raise `parsing` while it parses
-    /// the expression, before anything in it runs, so that an expression it
-    /// refuses raises those errors alone.
+    /// the expression, after what the facts already carry and before anything
+    /// in it runs, so that an expression it refuses raises those errors alone.
     #[must_use]
-    pub(crate) fn with_parsing(mut self, parsing: Parsing) -> Self {
-        let recorded = core::mem::take(&mut self.parsing);
+    pub fn with_parsing(mut self, parsing: Parsing) -> Self {
+        let recorded = self.take_parsing();
         self.parsed(recorded.then(parsing))
+    }
+
+    /// Takes what PostgreSQL may raise while it parses the expression, which
+    /// stays among the errors the expression raises.
+    pub(crate) fn take_parsing(&mut self) -> Parsing {
+        core::mem::take(&mut self.parsing)
     }
 
     /// [`Self::with_parsing`] of a `parsing` PostgreSQL meets before what
     /// the facts already carry.
     #[must_use]
     pub(crate) fn after_parsing(mut self, parsing: Parsing) -> Self {
-        let recorded = core::mem::take(&mut self.parsing);
+        let recorded = self.take_parsing();
         self.parsed(parsing.then(recorded))
     }
 
