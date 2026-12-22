@@ -3501,6 +3501,162 @@ fn a_parse_refusal_answers_the_message_postgresql_reports() {
     assert_eq!(either.parse_refusal_message(), None);
 }
 
+/// Constants PostgreSQL 18.7 raises for, each compared with the column named
+/// beside it, and the SQLSTATE and message it reports.
+const RAISING_CONSTANTS: &[(&str, &str, &str, &str)] = &[
+    ("si", "CAST(40000 AS smallint)", "22003", "smallint out of range"),
+    ("n", "CAST(123.45 AS numeric(3,1))", "22003", "numeric field overflow"),
+    ("i", "CAST(CAST('NaN' AS numeric) AS integer)", "0A000", "cannot convert NaN to integer"),
+    (
+        "i",
+        "CAST(CAST('Infinity' AS numeric) AS integer)",
+        "0A000",
+        "cannot convert infinity to integer",
+    ),
+    (
+        "t",
+        "CAST(CAST('infinity' AS interval) AS time)",
+        "22008",
+        "cannot convert infinite interval to time",
+    ),
+    ("ts", "CAST(DATE '5874897-01-01' AS timestamp)", "22008", "date out of range for timestamp"),
+    ("i", "CAST('\"a\"'::jsonb AS integer)", "22023", "cannot cast jsonb string to type integer"),
+    (
+        "ints",
+        "string_to_array(CAST('1,x' AS text), ',')::integer[]",
+        "22P02",
+        "invalid input syntax for type integer: \"x\"",
+    ),
+    (
+        "ints",
+        "string_to_array(CAST('1,,2' AS text), ',')::integer[]",
+        "22P02",
+        "invalid input syntax for type integer: \"\"",
+    ),
+    (
+        "i",
+        "CAST('abc' AS text)::integer",
+        "22P02",
+        "invalid input syntax for type integer: \"abc\"",
+    ),
+    (
+        "i",
+        "'99999999999'::text::integer",
+        "22003",
+        "value \"99999999999\" is out of range for type integer",
+    ),
+    (
+        "j",
+        "CAST(CAST('\"\\u0000\"' AS text) AS jsonb)",
+        "22P05",
+        "unsupported Unicode escape sequence",
+    ),
+    ("iv", "INTERVAL '178956970 years 12 months'", "22008", "interval out of range"),
+    ("i", "1 / 0", "22012", "division by zero"),
+    ("n", "1.0 / 0", "22012", "division by zero"),
+    ("i", "5 % 0", "22012", "division by zero"),
+    ("i", "2147483647 + 1", "22003", "integer out of range"),
+    ("b", "9223372036854775807 * 2", "22003", "bigint out of range"),
+    ("i", "-((-2147483648)::int)", "22003", "integer out of range"),
+    ("i", "abs((-2147483648)::int)", "22003", "integer out of range"),
+    ("f", "sqrt((-1)::float8)", "2201F", "cannot take square root of a negative number"),
+    ("s", "substring('abc' from 1 for -1)", "22011", "negative substring length not allowed"),
+    (
+        "n",
+        "pg_catalog.extract('Hours', DATE '2020-01-01')",
+        "0A000",
+        "unit \"hours\" not supported for type date",
+    ),
+    (
+        "f",
+        "CAST(CAST(' 1e400 ' AS text) AS double precision)",
+        "22003",
+        "\"1e400\" is out of range for type double precision",
+    ),
+    (
+        "n",
+        "pg_catalog.extract('hour', DATE '2020-01-01')",
+        "0A000",
+        "unit \"hour\" not supported for type date",
+    ),
+    (
+        "ints",
+        "ARRAY[ARRAY[1], ARRAY[1, 2]]",
+        "2202E",
+        "multidimensional arrays must have array expressions with matching dimensions",
+    ),
+    (
+        "ints",
+        "ARRAY['{{{{{{1}}}}}}'::int[]]",
+        "54000",
+        "number of array dimensions (7) exceeds the maximum allowed (6)",
+    ),
+];
+
+#[test]
+fn a_constant_that_always_raises_answers_the_message_postgresql_reports() {
+    let columns = || {
+        Ctx::with_columns(
+            [
+                ("si", Type::Builtin(BuiltinType::Smallint)),
+                ("i", Type::Builtin(BuiltinType::Integer)),
+                ("b", Type::Builtin(BuiltinType::Bigint)),
+                ("n", Type::Builtin(BuiltinType::Numeric(None))),
+                ("f", Type::Builtin(BuiltinType::DoublePrecision)),
+                ("s", Type::Builtin(BuiltinType::Text)),
+                ("t", Type::Builtin(BuiltinType::Time(None))),
+                ("ts", Type::Builtin(BuiltinType::Timestamp(None))),
+                ("j", Type::Builtin(BuiltinType::Jsonb)),
+                ("iv", Type::Builtin(BuiltinType::Interval(IntervalTypmod::UNMODIFIED))),
+                ("ints", Type::Builtin(BuiltinType::IntegerArray)),
+            ]
+            .into_iter()
+            .map(|(name, ty)| (name.into(), column(ty, true)))
+            .collect(),
+        )
+        .with_callee("string_to_array", string_to_array_callee())
+        .with_callee("abs", builtin_callee(Builtin::Abs, INTEGER))
+        .with_callee(
+            "sqrt",
+            builtin_callee(Builtin::Sqrt, Type::Builtin(BuiltinType::DoublePrecision)),
+        )
+        .with_callee(
+            "extract",
+            builtin_callee(Builtin::Extract, Type::Builtin(BuiltinType::Numeric(None))),
+        )
+        .with_callee(
+            "substring",
+            builtin_callee(Builtin::Substring, Type::Builtin(BuiltinType::Text)),
+        )
+    };
+    let misread = RAISING_CONSTANTS
+        .iter()
+        .flat_map(|&(column, constant, sqlstate, message)| {
+            [constant.to_string(), format!("{column} = {constant}")].map(|sql| {
+                let evaluation = read(columns(), &sql);
+                let answered = evaluation.raises().sqlstate().map(|sqlstate| sqlstate.to_string());
+                (answered.as_deref() != Some(sqlstate)
+                    || evaluation.raises_message() != Some(message))
+                .then(|| format!("{sql}: {answered:?} {:?}", evaluation.raises_message()))
+            })
+        })
+        .flatten()
+        .collect::<Vec<_>>();
+    assert!(misread.is_empty(), "{misread:#?}");
+    // One SQLSTATE under two messages, an error of an unlisted value, no error
+    // at all, and a unit PostgreSQL cuts to 63 bytes.
+    for sql in [
+        "CASE WHEN i = 1 THEN CAST(40000 AS smallint) = 1 ELSE 2147483647 + 1 = 1 END",
+        "CAST(i AS smallint) = 1",
+        "i = 1",
+        "pg_catalog.extract('microseconds of every hour, minute and second there is in the day', DATE '2020-01-01')",
+    ] {
+        assert_eq!(read(columns(), sql).raises_message(), None, "{sql}");
+    }
+    let refused = read(columns(), "i = 'abc'");
+    assert_eq!(refused.raises_message(), refused.parse_refusal_message());
+}
+
 /// An engine that takes a row after `ANY` reads its untyped side as the type
 /// of the other, where PostgreSQL refuses the row.
 #[test]

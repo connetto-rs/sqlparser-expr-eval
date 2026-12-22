@@ -1,7 +1,13 @@
 //! The errors an expression may raise, told apart by SQLSTATE.
 
-use alloc::{string::String, sync::Arc};
-use core::ops::{BitOr, BitOrAssign};
+use alloc::{
+    string::{String, ToString},
+    sync::Arc,
+};
+use core::{
+    fmt::Display,
+    ops::{BitOr, BitOrAssign},
+};
 
 use sqlstate::{SqlState, pg};
 
@@ -99,36 +105,121 @@ impl BitOrAssign for Raises {
     }
 }
 
+/// The errors an expression may raise, with the primary message PostgreSQL 18
+/// reports every one of them with where it is known.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Errors {
+    raises: Raises,
+    message: Option<Arc<str>>,
+}
+
+impl Errors {
+    /// An error reported with `sqlstate`, and with `message` where it is
+    /// known.
+    pub(crate) fn new(sqlstate: SqlState, message: Option<String>) -> Self {
+        Self { raises: Raises::Only(sqlstate), message: message.map(Arc::from) }
+    }
+
+    /// The error PostgreSQL reports with `sqlstate` and words as `message`.
+    pub(crate) fn worded(sqlstate: SqlState, message: impl Display) -> Self {
+        Self::new(sqlstate, Some(message.to_string()))
+    }
+
+    /// The errors by SQLSTATE alone.
+    pub(crate) const fn raises(&self) -> Raises {
+        self.raises
+    }
+
+    /// The message of every error it may raise.
+    pub(crate) fn message(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
+
+    /// Whether it may raise an error.
+    pub(crate) const fn may_raise(&self) -> bool {
+        self.raises.may_raise()
+    }
+
+    /// [`Raises::meet`], keeping the one message known of the errors.
+    #[must_use]
+    pub(crate) fn meet(self, other: Self) -> Self {
+        let raises = self.raises.meet(other.raises);
+        let message = match (self.message, other.message) {
+            (Some(left), Some(right)) => (left == right).then_some(left),
+            (left, right) => left.or(right),
+        };
+        Self { raises, message: message.filter(|_| raises.sqlstate().is_some()) }
+    }
+
+    /// The errors it may raise where `raises` holds.
+    #[must_use]
+    pub(crate) fn when(self, raises: bool) -> Self {
+        if raises { self } else { Self::default() }
+    }
+}
+
+impl From<Raises> for Errors {
+    fn from(raises: Raises) -> Self {
+        Self { raises, message: None }
+    }
+}
+
+/// The errors either may raise, under the message both share.
+impl<E: Into<Errors>> BitOr<E> for Errors {
+    type Output = Self;
+
+    fn bitor(self, other: E) -> Self {
+        let other = other.into();
+        if !self.may_raise() {
+            return other;
+        }
+        if !other.may_raise() || self == other {
+            return self;
+        }
+        Self::from(self.raises | other.raises)
+    }
+}
+
+impl<E: Into<Errors>> BitOrAssign<E> for Errors {
+    fn bitor_assign(&mut self, other: E) {
+        *self = core::mem::take(self) | other;
+    }
+}
+
+/// The errors any of them may raise.
+impl FromIterator<Self> for Errors {
+    fn from_iter<I: IntoIterator<Item = Self>>(iter: I) -> Self {
+        iter.into_iter().fold(Self::default(), |joined, errors| joined | errors)
+    }
+}
+
 /// What PostgreSQL may raise while it parses an expression, before the
 /// planner folds any of it or a row runs, so that no fold skips it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Parsing {
     /// The errors it may raise.
-    pub(crate) raises: Raises,
+    pub(crate) errors: Errors,
     /// Whether it raises one of them whatever the rows.
     pub(crate) refused: bool,
-    /// The primary message of the one error it always raises.
-    pub(crate) message: Option<Arc<str>>,
     /// Whether PostgreSQL may refuse something the reading does not model,
     /// so that no later refusal is known to be the one it reports.
     pub(crate) unmodelled: bool,
 }
 
 impl Parsing {
-    /// Parsing that may raise `raises`.
-    pub(crate) const fn may(raises: Raises) -> Self {
-        Self { raises, refused: false, message: None, unmodelled: false }
+    /// Parsing that may raise `errors`.
+    pub(crate) fn may(errors: impl Into<Errors>) -> Self {
+        Self { errors: errors.into(), ..Self::default() }
     }
 
     /// Parsing the reading does not model, which PostgreSQL may refuse.
-    pub(crate) const fn unmodelled() -> Self {
-        Self { raises: Raises::Never, refused: false, message: None, unmodelled: true }
+    pub(crate) fn unmodelled() -> Self {
+        Self { unmodelled: true, ..Self::default() }
     }
 
-    /// Parsing that always raises one of `raises`, with `message` where it
-    /// is known.
-    pub(crate) fn refusing(raises: Raises, message: Option<String>) -> Self {
-        Self { raises, refused: true, message: message.map(Arc::from), unmodelled: false }
+    /// Parsing that always raises one of `errors`.
+    pub(crate) fn refusing(errors: impl Into<Errors>) -> Self {
+        Self { refused: true, ..Self::may(errors) }
     }
 
     /// This parsing followed by `next`, which PostgreSQL never reaches once
@@ -136,11 +227,11 @@ impl Parsing {
     /// last, so a clash gives way to any other refusal.
     #[must_use]
     pub(crate) fn then(self, next: Self) -> Self {
-        let clash = Raises::Only(pg::COLLATION_MISMATCH);
-        if self.refused && self.raises.may_raise() && self.raises != clash {
+        let clash = self.errors.raises == Raises::Only(pg::COLLATION_MISMATCH);
+        if self.refused && self.errors.may_raise() && !clash {
             return self;
         }
-        if next.refused && self.raises == clash && next.raises.may_raise() {
+        if next.refused && clash && next.errors.may_raise() {
             return next;
         }
         self | next
@@ -154,17 +245,11 @@ impl BitOr for Parsing {
     fn bitor(self, other: Self) -> Self {
         let unmodelled = self.unmodelled || other.unmodelled;
         let refused = self.refused || other.refused;
-        if unmodelled && refused && (self.raises | other.raises).may_raise() {
-            return Self { raises: Raises::Any, refused, message: None, unmodelled };
+        let mut errors = self.errors | other.errors;
+        if unmodelled && refused && errors.may_raise() {
+            errors = Raises::Any.into();
         }
-        let message = if self.raises == Raises::Never || self.message == other.message {
-            other.message
-        } else if other.raises == Raises::Never {
-            self.message
-        } else {
-            None
-        };
-        Self { raises: self.raises | other.raises, refused, message, unmodelled }
+        Self { errors, refused, unmodelled }
     }
 }
 
@@ -172,7 +257,7 @@ impl BitOr for Parsing {
 mod tests {
     use sqlstate::pg;
 
-    use super::{Parsing, Raises};
+    use super::{Errors, Parsing, Raises};
 
     #[test]
     fn differing_sqlstates_leave_none_known() {
@@ -186,26 +271,40 @@ mod tests {
     }
 
     #[test]
+    fn errors_met_keep_the_one_message_known() {
+        let range = |message: &str| Errors::worded(pg::NUMERIC_VALUE_OUT_OF_RANGE, message);
+        let unworded = Errors::from(Raises::Only(pg::NUMERIC_VALUE_OUT_OF_RANGE));
+        assert_eq!(range("a").meet(range("a")), range("a"));
+        assert_eq!(range("a").meet(range("b")), unworded);
+        assert_eq!(unworded.meet(range("a")), range("a"));
+        assert_eq!(Errors::from(Raises::Any).meet(range("a")), range("a"));
+        assert_eq!(range("a").meet(Errors::worded(pg::DIVISION_BY_ZERO, "b")), Raises::Any.into());
+        assert_eq!(range("a").meet(Errors::default()), Errors::default());
+    }
+
+    #[test]
     fn the_first_refusal_in_order_keeps_its_message() {
-        let refusing = |sqlstate, message: &str| {
-            Parsing::refusing(Raises::Only(sqlstate), Some(message.into()))
-        };
+        let refusing =
+            |sqlstate, message: &str| Parsing::refusing(Errors::worded(sqlstate, message));
         let first = refusing(pg::UNDEFINED_FUNCTION, "first");
         let second = refusing(pg::UNDEFINED_FUNCTION, "second");
         assert_eq!(first.clone().then(second.clone()), first);
         assert_eq!(Parsing::default().then(second.clone()), second);
         let unordered = first.clone() | second.clone();
-        assert_eq!((unordered.raises, unordered.message), (first.raises, None));
+        assert_eq!(
+            (unordered.errors.raises(), unordered.errors.message()),
+            (first.errors.raises(), None)
+        );
         assert_eq!(first.clone() | Parsing::default(), first);
         // An error the first may raise leaves the second uncertain.
         let uncertain = Parsing::may(Raises::Any).then(second.clone());
-        assert_eq!((uncertain.raises, uncertain.message), (Raises::Any, None));
+        assert_eq!((uncertain.errors.raises(), uncertain.errors.message()), (Raises::Any, None));
         // So does a term the reading does not model.
         let unmodelled = Parsing::unmodelled().then(second.clone());
-        assert_eq!((unmodelled.raises, unmodelled.message), (Raises::Any, None));
+        assert_eq!((unmodelled.errors.raises(), unmodelled.errors.message()), (Raises::Any, None));
         assert_eq!(second.clone().then(Parsing::unmodelled()), second);
         // Collations are derived last.
-        let clash = Parsing::refusing(Raises::Only(pg::COLLATION_MISMATCH), None);
+        let clash = Parsing::refusing(Raises::Only(pg::COLLATION_MISMATCH));
         assert_eq!(clash.clone().then(second.clone()), second);
         assert_eq!(second.clone().then(clash), second);
     }

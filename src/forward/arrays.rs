@@ -1,6 +1,6 @@
 //! Arrays, forward: the `ARRAY[...]` constructor and `||` over an array.
 
-use alloc::{collections::BTreeSet, string::String, vec, vec::Vec};
+use alloc::{collections::BTreeSet, format, string::String, vec, vec::Vec};
 
 use sql_values::postgres::{ArrayDim, BuiltinType, PgArray, PgValue};
 use sqlparser::ast::{Array, CastKind, DataType, Expr};
@@ -19,6 +19,7 @@ use super::{
 use crate::{
     CastResolution, Raises,
     postgres::{string_converted, string_type, unmodified},
+    raises::Errors,
 };
 
 /// How many arrays an operation over listed operands lists before its
@@ -41,7 +42,9 @@ pub(super) fn constructor<C: Context>(
     }
     if elements.is_empty() {
         // PostgreSQL types an empty constructor only under a cast.
-        return Ok(Evaluation::raising(None, Some(pg::INDETERMINATE_DATATYPE)));
+        let errors =
+            Errors::worded(pg::INDETERMINATE_DATATYPE, "cannot determine type of empty array");
+        return Ok(Evaluation::failing(None, errors));
     }
     if let Some(refused) = state.no_common_type("ARRAY", &elements) {
         return Ok(refused);
@@ -70,7 +73,7 @@ pub(super) fn constructor<C: Context>(
         elements.into_iter().map(|element| coerce_to(state, element, ty.as_ref())).collect();
     let raises = Raises::Only(pg::DATATYPE_MISMATCH).when(refused);
     let collation = state.derived_collation(&elements);
-    Ok(finish(&elements, array_type, raises, collation, state.context))
+    Ok(finish(&elements, array_type, raises.into(), collation, state.context))
 }
 
 /// `ARRAY[...]::type[]`, which PostgreSQL reads with each element cast to
@@ -108,7 +111,7 @@ pub(super) fn cast_constructor<C: Context>(
         state.context.data_type(element).and_then(|element| element.array(state.context))
     });
     let collation = state.derived_collation(&elements);
-    Ok(finish(&elements, array_type, Raises::Never, collation, state.context))
+    Ok(finish(&elements, array_type, Errors::default(), collation, state.context))
 }
 
 /// A written cast over `ARRAY[...]` read with a catalog, `None` when the cast
@@ -283,14 +286,15 @@ fn pushed_elements<C: Context>(
             // Only a later missing cast can still decide the reading.
             _ if !resolved => continue,
             resolution if reading.always_raises() => {
-                // A raising element keeps its SQLSTATE only where its cast
+                // A raising element keeps its error only where its cast
                 // exists.
-                let sqlstate = reading
-                    .raises()
-                    .sqlstate()
-                    .filter(|_| matches!(resolution, CastResolution::Coercion(_)));
+                let errors = if matches!(resolution, CastResolution::Coercion(_)) {
+                    reading.errors()
+                } else {
+                    Raises::Any.into()
+                };
                 plans.push(None);
-                elements.push(Evaluation::raising(Some(target.clone()), sqlstate));
+                elements.push(Evaluation::failing(Some(target.clone()), errors));
                 continue;
             }
             CastResolution::Coercion(plan) => plan,
@@ -317,7 +321,13 @@ fn pushed_elements<C: Context>(
         facts.pushed_casts.push((super::facts::address(syntax::unnest(written)), plans));
     }
     let collation = state.derived_collation(&elements);
-    Ok(Pushed::Cast(finish(&elements, Some(base.clone()), Raises::Never, collation, state.context)))
+    Ok(Pushed::Cast(finish(
+        &elements,
+        Some(base.clone()),
+        Errors::default(),
+        collation,
+        state.context,
+    )))
 }
 
 /// The finished evaluation of the listed `elements` of `array_type` under
@@ -326,7 +336,7 @@ fn pushed_elements<C: Context>(
 fn finish<C: Context>(
     elements: &[Evaluation<C::Type>],
     array_type: Option<Type<C::Type>>,
-    raises: Raises,
+    raises: Errors,
     collation: Derived,
     context: &C,
 ) -> Evaluation<C::Type> {
@@ -338,10 +348,10 @@ fn finish<C: Context>(
     if elements.iter().any(Evaluation::is_impossible) {
         return Evaluation::impossible(array_type);
     }
-    Evaluation::new(
+    Evaluation::reading(
         array_type,
         false,
-        raises | elements.iter().map(Evaluation::raises).collect(),
+        elements.iter().map(Evaluation::errors).fold(raises, |joined, errors| joined | errors),
         element_choices(elements),
     )
     .with_derived_collation(collation, context)
@@ -407,7 +417,7 @@ pub(super) fn multidimensional<C: Context>(
         }
         _ => elements,
     };
-    let raises = elements.iter().map(Evaluation::raises).collect();
+    let raises: Errors = elements.iter().map(Evaluation::errors).collect();
     let constants: Option<Vec<&PgArray>> = elements
         .iter()
         .map(|element| {
@@ -423,17 +433,25 @@ pub(super) fn multidimensional<C: Context>(
     };
     // PostgreSQL takes the dimensions of the first non-empty sub-array and
     // refuses them past `MAXDIM` before it compares the others.
-    if constants
+    if let Some(dimensions) = constants
         .iter()
         .map(|array| array.dims().len())
         .find(|dimensions| *dimensions > 0)
-        .is_some_and(|dimensions| dimensions >= MAX_DIMENSIONS)
+        .filter(|dimensions| *dimensions >= MAX_DIMENSIONS)
     {
-        return Evaluation::raising(ty, Some(pg::PROGRAM_LIMIT_EXCEEDED));
+        let message = format!(
+            "number of array dimensions ({}) exceeds the maximum allowed ({MAX_DIMENSIONS})",
+            dimensions + 1
+        );
+        return Evaluation::failing(ty, Errors::worded(pg::PROGRAM_LIMIT_EXCEEDED, message));
     }
     let inner = constants[0].dims();
     if constants.iter().any(|array| array.dims() != inner) {
-        return Evaluation::raising(ty, Some(pg::ARRAY_SUBSCRIPT_ERROR));
+        let errors = Errors::worded(
+            pg::ARRAY_SUBSCRIPT_ERROR,
+            "multidimensional arrays must have array expressions with matching dimensions",
+        );
+        return Evaluation::failing(ty, errors);
     }
     let outer = u32::try_from(constants.len()).ok().and_then(|length| ArrayDim::new(1, length));
     let mut dims = Vec::with_capacity(inner.len() + 1);
@@ -442,7 +460,7 @@ pub(super) fn multidimensional<C: Context>(
     let flat = constants.iter().flat_map(|array| array.elements().iter().cloned()).collect();
     match PgArray::with_dims(dims, flat) {
         Some(array) if !inner.is_empty() => {
-            Evaluation::new(
+            Evaluation::reading(
                 ty,
                 false,
                 raises,
@@ -520,7 +538,7 @@ pub(super) fn concat<C: Context>(
         // PostgreSQL has no `||` between the two types.
         return Some(Evaluation::raising(ty, Some(pg::UNDEFINED_FUNCTION)));
     }
-    let raises = array.raises() | other.raises() | Raises::Any.when(open_types);
+    let raises = array.errors() | other.errors() | Raises::Any.when(open_types);
     // Both sides are read under the common element type.
     let element = ty.as_ref().and_then(|ty| ty.element(context));
     let read = |side: &Evaluation<C::Type>| {
@@ -534,7 +552,7 @@ pub(super) fn concat<C: Context>(
     // `array_cat` is `NULL` only for two `NULL`s, and the other two never.
     let null = matches!(form, Concat::Cat) && left.may_be_null() && right.may_be_null();
     if open_types {
-        return Some(Evaluation::new(ty, null, raises, Values::Unlisted(Unlisted::any())));
+        return Some(Evaluation::reading(ty, null, raises, Values::Unlisted(Unlisted::any())));
     }
     let collation =
         TextRules::resolved(left.collation(), right.collation()).unwrap_or(TextRules::UNKNOWN);
@@ -560,7 +578,7 @@ pub(super) fn concat<C: Context>(
                 }
                 let values =
                     if open { Values::Unlisted(Unlisted::any()) } else { Values::Listed(values) };
-                Evaluation::new(ty, null, raises | Raises::Any.when(folds_raise), values)
+                Evaluation::reading(ty, null, raises | Raises::Any.when(folds_raise), values)
             }
             // A multidimensional array may refuse an element.
             None => Evaluation::new(ty, null, Raises::Any, Values::Unlisted(Unlisted::any())),

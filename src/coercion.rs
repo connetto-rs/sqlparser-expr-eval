@@ -136,11 +136,11 @@ fn check_domain<C: Context>(
     domain: &C::Type,
     value: Evaluation<C::Type>,
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    let raises = value.raises();
+    let raises = value.errors();
     let checked =
         if context.cast_checks(domain)? { context.checked_cast(domain, value)? } else { value };
-    let raises = raises | checked.raises();
-    Ok(checked.with_type(Type::Catalog(domain.clone())).with_raises(raises))
+    let raises = raises | checked.errors();
+    Ok(checked.with_type(Type::Catalog(domain.clone())).with_errors(raises))
 }
 
 fn has_domain_input<C: Context>(context: &C, target: &Type<C::Type>) -> bool {
@@ -185,9 +185,9 @@ fn function_value<C: Context>(
     let Some(callee) = context.function(function)? else {
         return Ok(Evaluation::unknown(None));
     };
-    let raises = value.raises();
+    let raises = value.errors();
     if callee.null_input == NullInput::Strict && value.is_always_null() {
-        return Ok(Evaluation::null(callee.returns).with_raises(raises));
+        return Ok(Evaluation::null(callee.returns).with_errors(raises));
     }
     let input_null = callee.null_input.nulls_at(0) && value.may_be_null();
     if callee.volatility == crate::Volatility::Immutable {
@@ -208,12 +208,12 @@ fn function_value<C: Context>(
             context.evaluate_body(&callee, &arguments[..arity.argument_count()])?
         {
             let null = result.may_be_null() || input_null;
-            let raises = raises | result.raises();
-            return Ok(result.with_null(null).with_raises(raises));
+            let raises = raises | result.errors();
+            return Ok(result.with_null(null).with_errors(raises));
         }
     }
     let null = input_null || callee.nulls_on_non_null_arguments(arity.argument_count());
-    Ok(Evaluation::new(
+    Ok(Evaluation::reading(
         callee.returns,
         null,
         raises | Raises::Any.when(callee.error),
@@ -258,17 +258,17 @@ pub(crate) fn convert<C: Context>(
     let unsafe_raises = modifier_raises
         | Raises::Any.when(crate::postgres::cast_raises(&value, Some(target), context));
     let Values::Listed(values) = value.values() else {
-        return Evaluation::new(
+        return Evaluation::reading(
             target.clone(),
             value.may_be_null(),
-            value.raises() | unsafe_raises,
+            value.errors() | unsafe_raises,
             Values::Unlisted(Unlisted::any()),
         )
         .with_collation(value.collation());
     };
     let mut converted = BTreeSet::new();
     let mut null = value.may_be_null();
-    let mut raises = value.raises();
+    let mut raises = value.errors();
     let character_limit = match scalar::cast_target(Some(target), context) {
         Some(
             sql_values::postgres::BuiltinType::Varchar(Some(length))
@@ -294,11 +294,11 @@ pub(crate) fn convert<C: Context>(
                 converted.insert(datum);
             }
             Cast::Null => null = true,
-            Cast::Raises(sqlstate) => raises |= Raises::Only(sqlstate),
+            Cast::Raises(errors) => raises |= errors,
             cast @ (Cast::Unknown | Cast::Accepted) => {
                 let unsafe_raises =
                     if cast == Cast::Unknown { unsafe_raises } else { Raises::Never };
-                return Evaluation::new(
+                return Evaluation::reading(
                     target.clone(),
                     null,
                     raises | unsafe_raises,
@@ -308,7 +308,7 @@ pub(crate) fn convert<C: Context>(
             }
         }
     }
-    Evaluation::new(target.clone(), null, raises, Values::Listed(converted))
+    Evaluation::reading(target.clone(), null, raises, Values::Listed(converted))
         .with_collation(value.collation())
 }
 
@@ -326,7 +326,7 @@ fn array<C: Context>(
     };
     let source = value.ty().and_then(|identity| identity.element(context));
     let mut converted = BTreeSet::new();
-    let mut raises = value.raises();
+    let mut raises = value.errors();
     for datum in values {
         let PgValue::Array(array) = datum else {
             return Ok(Evaluation::unknown(target.clone()));
@@ -339,7 +339,7 @@ fn array<C: Context>(
                 None => Evaluation::null(source.clone()),
             };
             let output = convert_element(context, input)?;
-            raises |= output.raises();
+            raises |= output.errors();
             if output.always_raises() {
                 possible = false;
                 break;
@@ -349,7 +349,7 @@ fn array<C: Context>(
             } else if let Some(datum) = output.constant() {
                 elements.push(Some(datum.clone()));
             } else {
-                return Ok(Evaluation::unknown(target.clone()).with_raises(raises));
+                return Ok(Evaluation::unknown(target.clone()).with_errors(raises));
             }
         }
         if possible {
@@ -357,6 +357,6 @@ fn array<C: Context>(
                 .extend(PgArray::with_dims(array.dims().to_vec(), elements).map(PgValue::Array));
         }
     }
-    Ok(Evaluation::new(target.clone(), value.may_be_null(), raises, Values::Listed(converted))
+    Ok(Evaluation::reading(target.clone(), value.may_be_null(), raises, Values::Listed(converted))
         .with_collation(value.collation()))
 }

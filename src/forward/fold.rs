@@ -18,7 +18,10 @@ use super::{
     },
     State, forward,
 };
-use crate::{Raises, raises::Parsing};
+use crate::{
+    Raises,
+    raises::{Errors, Parsing},
+};
 
 /// The category two operands compare in, with the text rules when both are
 /// text, the enum type when both are the one enum, and the element type
@@ -142,7 +145,7 @@ pub struct Comparison {
     pub rows: RowKinds,
     /// The errors evaluating the operands or applying the operator may
     /// raise.
-    pub raises: Raises,
+    pub(crate) errors: Errors,
     /// What PostgreSQL may raise while it parses the comparison.
     pub(crate) parsing: Parsing,
 }
@@ -151,15 +154,28 @@ impl Comparison {
     /// The reading with `rows` raising what `raises` names.
     #[must_use]
     pub fn new(rows: RowKinds, raises: Raises) -> Self {
-        Self { rows, raises, parsing: Parsing::default() }
+        Self::raising(rows, raises)
+    }
+
+    /// [`Self::new`] of errors that may carry their message.
+    #[must_use]
+    pub(crate) fn raising(rows: RowKinds, errors: impl Into<Errors>) -> Self {
+        Self { rows, errors: errors.into(), parsing: Parsing::default() }
+    }
+
+    /// The errors evaluating the operands or applying the operator may
+    /// raise.
+    #[must_use]
+    pub fn raises(&self) -> Raises {
+        self.errors.raises()
     }
 
     /// The comparison PostgreSQL refuses with `sqlstate` while it parses it,
     /// with `message` where it is known.
     #[must_use]
     pub(crate) fn refused(sqlstate: sqlstate::SqlState, message: Option<String>) -> Self {
-        let raises = Raises::Only(sqlstate);
-        Self { rows: RowKinds::NONE, raises, parsing: Parsing::refusing(raises, message) }
+        let errors = Errors::new(sqlstate, message);
+        Self { rows: RowKinds::NONE, errors: errors.clone(), parsing: Parsing::refusing(errors) }
     }
 
     /// The same reading where PostgreSQL may raise `parsing` while it parses
@@ -170,9 +186,9 @@ impl Comparison {
         self.parsing = core::mem::take(&mut self.parsing).then(parsing);
         if self.parsing.refused {
             self.rows = RowKinds::NONE;
-            self.raises = self.parsing.raises;
+            self.errors = self.parsing.errors.clone();
         } else {
-            self.raises |= self.parsing.raises;
+            self.errors |= self.parsing.errors.clone();
         }
         self
     }
@@ -187,7 +203,7 @@ pub(crate) struct Compared {
     pub(crate) null: bool,
     /// The errors evaluating the operands or applying the operator may
     /// raise.
-    pub(crate) raises: Raises,
+    pub(crate) errors: Errors,
 }
 
 impl Compared {
@@ -209,21 +225,21 @@ pub(super) fn comparison_evals<C: Context>(
     right: Evaluation<C::Type>,
 ) -> Compared {
     if left.is_impossible() || right.is_impossible() {
-        let raises = left.raises() | right.raises();
-        return Compared { rows: RowKinds::NONE, null: false, raises };
+        let raises = left.errors() | right.errors();
+        return Compared { rows: RowKinds::NONE, null: false, errors: raises };
     }
     // Two different explicit collations refuse the comparison before any
     // value, `NULL` included, meets another.
     let mismatch = state.derived_collation([&left, &right]).mismatch;
     if mismatch == CollationMismatch::Certain {
-        let raises = left.raises() | right.raises() | mismatch.raises();
-        return Compared { rows: RowKinds::NONE, null: false, raises };
+        let raises = left.errors() | right.errors() | mismatch.raises();
+        return Compared { rows: RowKinds::NONE, null: false, errors: raises };
     }
     let null = left.may_be_null() || right.may_be_null();
-    let Comparison { rows, raises, parsing } =
+    let Comparison { rows, errors, parsing } =
         state.dialect.comparison(left, op, right, state.context);
     state.parse(parsing);
-    Compared { rows, null, raises: raises | mismatch.raises() }
+    Compared { rows, null, errors: errors | mismatch.raises() }
 }
 
 /// The conservative reading of a comparison: number values and, for
@@ -234,14 +250,14 @@ pub(crate) fn standard_comparison<C: Context>(
     left: &Evaluation<C::Type>,
     op: &BinaryOperator,
     right: &Evaluation<C::Type>,
-    raises: Raises,
+    raises: Errors,
     context: &C,
 ) -> Comparison {
-    let refused = || raises | Raises::Any.when(!comparable(left, right, context));
+    let refused = || raises.clone() | Raises::Any.when(!comparable(left, right, context));
     // A comparison operator is strict, so an always-`NULL` side meets no
     // value.
     if left.is_always_null() || right.is_always_null() {
-        return Comparison::new(RowKinds::NONE, refused());
+        return Comparison::raising(RowKinds::NONE, refused());
     }
     let category = if left.scalar(context).is_number() && right.scalar(context).is_number() {
         Some(Category::Number)
@@ -256,9 +272,9 @@ pub(crate) fn standard_comparison<C: Context>(
     // pair facts are undecidable; every outcome they support stays
     // possible.
     let Some(category) = category else {
-        return Comparison::new(RowKinds::ANY, refused());
+        return Comparison::raising(RowKinds::ANY, refused());
     };
-    Comparison::new(pair_analysis(left, right, &category, op), raises)
+    Comparison::raising(pair_analysis(left, right, &category, op), raises)
 }
 
 /// The kinds of answer a left value may give against the right values of two
@@ -351,7 +367,7 @@ pub(crate) fn read_unknown<C: Context>(
         let fold = scalar::cast_datums(listed, |datum| {
             scalar::cast(datum, evaluation.ty(), target, context)
         });
-        let read = fold.raises | Raises::Any.when(fold.undecided_raise);
+        let read = fold.errors | Raises::Any.when(fold.undecided_raise);
         let values = if fold.undecided {
             Values::Unlisted(Unlisted::any())
         } else {
@@ -361,17 +377,13 @@ pub(crate) fn read_unknown<C: Context>(
         // A type the reading does not name leaves its input function unknown.
         let parsing = if target.is_some() {
             let refused = !null && values.is_empty();
-            let message = if refused && read.may_raise() {
-                crate::refusal::literal_input(&evaluation, target, context)
-            } else {
-                None
-            };
-            if refused { Parsing::refusing(read, message) } else { Parsing::may(read) }
+            Parsing { refused, ..Parsing::may(read.clone()) }
         } else {
             Parsing::default()
         };
-        let reading = Evaluation::new(target.cloned(), null, evaluation.raises() | read, values)
-            .with_collation(evaluation.collation());
+        let reading =
+            Evaluation::reading(target.cloned(), null, evaluation.errors() | read, values)
+                .with_collation(evaluation.collation());
         return (reading, parsing);
     }
     let reading = Evaluation::new(
@@ -804,17 +816,17 @@ pub(super) fn comparison_values<C: Context>(
     if strict_raises(state, (left, &left_evaluation), (right, &right_evaluation))? {
         // A comparison PostgreSQL refuses for the operand types raises while
         // it parses, before an operand folded at plan time runs.
-        let operands = left_evaluation.raises() | right_evaluation.raises();
+        let operands = left_evaluation.errors() | right_evaluation.errors();
         let raises =
-            operands | comparison_evals(state, left_evaluation, op, right_evaluation).raises;
-        return Ok(Evaluation::raising(Type::Builtin(BuiltinType::Boolean), raises.sqlstate()));
+            operands | comparison_evals(state, left_evaluation, op, right_evaluation).errors;
+        return Ok(Evaluation::failing(Type::Builtin(BuiltinType::Boolean), raises));
     }
     let comparison = if use_relations {
         related(state, (left, left_evaluation), op, (right, right_evaluation))?
     } else {
         comparison_evals(state, left_evaluation, op, right_evaluation)
     };
-    Ok(Evaluation::condition(comparison.outcomes(), comparison.raises))
+    Ok(Evaluation::deciding(comparison.outcomes(), comparison.errors))
 }
 
 /// What the planner makes of an operand of a strict operator.
@@ -945,7 +957,7 @@ pub(super) fn between<C: Context>(
     let high_cmp = related(state, (expr, x), &BinaryOperator::LtEq, (high, high_evaluation))?;
     let outcomes = support::and_outcomes(low_cmp.outcomes(), high_cmp.outcomes());
     let outcomes = if negated { support::not_outcomes(outcomes) } else { outcomes };
-    Ok(Evaluation::condition(outcomes, low_cmp.raises | high_cmp.raises))
+    Ok(Evaluation::deciding(outcomes, low_cmp.errors | high_cmp.errors))
 }
 
 /// The operator of a binary expression, forward.
@@ -1050,7 +1062,7 @@ pub(super) fn and_or<C: Context>(
     let base = state.guarantees.clone();
     let mut prefix = Prefix::start(&base, and);
     let mut outcomes = if and { Outcomes::TRUE } else { Outcomes::FALSE };
-    let mut raises = Raises::Never;
+    let mut raises = Errors::default();
     let construct = if and { "AND" } else { "OR" };
     // A term that decides the chain may be read first, and the engine then
     // skips a term that would raise.
@@ -1084,7 +1096,7 @@ pub(super) fn and_or<C: Context>(
                     }
                     next_outcomes = next_outcomes.union(combine(single, reading));
                 }
-                raises |= evaluation.raises();
+                raises |= evaluation.errors();
             }
             outcomes = next_outcomes;
         } else {
@@ -1094,7 +1106,7 @@ pub(super) fn and_or<C: Context>(
             let evaluation_outcomes = evaluation.outcomes();
             deciding |= if and { evaluation_outcomes.falsity } else { evaluation_outcomes.truth };
             outcomes = combine(outcomes, evaluation_outcomes);
-            raises |= evaluation.raises();
+            raises |= evaluation.errors();
         }
         first = false;
         // The running guarantees feed the next term's correlated reads, so
@@ -1106,7 +1118,7 @@ pub(super) fn and_or<C: Context>(
     if deciding {
         outcomes = outcomes.union(if and { Outcomes::FALSE } else { Outcomes::TRUE });
     }
-    Ok(Evaluation::condition(outcomes, raises))
+    Ok(Evaluation::deciding(outcomes, raises))
 }
 
 fn record_chain_aliases<Handle, Cast>(
@@ -1161,9 +1173,9 @@ pub(super) fn record_chain<'expression, C: Context>(
                     let (right, right_volatility) = evaluations.remove(evaluations.len() - 1);
                     let (left, left_volatility) = evaluations.remove(evaluations.len() - 1);
                     let volatility = left_volatility.max(right_volatility);
-                    let evaluation = Evaluation::condition(
+                    let evaluation = Evaluation::deciding(
                         combine(left.outcomes(), right.outcomes()),
-                        left.raises() | right.raises(),
+                        left.errors() | right.errors(),
                     );
                     if let Some(facts) = state.facts.as_mut() {
                         facts.record(node, &evaluation, volatility);
@@ -1520,9 +1532,9 @@ pub(super) fn unary<C: Context>(
                 return Ok(Evaluation::impossible(Type::Builtin(BuiltinType::Boolean)));
             }
             let outcomes = inner.outcomes();
-            Ok(Evaluation::condition(
+            Ok(Evaluation::deciding(
                 Outcomes { truth: outcomes.falsity, falsity: outcomes.truth, null: outcomes.null },
-                inner.raises(),
+                inner.errors(),
             ))
         }
         UnaryOperator::Minus => negate(state, expr),
@@ -1532,10 +1544,10 @@ pub(super) fn unary<C: Context>(
                 let ty = inner.ty().cloned().map(without_numeric_typmod);
                 return Ok(inner.with_type(ty));
             }
-            Ok(Evaluation::new(
+            Ok(Evaluation::reading(
                 inner.ty().cloned(),
                 inner.may_be_null(),
-                inner.raises() | Raises::Any.when(support::sign_may_raise(&inner, state.context)),
+                inner.errors() | Raises::Any.when(support::sign_may_raise(&inner, state.context)),
                 Values::Unlisted(Unlisted::any()),
             )
             .with_collation(inner.collation()))
@@ -1621,7 +1633,7 @@ fn left_deep<C: Context>(
         }
         let right = forward(state, r)?;
         let mut raises = strict && (acc.always_raises() || right.always_raises());
-        let operand_raises = acc.raises() | right.raises();
+        let operand_raises = acc.errors() | right.errors();
         if raises || planned.is_some() {
             let left_planned = match planned {
                 Some(left_planned) => left_planned,
@@ -1649,8 +1661,8 @@ fn left_deep<C: Context>(
             // while it parses, before an operand folded at plan time runs.
             let typed = |operand: &Evaluation<C::Type>| Evaluation::unknown(operand.ty().cloned());
             let refusal = combine(typed(&acc), typed(&right));
-            let raises = operand_raises | refusal.raises().when(refusal.always_raises());
-            combine(acc, right).with_null(false).with_raises(raises).with_values(Values::none())
+            let raises = operand_raises | refusal.errors().when(refusal.always_raises());
+            combine(acc, right).with_null(false).with_errors(raises).with_values(Values::none())
         } else {
             combine(acc, right)
         };
@@ -1667,7 +1679,7 @@ fn concat_combine<C: Context>(
     if left.is_uninformative() || right.is_uninformative() {
         return Evaluation::unknown(None);
     }
-    let raises = left.raises() | right.raises();
+    let raises = left.errors() | right.errors();
     let null = left.may_be_null() || right.may_be_null();
     if left.is_impossible() || right.is_impossible() {
         return Evaluation::impossible(Type::Builtin(BuiltinType::Text));
@@ -1693,12 +1705,12 @@ fn concat_combine<C: Context>(
     }
     // `||` is strict: a `NULL` side nulls the result.
     if left.is_always_null() || right.is_always_null() {
-        return Evaluation::null(Type::Builtin(BuiltinType::Text)).with_raises(raises);
+        return Evaluation::null(Type::Builtin(BuiltinType::Text)).with_errors(raises);
     }
     if let Some(folded) = state.dialect.concat(left, right, state.context) {
         return folded;
     }
-    Evaluation::new(
+    Evaluation::reading(
         Type::Builtin(BuiltinType::Text),
         null,
         raises,
@@ -1894,24 +1906,24 @@ pub(crate) fn datetime_widened<Handle: Clone + Ord + Debug>(
     let unlisted = || Values::Unlisted(Unlisted::over(Some(target), &[evaluation]));
     if from != BuiltinType::Date || to != BuiltinType::Timestamp(None) {
         let raises =
-            evaluation.raises() | Raises::Only(pg::DATETIME_FIELD_OVERFLOW).when(chain == 0);
-        return Some(Evaluation::new(target.clone(), null, raises, unlisted()));
+            evaluation.errors() | Raises::Only(pg::DATETIME_FIELD_OVERFLOW).when(chain == 0);
+        return Some(Evaluation::reading(target.clone(), null, raises, unlisted()));
     }
     let Values::Listed(listed) = evaluation.values() else {
-        let raises = evaluation.raises() | Raises::Only(pg::DATETIME_FIELD_OVERFLOW);
-        return Some(Evaluation::new(target.clone(), null, raises, unlisted()));
+        let raises = evaluation.errors() | Raises::Only(pg::DATETIME_FIELD_OVERFLOW);
+        return Some(Evaluation::reading(target.clone(), null, raises, unlisted()));
     };
-    let mut raises = evaluation.raises();
+    let mut raises = evaluation.errors();
     let mut values = BTreeSet::new();
     for date in listed.iter().filter_map(PgValue::as_date) {
         match date.to_timestamp() {
             Ok(timestamp) => {
                 values.insert(PgValue::Timestamp(timestamp));
             }
-            Err(error) => raises |= Raises::Only(error.sqlstate()),
+            Err(error) => raises |= Errors::worded(error.sqlstate(), error),
         }
     }
-    Some(Evaluation::new(target.clone(), null, raises, Values::Listed(values)))
+    Some(Evaluation::reading(target.clone(), null, raises, Values::Listed(values)))
 }
 
 /// Resolves arithmetic literals against their numeric operand.
@@ -1932,7 +1944,7 @@ fn arithmetic_sides<C: Context>(
         (ScalarType::UnknownLiteral, ScalarType::UnknownLiteral) => {
             let integer = Type::Builtin(BuiltinType::Integer);
             (
-                reinterpret_unknown(left, Some(&integer), state.context).with_raises(Raises::Any),
+                reinterpret_unknown(left, Some(&integer), state.context).with_errors(Raises::Any),
                 reinterpret_unknown(right, Some(&integer), state.context),
             )
         }
@@ -2034,20 +2046,20 @@ fn negate<C: Context>(
                 })
                 .collect::<Option<BTreeSet<PgValue>>>()
         {
-            return Ok(Evaluation::new(
+            return Ok(Evaluation::reading(
                 ty,
                 inner.may_be_null(),
-                inner.raises(),
+                inner.errors(),
                 Values::Listed(negated),
             ));
         }
         // A `real` or an unlisted float negates to a value of its type the
         // reading does not fold.
         let negated = if category == ScalarType::Float { ty } else { None };
-        return Ok(Evaluation::new(
+        return Ok(Evaluation::reading(
             negated,
             inner.may_be_null(),
-            inner.raises() | Raises::Any.when(support::sign_may_raise(&inner, state.context)),
+            inner.errors() | Raises::Any.when(support::sign_may_raise(&inner, state.context)),
             Values::Unlisted(Unlisted::any()),
         ));
     }
@@ -2056,18 +2068,21 @@ fn negate<C: Context>(
     }
     let null = inner.may_be_null();
     // The negation of an integer type's minimum is out of its range.
-    let out_of_range = inner.raises() | Raises::Only(pg::NUMERIC_VALUE_OUT_OF_RANGE);
+    let out_of_range = inner.errors() | Raises::Only(pg::NUMERIC_VALUE_OUT_OF_RANGE);
     match inner.values() {
         Values::Listed(listed) => {
             let mut out = BTreeSet::new();
-            let mut raises = inner.raises();
+            let mut raises = inner.errors();
             for datum in listed {
                 // A numeric type lists only numeric datums.
                 if let PgValue::Integer(value) = datum {
                     if let ScalarType::Integer(target) = category
                         && *value == *target.range().start()
                     {
-                        raises = out_of_range;
+                        raises |= Errors::new(
+                            pg::NUMERIC_VALUE_OUT_OF_RANGE,
+                            crate::refusal::out_of_range(category),
+                        );
                         continue;
                     }
                     // The negation of the `i64` minimum lies in the wider type.
@@ -2081,11 +2096,11 @@ fn negate<C: Context>(
                     out.insert(PgValue::Numeric(-numeric.clone()));
                 }
             }
-            Ok(Evaluation::new(ty, null, raises, Values::Listed(out)))
+            Ok(Evaluation::reading(ty, null, raises, Values::Listed(out)))
         }
         Values::Unlisted(unlisted) => {
             let (low, high) = (neg_bound(&unlisted.numbers.high), neg_bound(&unlisted.numbers.low));
-            let mut raises = inner.raises();
+            let mut raises = inner.errors();
             if let ScalarType::Integer(target) = category {
                 let min = PgNumeric::from(*target.range().start());
                 if unlisted.numbers.contains(&min) {
@@ -2094,7 +2109,7 @@ fn negate<C: Context>(
             }
             let mut narrowed = unlisted.clone();
             narrowed.numbers = Interval { low, high };
-            Ok(Evaluation::new(ty, null, raises, Values::Unlisted(narrowed)))
+            Ok(Evaluation::reading(ty, null, raises, Values::Unlisted(narrowed)))
         }
     }
     .map(|evaluation| evaluation.with_numeric_scale(numeric_scale))
@@ -2102,7 +2117,7 @@ fn negate<C: Context>(
 
 #[cfg(test)]
 mod tests {
-    use crate::Raises;
+    use crate::{Raises, raises::Errors};
     #[test]
     fn an_enum_domain_does_not_compare_as_its_base_enum() {
         struct Catalog {
@@ -2308,6 +2323,13 @@ mod tests {
     }
 
     #[test]
+    fn a_comparison_read_outside_names_its_errors_without_a_message() {
+        let raises = Raises::Only(sqlstate::pg::NUMERIC_VALUE_OUT_OF_RANGE);
+        let read = super::Comparison::new(super::RowKinds::ANY, raises);
+        assert_eq!((read.raises(), read.errors.message()), (raises, None));
+    }
+
+    #[test]
     fn standard_comparison_of_columns_stays_open() {
         let result = read_default(
             ColumnContext::new()
@@ -2333,7 +2355,7 @@ mod tests {
                 &one,
                 &BinaryOperator::Eq,
                 &one,
-                Raises::Never,
+                Errors::default(),
                 &ColumnContext::new()
             )
             .rows
@@ -2345,7 +2367,7 @@ mod tests {
                 &one,
                 &BinaryOperator::Eq,
                 &two,
-                Raises::Never,
+                Errors::default(),
                 &ColumnContext::new()
             )
             .rows
@@ -2358,7 +2380,7 @@ mod tests {
                 &one,
                 &BinaryOperator::Eq,
                 &one,
-                Raises::Never,
+                Errors::default(),
                 &ColumnContext::new()
             )
             .rows
@@ -2371,7 +2393,7 @@ mod tests {
                 &one,
                 &BinaryOperator::Eq,
                 &two,
-                Raises::Never,
+                Errors::default(),
                 &ColumnContext::new()
             )
             .rows
@@ -2395,7 +2417,7 @@ mod tests {
             &text("a"),
             &BinaryOperator::Eq,
             &text("b"),
-            Raises::Never,
+            Errors::default(),
             &ColumnContext::new(),
         );
         assert_eq!(comparison.rows, RowKinds::ANY);

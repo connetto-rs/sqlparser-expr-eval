@@ -14,7 +14,7 @@ use crate::{
         Category, Comparison, RowKinds, comparison_category, ordered_values, pair_analysis,
         pair_certainties, read_unknown,
     },
-    raises::Parsing,
+    raises::{Errors, Parsing},
     refusal,
     scalar::{self, ScalarType, TextRules, ValueOrder},
 };
@@ -135,7 +135,7 @@ pub(super) fn comparison<C: Context>(
     right: Evaluation<C::Type>,
     context: &C,
 ) -> Comparison {
-    let raises = left.raises() | right.raises();
+    let raises = left.errors() | right.errors();
     // Reading an untyped literal as the other side's type may raise, which
     // PostgreSQL does while it parses.
     let untyped = [left.is_untyped(), right.is_untyped()];
@@ -152,7 +152,7 @@ fn read_sides<C: Context>(
     op: &BinaryOperator,
     right: Evaluation<C::Type>,
     [left_untyped, right_untyped]: [bool; 2],
-    raises: Raises,
+    raises: Errors,
     context: &C,
 ) -> Comparison {
     let refused = |left: &Evaluation<C::Type>, right: &Evaluation<C::Type>| {
@@ -173,7 +173,7 @@ fn read_sides<C: Context>(
         });
         Comparison::refused(pg::UNDEFINED_FUNCTION, message)
     };
-    let raises = raises | left.raises() | right.raises();
+    let raises = raises | left.errors() | right.errors();
     // A `date` compares with a `timestamp` through `date_cmp_timestamp`,
     // which never raises, so the date side only takes the timestamp type.
     let (mut left, mut right) = (left, right);
@@ -193,7 +193,7 @@ fn read_sides<C: Context>(
         }
         let rule = PairRule::of(&left, op, &right, context);
         let unmodelled = !modelled && matches!(rule, PairRule::Open { raises: true });
-        return Comparison::new(RowKinds::NONE, raises)
+        return Comparison::raising(RowKinds::NONE, raises)
             .with_parsing(Parsing { unmodelled, ..Parsing::default() });
     }
     // PostgreSQL picks the operator from the operand types while it parses.
@@ -208,32 +208,38 @@ fn read_sides<C: Context>(
             } else {
                 ComparisonError::IndeterminateCollation
             };
-            Comparison::new(RowKinds::NONE, raises | Raises::Only(conflict.sqlstate()))
+            Comparison::raising(RowKinds::NONE, raises | Raises::Only(conflict.sqlstate()))
         }
         // An unmodelled type may have the operator, with any outcome.
         PairRule::Open { raises: true } => {
-            crate::forward::fold::standard_comparison(&left, op, &right, Raises::Any, context)
-                .with_parsing(Parsing::unmodelled())
+            crate::forward::fold::standard_comparison(
+                &left,
+                op,
+                &right,
+                Raises::Any.into(),
+                context,
+            )
+            .with_parsing(Parsing::unmodelled())
         }
         PairRule::Open { raises: false } | PairRule::TimeInterval => {
-            Comparison::new(RowKinds::ANY, raises)
+            Comparison::raising(RowKinds::ANY, raises)
         }
         PairRule::Bpchar(operator) => {
-            Comparison::new(prepared_rows(&left, operator, &right, true), raises)
+            Comparison::raising(prepared_rows(&left, operator, &right, true), raises)
         }
         PairRule::BpcharText(operator) => {
-            Comparison::new(prepared_rows(&left, operator, &right, false), raises)
+            Comparison::raising(prepared_rows(&left, operator, &right, false), raises)
         }
         PairRule::CrossType { raises: converted } => {
-            Comparison::new(RowKinds::ANY, raises | converted)
+            Comparison::raising(RowKinds::ANY, raises | converted)
         }
         PairRule::Ordered => {
             let rows = ordered_values(left.values(), right.values(), ValueOrder::Values, op);
-            Comparison::new(rows, raises)
+            Comparison::raising(rows, raises)
         }
         PairRule::Float8 => float8_comparison(&left, op, &right, raises, context),
         PairRule::Category(category) => {
-            Comparison::new(pair_analysis(&left, &right, &category, op), raises)
+            Comparison::raising(pair_analysis(&left, &right, &category, op), raises)
         }
     }
 }
@@ -245,7 +251,7 @@ fn float8_comparison<C: Context>(
     left: &Evaluation<C::Type>,
     op: &BinaryOperator,
     right: &Evaluation<C::Type>,
-    raises: Raises,
+    raises: Errors,
     context: &C,
 ) -> Comparison {
     let (left_values, left_raises) = float8_values(left, context);
@@ -264,7 +270,7 @@ fn float8_comparison<C: Context>(
         _ if [left, right].iter().any(|side| lists_float(side.values())) => RowKinds::ANY,
         _ => pair_analysis(left, right, &Category::Number, op),
     };
-    Comparison::new(rows, raises)
+    Comparison::raising(rows, raises)
 }
 
 fn prepared_rows<Handle: Clone + Ord + core::fmt::Debug>(
@@ -293,25 +299,25 @@ fn prepared_rows<Handle: Clone + Ord + core::fmt::Debug>(
 fn float8_values<C: Context>(
     side: &Evaluation<C::Type>,
     context: &C,
-) -> (Option<BTreeSet<PgValue>>, Raises) {
+) -> (Option<BTreeSet<PgValue>>, Errors) {
     let Values::Listed(listed) = side.values() else {
         let numeric = side.scalar(context) == ScalarType::Numeric;
         return (
             None,
-            Raises::Only(ComparisonError::NumericValueOutOfRange.sqlstate()).when(numeric),
+            Raises::Only(ComparisonError::NumericValueOutOfRange.sqlstate()).when(numeric).into(),
         );
     };
     let mut values = BTreeSet::new();
     let mut decided = true;
-    let mut raises = Raises::Never;
+    let mut raises = Errors::default();
     for datum in listed {
         match scalar::float8(datum, side.ty(), context) {
             Ok(value) => {
                 values.insert(PgValue::Float8(value));
             }
-            Err(sqlstate) => {
-                decided &= sqlstate.is_some();
-                raises |= Raises::of(sqlstate);
+            Err(errors) => {
+                decided &= errors.is_some();
+                raises |= errors.unwrap_or(Raises::Any.into());
             }
         }
     }
@@ -560,7 +566,7 @@ mod tests {
             &BinaryOperator::Eq,
             Evaluation::known(PgValue::Integer(5), Type::Builtin(BuiltinType::Integer)),
         );
-        assert!(resolved.raises.may_raise());
+        assert!(resolved.raises().may_raise());
         assert!(!resolved.rows.may_be_true());
         assert!(!resolved.rows.may_be_false());
 
@@ -573,7 +579,7 @@ mod tests {
             &BinaryOperator::Eq,
             numeric(),
         );
-        assert!(!resolved.raises.may_raise());
+        assert!(!resolved.raises().may_raise());
         assert!(resolved.rows.may_be_true());
         assert!(resolved.rows.may_be_false());
 
@@ -590,7 +596,7 @@ mod tests {
             &BinaryOperator::Eq,
             Evaluation::known(PgValue::Boolean(true), Type::Builtin(BuiltinType::Boolean)),
         );
-        assert!(resolved.raises.may_raise());
+        assert!(resolved.raises().may_raise());
 
         // Date and timestamp literals resolve against their columns.
         let date = sql_values::postgres::parse_date("2026-01-01").expect("a valid date");
@@ -651,7 +657,7 @@ mod tests {
             &BinaryOperator::Eq,
             Evaluation::new(None, true, Raises::Never, Values::Unlisted(Unlisted::any())),
         );
-        assert!(resolved.raises.may_raise());
+        assert!(resolved.raises().may_raise());
         assert!(resolved.rows.may_be_true());
         assert!(resolved.rows.may_be_false());
 
@@ -714,7 +720,7 @@ mod tests {
                 Type::Builtin(BuiltinType::Timestamp(None)),
             ),
         );
-        assert!(!resolved.raises.may_raise());
+        assert!(!resolved.raises().may_raise());
         assert!(resolved.rows.may_be_true());
         assert!(resolved.rows.may_be_false());
 
@@ -798,7 +804,7 @@ mod tests {
                 &BinaryOperator::Eq,
                 text_of(named(1, explicit), "b"),
             );
-            assert_eq!(resolved.raises, Raises::Only(sqlstate), "{explicit}");
+            assert_eq!(resolved.raises(), Raises::Only(sqlstate), "{explicit}");
         }
     }
 
@@ -931,7 +937,7 @@ mod tests {
     fn a_non_comparison_operator_between_comparable_values_is_refused() {
         let result = comparison(int(IntegerType::Integer), &BinaryOperator::Plus, numeric());
         assert_eq!(result.rows, crate::RowKinds::NONE);
-        assert!(result.raises.may_raise());
+        assert!(result.raises().may_raise());
     }
 
     #[test]
@@ -1101,7 +1107,7 @@ mod tests {
             let result = comparison(operand(left), &operator, operand(right));
             assert!(result.rows.may_be_true(), "{target}");
             assert!(!result.rows.may_be_false(), "{target}");
-            assert!(!result.raises.may_raise(), "{target}");
+            assert!(!result.raises().may_raise(), "{target}");
         }
     }
 
@@ -1359,12 +1365,12 @@ mod tests {
         };
         let same =
             super::comparison(operand("kinds"), &BinaryOperator::Eq, operand("kinds"), &context);
-        assert!(!same.raises.may_raise());
+        assert!(!same.raises().may_raise());
         assert!(same.rows.may_be_true());
         assert!(!same.rows.may_be_false());
         let distinct =
             super::comparison(operand("kinds"), &BinaryOperator::Eq, operand("states"), &context);
-        assert!(distinct.raises.may_raise());
+        assert!(distinct.raises().may_raise());
         assert!(!distinct.rows.may_be_true());
         assert!(!distinct.rows.may_be_false());
     }

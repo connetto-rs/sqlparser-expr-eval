@@ -10,7 +10,7 @@ use sqlparser::ast::{
 use super::{State, fold, forward, functions};
 use crate::{
     CallArgument, Coercion, Context, Evaluation, MembershipElement, OperatorCoercions, Outcomes,
-    Raises, Type, Unlisted, Values,
+    Raises, Type, Unlisted, Values, raises::Errors,
 };
 
 /// The result of a call or an operator the catalog does not resolve, of
@@ -123,7 +123,7 @@ fn common_call<C: Context>(
     };
     let collation = state.derived_collation(&values);
     if matches!(kind, crate::CommonTypeKind::Greatest | crate::CommonTypeKind::Least) {
-        let raises = values.iter().map(Evaluation::raises).collect::<Raises>()
+        let raises = values.iter().map(Evaluation::errors).collect::<Errors>()
             | Raises::Any.when(values.windows(2).any(|pair| {
                 pair[0].scalar(state.context).is_text()
                     && pair[0].collation() != pair[1].collation()
@@ -141,9 +141,9 @@ fn common_call<C: Context>(
     }
     let mut result = Evaluation::impossible(target.clone());
     let mut reachable = true;
-    let mut raises = Raises::Never;
+    let mut raises = Errors::default();
     for value in values {
-        raises |= value.raises();
+        raises |= value.errors();
         if reachable {
             reachable = value.may_be_null();
             result = result.join(&value.with_null(false));
@@ -153,7 +153,7 @@ fn common_call<C: Context>(
         result
             .with_type(target)
             .with_null(reachable)
-            .with_raises(raises)
+            .with_errors(raises)
             .with_derived_collation(collation, state.context),
     ))
 }
@@ -191,7 +191,7 @@ fn nullif<C: Context>(
         value = value.with_null(true);
     }
     Ok(Some(
-        value.with_raises(comparison.raises()).with_derived_collation(collation, state.context),
+        value.with_errors(comparison.errors()).with_derived_collation(collation, state.context),
     ))
 }
 
@@ -412,7 +412,7 @@ pub(super) fn evaluate<C: Context>(
             } else {
                 crate::support::and_outcomes(low.outcomes(), high.outcomes())
             };
-            Ok(Some(Evaluation::condition(outcomes, low.raises() | high.raises())))
+            Ok(Some(Evaluation::deciding(outcomes, low.errors() | high.errors())))
         }
         Expr::In { expr, target: InTarget::List(list), negated, .. } => {
             membership(state, expression, expr, list, *negated)
@@ -426,9 +426,9 @@ pub(super) fn evaluate<C: Context>(
             let result =
                 row_quantified(state, expr, &BinaryOperator::Eq, query, true, &comparisons)?;
             Ok(Some(if *negated {
-                Evaluation::condition(
+                Evaluation::deciding(
                     crate::support::not_outcomes(result.outcomes()),
-                    result.raises(),
+                    result.errors(),
                 )
             } else {
                 result
@@ -521,7 +521,7 @@ fn operator_values<C: Context>(
                     .map(|value| value.with_type(description.returns));
                 }
                 let comparison = fold::comparison_evals(state, left, &builtin, right);
-                Evaluation::condition(comparison.outcomes(), comparison.raises)
+                Evaluation::deciding(comparison.outcomes(), comparison.errors)
             }
             BinaryOperator::Plus
             | BinaryOperator::Minus
@@ -543,7 +543,7 @@ fn operator_values<C: Context>(
                     None => false,
                 };
                 if nulled {
-                    Evaluation::null(None).with_raises(left.raises() | right.raises())
+                    Evaluation::null(None).with_errors(left.errors() | right.errors())
                 } else {
                     state
                         .dialect
@@ -655,7 +655,7 @@ fn conditional<C: Context>(
     let collation = state.derived_collation(&results);
     let mut result = Evaluation::impossible(target.clone());
     let mut reachable = true;
-    let mut raises = Raises::Never;
+    let mut raises = Errors::default();
     for (position, (branch, value)) in
         conditions.iter().zip(results.iter().skip(offset)).enumerate()
     {
@@ -672,14 +672,14 @@ fn conditional<C: Context>(
             }
             None => state.as_condition("CASE/WHEN", condition),
         };
-        raises |= condition.raises() | value.raises();
+        raises |= condition.errors() | value.errors();
         if reachable && condition.may_be_true() {
             result = result.join(value);
         }
         reachable &= condition.may_be_false() || condition.may_be_null();
     }
     if let Some(default) = results.first().filter(|_| default.is_some()) {
-        raises |= default.raises();
+        raises |= default.errors();
         if reachable {
             result = result.join(default);
         }
@@ -689,7 +689,7 @@ fn conditional<C: Context>(
     Ok(Some(
         result
             .with_type(target)
-            .with_raises(raises)
+            .with_errors(raises)
             .with_derived_collation(collation, state.context),
     ))
 }
@@ -755,12 +755,12 @@ fn quantified<C: Context>(
                 return Ok(Some(Evaluation::unknown(None)));
             }
             let mut elements = Vec::with_capacity(array.elem.len());
-            let mut raises = Raises::Never;
+            let mut raises = Errors::default();
             let mut element_type = None;
             for (expression, conversion) in array.elem.iter().zip(conversions) {
                 let value = forward(state, expression)?;
                 let value = operand(state, value, conversion.as_ref())?;
-                raises |= value.raises();
+                raises |= value.errors();
                 element_type = value.ty().cloned();
                 if value.is_always_null() {
                     elements.push(None);
@@ -775,7 +775,7 @@ fn quantified<C: Context>(
                 sql_values::postgres::PgValue::Array(sql_values::postgres::PgArray::new(elements)),
                 array_type,
             )
-            .with_raises(raises)
+            .with_errors(raises)
         }
     };
     let right = operand(state, right, array.as_ref())?;
@@ -837,11 +837,11 @@ fn pattern_match<C: Context>(
     if let Some(function) = description.function {
         return Ok(Some(function_value(state.context, &function, &values, collation)?));
     }
-    let raises = values.iter().map(Evaluation::raises).collect();
+    let raises: Errors = values.iter().map(Evaluation::errors).collect();
     if values.iter().any(Evaluation::is_always_null) {
         return Ok(Some(
             Evaluation::null(description.returns)
-                .with_raises(raises)
+                .with_errors(raises)
                 .with_derived_collation(collation, state.context),
         ));
     }
@@ -861,17 +861,17 @@ fn compare_array<C: Context>(
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let element_type = right.ty().and_then(|identity| identity.element(state.context));
     let mut outcomes = if right.may_be_null() { Outcomes::NULL } else { Outcomes::NONE };
-    let mut raises = left.raises() | right.raises();
+    let mut raises = left.errors() | right.errors();
     let Values::Listed(arrays) = right.values() else {
         let element = Evaluation::unknown(element_type)
-            .with_raises(Raises::Never)
+            .with_errors(Raises::Never)
             .with_collation(right.collation());
         let compared = operator(state, comparison, left.clone(), element, None)?;
         // Over several elements the quantifier takes an outcome one of them
         // takes, and over none it takes `false` for `ANY` and `true` for `ALL`.
         let empty = if any { Outcomes::FALSE } else { Outcomes::TRUE };
         let outcomes = outcomes.union(empty).union(compared.outcomes());
-        return Ok(Evaluation::condition(outcomes, raises | compared.raises()));
+        return Ok(Evaluation::deciding(outcomes, raises | compared.errors()));
     };
     let left = operand(state, left.clone(), comparison.left.as_ref())?;
     for value in arrays {
@@ -886,7 +886,7 @@ fn compare_array<C: Context>(
             };
             let value = operand(state, value, comparison.right.as_ref())?;
             let compared = operator_values(state, comparison, left.clone(), value, None)?;
-            raises |= compared.raises();
+            raises |= compared.errors();
             reading = if any {
                 crate::support::or_outcomes(reading, compared.outcomes())
             } else {
@@ -895,7 +895,7 @@ fn compare_array<C: Context>(
         }
         outcomes = outcomes.union(reading);
     }
-    Ok(Evaluation::condition(outcomes, raises))
+    Ok(Evaluation::deciding(outcomes, raises))
 }
 
 fn membership<C: Context>(
@@ -913,7 +913,7 @@ fn membership<C: Context>(
     }
     let value = forward(state, tested)?;
     let mut outcomes = if negated { Outcomes::TRUE } else { Outcomes::FALSE };
-    let mut raises = value.raises();
+    let mut raises = value.errors();
     let mut array_values = Vec::new();
     for (expression, member) in list.iter().zip(&resolution.elements) {
         let member_value = forward(state, expression)?;
@@ -926,7 +926,7 @@ fn membership<C: Context>(
                     member_value,
                     Some((tested, expression)),
                 )?;
-                raises |= compared.raises();
+                raises |= compared.errors();
                 outcomes = if negated {
                     crate::support::and_outcomes(outcomes, compared.outcomes())
                 } else {
@@ -946,7 +946,7 @@ fn membership<C: Context>(
         let constructed = construct_array(&array_values, array_type);
         let converted = operand(state, constructed, array.array.as_ref())?;
         let compared = compare_array(state, &array.comparison, &value, &converted, !negated)?;
-        raises |= compared.raises();
+        raises |= compared.errors();
         outcomes = if negated {
             crate::support::and_outcomes(outcomes, compared.outcomes())
         } else {
@@ -955,30 +955,30 @@ fn membership<C: Context>(
     } else if !array_values.is_empty() {
         return Ok(Some(Evaluation::unknown(Type::Builtin(BuiltinType::Boolean))));
     }
-    Ok(Some(Evaluation::condition(outcomes, raises)))
+    Ok(Some(Evaluation::deciding(outcomes, raises)))
 }
 
 fn construct_array<Handle: Clone + Ord + core::fmt::Debug>(
     values: &[Evaluation<Handle>],
     target: Option<Type<Handle>>,
 ) -> Evaluation<Handle> {
-    let raises: Raises = values.iter().map(Evaluation::raises).collect();
+    let raises: Errors = values.iter().map(Evaluation::errors).collect();
     let mut elements = Vec::with_capacity(values.len());
     for value in values {
         if value.always_raises() {
-            return Evaluation::raising(target, raises.sqlstate());
+            return Evaluation::failing(target, raises);
         }
         if value.is_always_null() {
             elements.push(None);
         } else if let Some(value) = value.constant() {
             elements.push(Some(value.clone()));
         } else {
-            return Evaluation::unknown(target).with_null(false).with_raises(raises);
+            return Evaluation::unknown(target).with_null(false).with_errors(raises);
         }
     }
     Evaluation::known(
         sql_values::postgres::PgValue::Array(sql_values::postgres::PgArray::new(elements)),
         target,
     )
-    .with_raises(raises)
+    .with_errors(raises)
 }
