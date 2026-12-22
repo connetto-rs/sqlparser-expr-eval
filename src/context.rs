@@ -3,7 +3,7 @@
 use alloc::{borrow::Cow, string::String, vec::Vec};
 use core::{convert::Infallible, fmt::Debug};
 
-use sqlparser::ast::{DataType, Expr, Function, ObjectName, Query, Select};
+use sqlparser::ast::{Cte, DataType, Expr, Function, ObjectName, Query, Select};
 
 use super::{Evaluation, Guarantees, TextRules, Type, builtin_type};
 use crate::{Parsing, Raises};
@@ -824,6 +824,30 @@ pub trait Context {
 
     /// Leaves the innermost select [`Context::enter_select`] entered.
     fn leave_select(&mut self) {}
+
+    /// Declares `ctes`, common table expressions of one `WITH` clause, so that
+    /// a `FROM` naming one reads it rather than a table or an expression
+    /// declared before it, until the matching [`Context::leave_ctes`]. Their
+    /// own queries read the scopes around the declaration, and each of `ctes`
+    /// too when `recursive`. A context that cannot read one still answers
+    /// `false` to an [`Context::enter_select`] naming it, since the name
+    /// reaches no table.
+    ///
+    /// [`crate::bare_literals`] declares the expressions of a `WITH RECURSIVE`
+    /// together before it reads their queries, and those of a plain `WITH` one
+    /// by one, each after its own query, asking only where every `SELECT`
+    /// around the clause was entered.
+    ///
+    /// # Errors
+    ///
+    /// Returns the context's error when resolution fails, declaring nothing.
+    fn enter_ctes(&mut self, ctes: &[Cte], recursive: bool) -> Result<(), Self::Error> {
+        let _ = (ctes, recursive);
+        Ok(())
+    }
+
+    /// Drops the declaration of the innermost [`Context::enter_ctes`].
+    fn leave_ctes(&mut self) {}
 
     /// Resolves a cast or typed literal's type.
     fn data_type(&self, data_type: &DataType) -> Option<Type<Self::Type>> {
