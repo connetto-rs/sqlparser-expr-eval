@@ -69,19 +69,8 @@ pub(super) fn cast<C: Context>(
             if fold.raises == missing {
                 parsing |= Parsing::refusing(missing);
             } else if source.scalar(context) == ScalarType::UnknownLiteral {
-                parsing |= match to.as_ref().and_then(Type::builtin) {
-                    // PostgreSQL reads the literal without the modifier and
-                    // checks it as the cast runs.
-                    Some(BuiltinType::Numeric(Some(_))) => {
-                        let unmodified = Type::Builtin(BuiltinType::Numeric(None));
-                        let input = scalar::cast_datums(listed, |datum| {
-                            scalar::cast(datum, source.ty(), Some(&unmodified), context)
-                        });
-                        let refused = !input.null && !input.undecided && input.values.is_empty();
-                        Parsing { raises: input.raises, refused }
-                    }
-                    _ => Parsing { raises: read, refused: !null && values.is_empty() },
-                };
+                let refused = !null && values.is_empty();
+                parsing |= literal_parsing(source, to.as_ref(), read, refused, context);
             }
             values
         }
@@ -137,6 +126,31 @@ pub(super) fn cast<C: Context>(
         }
     }
     evaluation.with_parsing(parsing)
+}
+
+/// What PostgreSQL raises reading the untyped literal `source` as `to` while
+/// it parses, where the cast raises `read` and always does when `refused`.
+fn literal_parsing<C: Context>(
+    source: &Evaluation<C::Type>,
+    to: Option<&Type<C::Type>>,
+    read: Raises,
+    refused: bool,
+    context: &C,
+) -> Parsing {
+    // PostgreSQL reads the literal without the modifier and checks it as the
+    // cast runs.
+    let unmodified = Type::Builtin(BuiltinType::Numeric(None));
+    let (raises, refused) = match (to.and_then(Type::builtin), source.values()) {
+        (Some(BuiltinType::Numeric(Some(_))), Values::Listed(listed)) => {
+            let input = scalar::cast_datums(listed, |datum| {
+                scalar::cast(datum, source.ty(), Some(&unmodified), context)
+            });
+            let refused = !input.null && !input.undecided && input.values.is_empty();
+            (input.raises, refused)
+        }
+        _ => (read, refused),
+    };
+    if refused && raises.may_raise() { Parsing::refusing(raises) } else { Parsing::may(raises) }
 }
 
 /// The values a cast of `source` to `to` takes when they are not listed. A

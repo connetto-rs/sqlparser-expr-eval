@@ -142,7 +142,9 @@ pub(super) fn comparison<C: Context>(
     // Reading an untyped literal as the other side's type may raise, which
     // PostgreSQL does while it parses.
     let (left, right, parsing) = resolve_unknown_sides(left, right, context);
-    read_sides(left, op, right, raises, context).with_parsing(parsing)
+    let compared = read_sides(left, op, right, raises, context);
+    // PostgreSQL finds the operator before it reads the literal.
+    if compared.parsing.refused { compared } else { compared.with_parsing(parsing) }
 }
 
 /// [`comparison`] of the operands with their untyped literals read.

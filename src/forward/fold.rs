@@ -1837,11 +1837,12 @@ fn arithmetic_sides<C: Context>(
     left: Evaluation<C::Type>,
     right: Evaluation<C::Type>,
 ) -> (Evaluation<C::Type>, Evaluation<C::Type>) {
+    let number = |scalar: ScalarType| scalar.is_number() || scalar == ScalarType::Float;
     match (left.scalar(state.context), right.scalar(state.context)) {
-        (ScalarType::UnknownLiteral, right_scalar) if right_scalar.is_number() => {
+        (ScalarType::UnknownLiteral, right_scalar) if number(right_scalar) => {
             (state.reinterpret_unknown(left, right.ty()), right)
         }
-        (left_scalar, ScalarType::UnknownLiteral) if left_scalar.is_number() => {
+        (left_scalar, ScalarType::UnknownLiteral) if number(left_scalar) => {
             let right = state.reinterpret_unknown(right, left.ty());
             (left, right)
         }
