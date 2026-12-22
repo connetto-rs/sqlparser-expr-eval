@@ -16,6 +16,7 @@ mod dialect;
 mod domain;
 mod forward;
 mod guarantees;
+mod integer_comparison;
 mod literal_casts;
 mod literal_type;
 #[cfg(feature = "std")]
@@ -58,6 +59,7 @@ pub use forward::{
     function_volatility,
 };
 pub use guarantees::{Guarantees, Subject};
+pub use integer_comparison::{IntegerComparison, integer_comparison};
 pub use literal_casts::{bare_literals, minimal_parentheses};
 pub use literal_type::literal_type;
 #[cfg(feature = "std")]

@@ -367,7 +367,7 @@ fn hull_of(listed: &BTreeSet<PgValue>) -> Unlisted {
 
 /// The smallest integer at or above `bound` taken as a lower bound, `None`
 /// when it is unbounded or out of `i64`.
-fn integer_low(bound: &Bound<PgNumeric>) -> Option<i64> {
+pub(crate) fn integer_low(bound: &Bound<PgNumeric>) -> Option<i64> {
     match bound {
         Bound::Unbounded => None,
         Bound::Included(value) => {
@@ -383,7 +383,7 @@ fn integer_low(bound: &Bound<PgNumeric>) -> Option<i64> {
 
 /// The largest integer at or below `bound` taken as an upper bound, `None`
 /// when it is unbounded or out of `i64`.
-fn integer_high(bound: &Bound<PgNumeric>) -> Option<i64> {
+pub(crate) fn integer_high(bound: &Bound<PgNumeric>) -> Option<i64> {
     match bound {
         Bound::Unbounded => None,
         Bound::Included(value) => {
