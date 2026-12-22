@@ -26,7 +26,7 @@ use super::{
     fold::{self, Compared, RowKinds, comparison_evals},
     forward,
 };
-use crate::Raises;
+use crate::{Raises, raises::Parsing};
 
 /// The forward evaluation of a function call.
 #[inline(never)]
@@ -1611,7 +1611,8 @@ pub(super) fn case<C: Context>(
         let (joined, refused) = joined_type(ty.as_ref(), result.ty(), state.context);
         ty = joined;
         raises |= Raises::Only(pg::DATATYPE_MISMATCH).when(refused);
-        results.push((result, end_reachable));
+        // PostgreSQL joins and converts the `ELSE` result before the others.
+        results.insert(0, (result, end_reachable));
     } else if end_reachable {
         null = true;
     }
@@ -1692,20 +1693,26 @@ pub(super) fn in_target<C: Context>(
                     .map(|kind| *kind == Member::Constant || (nested && *kind == Member::Nested))
                     .collect()
             };
-            let mut read =
-                |constant: &[bool]| list_reading(state, &value, &members, constant, ty.as_ref());
+            let read = |state: &mut State<'_, C>, constant: &[bool]| {
+                list_reading(state, &value, &members, constant, ty.as_ref())
+            };
             // A nested query may or may not read a column of the outer row,
             // so one such member is read both ways and several leave the
             // list open.
             let (o, read_raises) =
                 match kinds.iter().filter(|kind| **kind == Member::Nested).count() {
-                    0 => read(&constant(false)),
+                    0 => read(state, &constant(false)),
                     1 => {
-                        let (outer, outer_raises) = read(&constant(false));
-                        let (own, own_raises) = read(&constant(true));
+                        // The two readings compare the members in two orders.
+                        state.ordered = false;
+                        let (outer, outer_raises) = read(state, &constant(false));
+                        let (own, own_raises) = read(state, &constant(true));
                         (outer.union(own), outer_raises | own_raises)
                     }
-                    _ => (Outcomes::ANY, Raises::Any),
+                    _ => {
+                        state.parse(Parsing::unmodelled());
+                        (Outcomes::ANY, Raises::Any)
+                    }
                 };
             (o, raises | read_raises)
         }
@@ -1844,13 +1851,18 @@ fn list_reading<C: Context>(
     let cast = common.as_ref().map(|common| untyped(state, value, common.as_ref()));
     let mut outcomes = Outcomes::FALSE;
     let mut raises = pairwise.raises();
-    for (member, constant) in members.iter().zip(constant) {
-        let (value, member) = match (&common, &cast) {
-            (Some(common), Some(cast)) if *constant => {
-                (cast, coerce_to(state, member.clone(), common.as_ref()))
-            }
-            _ => (&pairwise, untyped(state, member, joined)),
-        };
+    // PostgreSQL casts and compares the array before the other members.
+    let mut pairs = Vec::with_capacity(members.len());
+    let in_array = |constant: bool| constant && common.is_some();
+    if let (Some(common), Some(cast)) = (&common, &cast) {
+        for (member, _) in members.iter().zip(constant).filter(|(_, constant)| **constant) {
+            pairs.push((cast, coerce_to(state, member.clone(), common.as_ref())));
+        }
+    }
+    for (member, _) in members.iter().zip(constant).filter(|(_, constant)| !in_array(**constant)) {
+        pairs.push((&pairwise, untyped(state, member, joined)));
+    }
+    for (value, member) in pairs {
         raises |= value.raises() | member.raises();
         let compared = comparison_evals(state, value.clone(), &BinaryOperator::Eq, member);
         raises |= compared.raises;
@@ -1882,6 +1894,9 @@ pub(super) fn like<C: Context>(
     };
     let mut raises = value.raises() | pattern.raises();
     let mut error = !text(&value.scalar(state.context)) || !text(&pattern.scalar(state.context));
+    if error {
+        state.parse(Parsing::unmodelled());
+    }
     if value.is_impossible()
         || pattern.is_impossible()
         || escape.as_ref().is_some_and(Evaluation::is_impossible)
@@ -1967,6 +1982,7 @@ pub(super) fn any_all<C: Context>(
         if !matches!(syntax::unnest(right), Expr::Subquery(_)) {
             forward(state, right)?;
         }
+        state.parse(Parsing::unmodelled());
         return Ok(unknown_outcome(Raises::Any));
     }
     if let Expr::Subquery(subquery) = syntax::unnest(right)
@@ -2019,6 +2035,9 @@ fn value_any_all<C: Context>(
             raises |= Raises::Any.when(unjoined);
             if !row && let Some(refused) = state.no_common_type(&evaluations) {
                 return Ok(refused.with_type(Type::Builtin(BuiltinType::Boolean)));
+            }
+            if row || unjoined {
+                state.parse(Parsing::unmodelled());
             }
             let derived = state.derived_collation(&evaluations);
             if derived.mismatch == CollationMismatch::Certain {
@@ -2382,6 +2401,7 @@ fn subquery_comparison<C: Context>(
     operand: &Expr,
 ) -> Result<SubqueryComparison<C::Type>, C::Error> {
     let qe = state.context.query(subquery, state.guarantees)?;
+    state.unmodelled_query(qe.error);
     // A `ROW(...)` call the dialect does not read may be a row of any width.
     let columns =
         qe.columns.filter(|columns| columns.len() == 1 || !crate::predicate::is_row_call(operand));
@@ -2428,6 +2448,7 @@ pub(super) fn row_subquery<C: Context>(
         return Ok(Evaluation::impossible(Type::Builtin(BuiltinType::Boolean)));
     }
     let qe = state.context.query(subquery, state.guarantees)?;
+    state.unmodelled_query(qe.error);
     let Some(columns) = qe.columns else {
         let raises = Raises::Any.when(qe.error) | values.iter().map(Evaluation::raises).collect();
         let unknown = Values::Unlisted(Unlisted::any());
@@ -2491,6 +2512,7 @@ pub(super) fn exists<C: Context>(
     negated: bool,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let qe = state.context.query(subquery, state.guarantees)?;
+    state.unmodelled_query(qe.error);
     let o = Outcomes { truth: qe.rows.one || qe.rows.many, falsity: qe.rows.none, null: false };
     let o = if negated { support::not_outcomes(o) } else { o };
     Ok(Evaluation::condition(o, Raises::Any.when(qe.error)))
@@ -2502,6 +2524,7 @@ pub(super) fn scalar_subquery<C: Context>(
     query: &Query,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let qe = state.context.query(query, state.guarantees)?;
+    state.unmodelled_query(qe.error);
     let Some(column) = qe.columns.as_ref().and_then(|columns| columns.first()) else {
         return Ok(
             Evaluation::unknown(None).with_raises(Raises::Any.when(qe.error || qe.rows.many))

@@ -3320,6 +3320,54 @@ fn an_operator_resolved_inside_a_construct_refuses_it() {
     assert_eq!(absent.outcomes(), Outcomes::TRUE);
 }
 
+/// The SQLSTATE of the refusal PostgreSQL 18.7 meets first in each of these
+/// over an empty table.
+#[test]
+fn the_first_refusal_postgresql_meets_is_the_one_answered() {
+    let columns = || {
+        Ctx::with_columns(
+            [
+                ("n", BuiltinType::Bigint),
+                ("s", BuiltinType::Text),
+                ("b", BuiltinType::Boolean),
+                ("d", BuiltinType::Date),
+                ("f", BuiltinType::DoublePrecision),
+                ("payload", BuiltinType::Json),
+                ("bin", BuiltinType::Jsonb),
+            ]
+            .into_iter()
+            .map(|(name, ty)| (name.into(), column(Type::Builtin(ty), true)))
+            .collect(),
+        )
+    };
+    let misread = [
+        ("f % 'x' IS NULL", Some("42883")),
+        ("'x' % f IS NULL", Some("42883")),
+        ("n = 'abc' OR payload = '{}'", Some("22P02")),
+        ("payload = '{}' OR n = 'abc'", Some("42883")),
+        ("n = 'abc' OR TRUE OR payload = '{}'", Some("22P02")),
+        ("payload = '{}' OR 1 = 1 OR n = 'abc'", Some("42883")),
+        ("1 = TRUE OR n = 'abc' OR TRUE", Some("42883")),
+        ("n BETWEEN b AND 'abc'", Some("42883")),
+        ("n BETWEEN 'abc' AND b", Some("22P02")),
+        ("n = TRUE AND CAST(n AS json) IS NULL", Some("42883")),
+        ("CASE WHEN payload = '{}' THEN 1 ELSE b END IS NULL", Some("42883")),
+        ("COALESCE(n, payload = '{}') IS NULL", Some("42883")),
+        ("COALESCE(n, b, payload = '{}') IS NULL", Some("42883")),
+        ("n = 'abc' OR s COLLATE \"C\" = s COLLATE \"POSIX\"", Some("22P02")),
+        ("n IN (1, 'abc', b)", Some("22P02")),
+    ]
+    .into_iter()
+    .filter_map(|(sql, expected)| {
+        let refusal = read(columns(), sql).parse_refusal();
+        let sqlstate = refusal.map(|raises| raises.sqlstate().map(|sqlstate| sqlstate.to_string()));
+        (sqlstate != expected.map(|expected| Some(expected.to_string())))
+            .then(|| format!("{sql}: {sqlstate:?}, not {expected:?}"))
+    })
+    .collect::<Vec<_>>();
+    assert!(misread.is_empty(), "{misread:#?}");
+}
+
 /// An engine that takes a row after `ANY` reads its untyped side as the type
 /// of the other, where PostgreSQL refuses the row.
 #[test]

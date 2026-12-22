@@ -353,7 +353,7 @@ pub(super) fn collate<C: Context>(
     Ok(if operand.collatable(state.context) {
         operand.with_collation(rules)
     } else {
-        operand.with_raises(Raises::Any)
+        operand.with_raises(Raises::Any).with_parsing(Parsing::unmodelled())
     })
 }
 

@@ -74,6 +74,7 @@ pub(super) fn name_recognised<C: Context>(
     let first = argument_evaluations.first()?;
     // `NULLIF` compares its arguments through `=` while PostgreSQL parses
     // the call, where the others join theirs into a common type.
+    let mut parsing = Parsing::default();
     if let ("nullif", [left, right]) = (name, argument_evaluations) {
         let equals = &sqlparser::ast::BinaryOperator::Eq;
         let compared = super::comparison::comparison(left.clone(), equals, right.clone(), context);
@@ -83,6 +84,7 @@ pub(super) fn name_recognised<C: Context>(
                     .with_parsing(compared.parsing),
             );
         }
+        parsing.unmodelled = compared.parsing.unmodelled;
     }
     let Some((resolved, unsure)) = resolved_type(argument_evaluations, context) else {
         let sqlstate = unjoined(argument_evaluations, context);
@@ -125,15 +127,14 @@ pub(super) fn name_recognised<C: Context>(
             let unreadable = argument_evaluations
                 .iter()
                 .zip(&coerced)
-                .filter(|(argument, coerced)| {
+                .find(|(argument, coerced)| {
                     argument.scalar(context) == ScalarType::UnknownLiteral
                         && coerced.always_raises()
                 })
-                .fold(Raises::Never, |unreadable, (_, coerced)| unreadable | coerced.raises());
-            if unreadable.may_raise() {
+                .map(|(_, coerced)| Parsing::refusing(coerced.raises()));
+            if let Some(unreadable) = unreadable {
                 return Some(
-                    Evaluation::raising(ty, unreadable.sqlstate())
-                        .with_parsing(Parsing::refusing(unreadable)),
+                    Evaluation::raising(ty, unreadable.raises.sqlstate()).with_parsing(unreadable),
                 );
             }
             coerced.as_slice()
@@ -160,7 +161,7 @@ pub(super) fn name_recognised<C: Context>(
         "coalesce" => Some(coalesce(arguments, ty, raises)),
         _ => Some(extremum(name == "least", arguments, ty, raises, context)),
     }
-    .map(|evaluation| evaluation.with_derived_collation(collation, context))
+    .map(|evaluation| evaluation.with_parsing(parsing).with_derived_collation(collation, context))
 }
 
 /// The SQL value functions, keywords PostgreSQL reads as a value of a fixed

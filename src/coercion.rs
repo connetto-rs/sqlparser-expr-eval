@@ -49,7 +49,7 @@ pub(crate) fn read<C: Context>(
             CoercionStep::LiteralInput { type_name } => {
                 let input = if value.scalar(context) == ScalarType::UnknownLiteral {
                     let (input, read) = read_unknown(value, Some(type_name), context);
-                    parsing |= read;
+                    parsing = parsing.then(read);
                     input
                 } else {
                     value
