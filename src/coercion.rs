@@ -221,7 +221,7 @@ fn function_value<C: Context>(
     ))
 }
 
-fn convert<C: Context>(
+pub(crate) fn convert<C: Context>(
     context: &C,
     value: Evaluation<C::Type>,
     target: &Type<C::Type>,

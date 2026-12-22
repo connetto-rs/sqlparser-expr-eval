@@ -7,6 +7,7 @@ mod comparison;
 mod pattern;
 mod prepared;
 mod regex;
+mod strings;
 mod syntax;
 
 use alloc::{collections::BTreeSet, format};
@@ -28,6 +29,7 @@ use sqlparser::{
     ast::{BinaryOperator, CastKind, DataType, Expr, Function, UnaryOperator},
     dialect::PostgreSqlDialect,
 };
+pub(crate) use strings::{string_converted, string_type, unmodified};
 
 use crate::{
     Comparison, Context, Interval, Order, Type,

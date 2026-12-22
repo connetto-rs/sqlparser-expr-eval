@@ -16,7 +16,10 @@ use super::{
     State, forward,
     functions::{coerce_to, joined_type},
 };
-use crate::{CastResolution, Raises};
+use crate::{
+    CastResolution, Raises,
+    postgres::{string_converted, string_type, unmodified},
+};
 
 /// How many arrays an operation over listed operands lists before its
 /// result reads as unlisted.
@@ -60,7 +63,7 @@ pub(super) fn constructor<C: Context>(
         ty = Some(Type::Builtin(BuiltinType::Text));
     }
     if elements.iter().any(|element| element.ty() != ty.as_ref()) {
-        ty = ty.map(super::fold::without_numeric_typmod);
+        ty = ty.map(|ty| crate::postgres::unmodified(&ty, state.context));
     }
     let array_type = ty.as_ref().and_then(|ty| ty.array(state.context));
     let elements: Vec<Evaluation<C::Type>> =
@@ -391,6 +394,19 @@ pub(super) fn multidimensional<C: Context>(
     if refused || !ty.as_ref().is_some_and(|ty| ty.scalar(context).is_array()) {
         return Evaluation::raising(ty, None);
     }
+    let read: Vec<Evaluation<C::Type>>;
+    let elements = match &ty {
+        Some(target) if elements.iter().any(|element| element.ty() != Some(target)) => {
+            read = elements
+                .iter()
+                .map(|element| {
+                    string_converted(element, target, context).unwrap_or_else(|| element.clone())
+                })
+                .collect();
+            read.as_slice()
+        }
+        _ => elements,
+    };
     let raises = elements.iter().map(Evaluation::raises).collect();
     let constants: Option<Vec<&PgArray>> = elements
         .iter()
@@ -477,23 +493,43 @@ pub(super) fn concat<C: Context>(
         Concat::Cat => other.ty().and_then(|ty| ty.element(context)),
         Concat::Append | Concat::Prepend => other.ty().cloned(),
     };
-    let (joined, refused) = joined_type(element.as_ref(), other_element.as_ref(), context);
+    let (first, second) = if left_array {
+        (element.as_ref(), other_element.as_ref())
+    } else {
+        (other_element.as_ref(), element.as_ref())
+    };
+    let (joined, refused) = joined_type(first, second, context);
     let ty = if joined.as_ref() == element.as_ref() {
         array.ty().cloned()
     } else {
         joined.as_ref().and_then(|ty| ty.array(context))
-    };
+    }
+    .map(|ty| unmodified(&ty, context));
     let open_types =
         element.as_ref().map_or(ScalarType::Unknown, |ty| ty.scalar(context)).is_unmodelled()
             || other_element
                 .as_ref()
                 .map_or(ScalarType::Unknown, |ty| ty.scalar(context))
                 .is_unmodelled();
+    // Two string types always join.
+    let strings = [&element, &other_element]
+        .into_iter()
+        .all(|ty| ty.as_ref().is_some_and(|ty| string_type(ty, context).is_some()));
+    let open_types = open_types && !strings;
     if refused && !open_types {
         // PostgreSQL has no `||` between the two types.
         return Some(Evaluation::raising(ty, Some(pg::UNDEFINED_FUNCTION)));
     }
     let raises = array.raises() | other.raises() | Raises::Any.when(open_types);
+    // Both sides are read under the common element type.
+    let element = ty.as_ref().and_then(|ty| ty.element(context));
+    let read = |side: &Evaluation<C::Type>| {
+        let target = if side.scalar(context).is_array() { &ty } else { &element };
+        string_converted(side, target.as_ref()?, context)
+    };
+    let read_array = read(array);
+    let array = read_array.as_ref().unwrap_or(array);
+    let other = read(&other).unwrap_or(other);
     let (left, right) = if left_array { (array, &other) } else { (&other, array) };
     // `array_cat` is `NULL` only for two `NULL`s, and the other two never.
     let null = matches!(form, Concat::Cat) && left.may_be_null() && right.may_be_null();

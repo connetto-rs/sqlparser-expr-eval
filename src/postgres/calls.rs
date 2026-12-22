@@ -6,6 +6,7 @@ use core::cmp::Ordering;
 use sql_values::postgres::{BuiltinType, PgValue, TimePrecision};
 use sqlstate::pg;
 
+use super::strings::{common_string, nullif_operands, string_converted, string_type, unmodified};
 use crate::{
     Raises,
     context::Context,
@@ -88,6 +89,10 @@ pub(super) fn name_recognised<C: Context>(
         }
         parsing.unmodelled = compared.parsing.unmodelled;
     }
+    let operands = match (name, argument_evaluations) {
+        ("nullif", [left, right]) => nullif_operands(left, right, context),
+        _ => None,
+    };
     let Some((resolved, unsure)) = resolved_type(argument_evaluations, context) else {
         let sqlstate = unjoined(argument_evaluations, context);
         let construct = name.to_ascii_uppercase();
@@ -95,29 +100,10 @@ pub(super) fn name_recognised<C: Context>(
             crate::refusal::common_type(&construct, argument_evaluations, sqlstate, context);
         return Some(Evaluation::refused(first.ty().cloned(), sqlstate, message));
     };
-    let ty = if name == "nullif"
-        && (matches!(first.scalar(context), ScalarType::Date | ScalarType::Integer(_))
-            && resolved.as_ref().is_some_and(|ty| {
-                ty.scalar(context) != ScalarType::Numeric && ty.scalar(context) != ScalarType::Float
-            })
-            || matches!(
-                (first.ty(), resolved.as_ref()),
-                (
-                    Some(Type::Builtin(BuiltinType::Numeric(_))),
-                    Some(Type::Builtin(BuiltinType::Numeric(_)))
-                ) | (
-                    Some(Type::Builtin(BuiltinType::NumericArray(_))),
-                    Some(Type::Builtin(BuiltinType::NumericArray(_)))
-                )
-            )) {
-        first.ty().cloned()
-    } else if name == "nullif"
-        && first.scalar(context) == ScalarType::Numeric
-        && resolved.as_ref().is_some_and(|ty| ty.scalar(context) == ScalarType::Float)
-    {
-        Some(Type::Builtin(BuiltinType::DoublePrecision))
-    } else {
-        resolved
+    let ty = match &operands {
+        Some((left, _)) => Some(left.clone()),
+        None if name == "nullif" => nullif_type(first, resolved, context),
+        None => resolved,
     };
     // Every argument is read as the resolved type, and an untyped literal
     // its input function cannot read refuses the whole call while
@@ -127,9 +113,14 @@ pub(super) fn name_recognised<C: Context>(
         .iter()
         .any(|argument| converts(argument, ty.as_ref(), context))
     {
+        let compared = operands.as_ref().map(|(_, right)| right);
         coerced = argument_evaluations
             .iter()
-            .map(|argument| coerce(argument, ty.as_ref(), context))
+            .enumerate()
+            .map(|(position, argument)| {
+                let target = compared.filter(|_| position == 1).or(ty.as_ref());
+                coerce(argument, target, context)
+            })
             .collect();
         let unreadable = argument_evaluations
             .iter()
@@ -152,7 +143,7 @@ pub(super) fn name_recognised<C: Context>(
         argument_evaluations
     };
     // `NULLIF` compares its arguments through `=`, which PostgreSQL has
-    // between no `text` and `varchar` arrays, both read as `text` here.
+    // between no `text` and `varchar` arrays, though the two join.
     let text_arrays = name == "nullif"
         && argument_evaluations.iter().all(|argument| {
             argument
@@ -172,6 +163,36 @@ pub(super) fn name_recognised<C: Context>(
         _ => Some(extremum(name == "least", arguments, ty, raises, context)),
     }
     .map(|evaluation| evaluation.with_parsing(parsing).with_derived_collation(collation, context))
+}
+
+/// The type of a `NULLIF` over no two strings, whose `=` reads `first` as its
+/// own type or as the `resolved` common one.
+fn nullif_type<C: Context>(
+    first: &Evaluation<C::Type>,
+    resolved: Option<Type<C::Type>>,
+    context: &C,
+) -> Option<Type<C::Type>> {
+    let own = first.scalar(context);
+    let common = resolved.as_ref().map(|ty| ty.scalar(context));
+    let keeps_own = matches!(own, ScalarType::Date | ScalarType::Integer(_))
+        && common.is_some_and(|common| !matches!(common, ScalarType::Numeric | ScalarType::Float))
+        || matches!(
+            (first.ty(), resolved.as_ref()),
+            (
+                Some(Type::Builtin(BuiltinType::Numeric(_))),
+                Some(Type::Builtin(BuiltinType::Numeric(_)))
+            ) | (
+                Some(Type::Builtin(BuiltinType::NumericArray(_))),
+                Some(Type::Builtin(BuiltinType::NumericArray(_)))
+            )
+        );
+    if keeps_own {
+        first.ty().cloned()
+    } else if own == ScalarType::Numeric && common == Some(ScalarType::Float) {
+        Some(Type::Builtin(BuiltinType::DoublePrecision))
+    } else {
+        resolved
+    }
 }
 
 /// The SQL value functions, keywords PostgreSQL reads as a value of a fixed
@@ -316,7 +337,9 @@ fn converts<C: Context>(
     ty: Option<&Type<C::Type>>,
     context: &C,
 ) -> bool {
-    if ty.is_some_and(|ty| datetime_widens(argument.ty(), ty)) {
+    if ty.is_some_and(|ty| datetime_widens(argument.ty(), ty))
+        || string_reads(argument, ty, context)
+    {
         return true;
     }
     let target = ty.map_or(ScalarType::Unknown, |ty| ty.scalar(context));
@@ -327,14 +350,28 @@ fn converts<C: Context>(
     }
 }
 
+/// Whether the string argument is read as another string type `ty`.
+fn string_reads<C: Context>(
+    argument: &Evaluation<C::Type>,
+    ty: Option<&Type<C::Type>>,
+    context: &C,
+) -> bool {
+    argument.ty() != ty
+        && [argument.ty(), ty]
+            .iter()
+            .all(|side| side.is_some_and(|side| string_type(side, context).is_some()))
+}
+
 /// The argument read as `ty`.
 fn coerce<C: Context>(
     argument: &Evaluation<C::Type>,
     ty: Option<&Type<C::Type>>,
     context: &C,
 ) -> Evaluation<C::Type> {
-    if let Some(widened) = ty.and_then(|ty| datetime_widened(argument, ty)) {
-        return widened;
+    if let Some(converted) = ty.and_then(|ty| {
+        datetime_widened(argument, ty).or_else(|| string_converted(argument, ty, context))
+    }) {
+        return converted;
     }
     let target = ty.map_or(ScalarType::Unknown, |ty| ty.scalar(context));
     match argument.scalar(context) {
@@ -440,7 +477,7 @@ where
         };
     }
     if argument_evaluations.into_iter().any(|evaluation| evaluation.ty() != resolved.as_ref()) {
-        resolved = resolved.map(crate::forward::fold::without_numeric_typmod);
+        resolved = resolved.map(|ty| unmodified(&ty, context));
     }
     Some((if seen { resolved } else { Some(Type::Builtin(BuiltinType::Text)) }, unsure))
 }
@@ -461,6 +498,11 @@ pub(crate) fn common_type<C: Context>(
     }
     let left = current.scalar(context);
     let right = ty.scalar(context);
+    if let (false, false, Some(chosen), Some(next)) =
+        (left.is_array(), right.is_array(), string_type(current, context), string_type(ty, context))
+    {
+        return Some((Some(Type::Builtin(common_string(chosen, next))), false));
+    }
     let number = |category: ScalarType| category.is_number() || category == ScalarType::Float;
     let builtin = match (left, right) {
         (ScalarType::Array, ScalarType::Array) => {
@@ -469,7 +511,6 @@ pub(crate) fn common_type<C: Context>(
             return Some((joined.and_then(|element| element.array(context)), may_raise));
         }
         _ if left.is_unmodelled() || right.is_unmodelled() => return Some((None, true)),
-        (ScalarType::Text(_), ScalarType::Text(_)) => BuiltinType::Text,
         (ScalarType::Integer(left), ScalarType::Integer(right)) => {
             match left.wider(right) {
                 sql_values::postgres::IntegerType::Smallint => BuiltinType::Smallint,

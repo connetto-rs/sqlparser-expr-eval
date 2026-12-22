@@ -1416,6 +1416,11 @@ pub(super) fn joined_type<C: Context>(
         .and_then(|(left, right)| super::fold::datetime_common(left, right))
     {
         (Some(Type::Builtin(joined)), false)
+    } else if let (Some(left), Some(right)) = (ty, branch)
+        && [left, right].iter().all(|side| crate::postgres::string_type(side, context).is_some())
+        && let Some(joined) = crate::postgres::common_type(left, right, context)
+    {
+        joined
     } else {
         (None, true)
     }
@@ -1436,6 +1441,11 @@ pub(super) fn coerce_to<C: Context>(
     }
     if let Some(widened) = ty.and_then(|ty| super::fold::datetime_widened(&evaluation, ty)) {
         return widened;
+    }
+    if let Some(converted) =
+        ty.and_then(|ty| crate::postgres::string_converted(&evaluation, ty, context))
+    {
+        return converted;
     }
     match (source, target) {
         (ScalarType::UnknownLiteral, _) => {
@@ -1577,7 +1587,6 @@ pub(super) fn case<C: Context>(
     };
     let mut null = false;
     let mut raises = Raises::Never;
-    let mut ty = None;
     let mut results = Vec::new();
     let mut end_reachable = true;
     for when in conditions {
@@ -1595,9 +1604,6 @@ pub(super) fn case<C: Context>(
         };
         // Every branch is typed, even one no row reaches.
         let result = forward(state, &when.result)?;
-        let (joined, refused) = joined_type(ty.as_ref(), result.ty(), state.context);
-        ty = joined;
-        raises |= Raises::Only(pg::DATATYPE_MISMATCH).when(refused);
         let reachable = end_reachable && condition.truth;
         results.push((result, reachable));
         // A condition never false nor `NULL`, true or raising on every row,
@@ -1608,9 +1614,6 @@ pub(super) fn case<C: Context>(
     }
     if let Some(else_result) = else_result {
         let result = forward(state, else_result)?;
-        let (joined, refused) = joined_type(ty.as_ref(), result.ty(), state.context);
-        ty = joined;
-        raises |= Raises::Only(pg::DATATYPE_MISMATCH).when(refused);
         // PostgreSQL joins and converts the `ELSE` result before the others.
         results.insert(0, (result, end_reachable));
     } else if end_reachable {
@@ -1618,6 +1621,12 @@ pub(super) fn case<C: Context>(
     }
     if let Some(refused) = state.no_common_type("CASE", results.iter().map(|(result, _)| result)) {
         return Ok(refused);
+    }
+    let mut ty = None;
+    for (result, _) in &results {
+        let (joined, refused) = joined_type(ty.as_ref(), result.ty(), state.context);
+        ty = joined;
+        raises |= Raises::Only(pg::DATATYPE_MISMATCH).when(refused);
     }
     // Untyped literals and `NULL`s alone resolve to `text`, as PostgreSQL
     // resolves them.
@@ -1630,7 +1639,7 @@ pub(super) fn case<C: Context>(
         ty = Some(Type::Builtin(BuiltinType::Text));
     }
     if else_result.is_none() || results.iter().any(|(result, _)| result.ty() != ty.as_ref()) {
-        ty = ty.map(super::fold::without_numeric_typmod);
+        ty = ty.map(|ty| crate::postgres::unmodified(&ty, state.context));
     }
     let collation = state.derived_collation(results.iter().map(|(result, _)| result));
     let mut values = Values::none();

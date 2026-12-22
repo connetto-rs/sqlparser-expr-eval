@@ -199,6 +199,18 @@ fn a_written_array_reads_as_its_stored_form() {
     }
 }
 
+/// PostgreSQL 18.7 stores each array and its list alike, since `name` is the
+/// common type of a `varchar` or a `char(n)` and a `name`.
+#[test]
+fn an_array_of_names_reads_as_the_list_over_another_string() {
+    for (written, list) in [
+        ("v = ANY (ARRAY[current_user, 'x'::name])", "v IN (current_user, 'x')"),
+        ("c <> ALL (ARRAY[current_user, 'x'::name])", "c NOT IN (current_user, 'x')"),
+    ] {
+        assert_list(written, list);
+    }
+}
+
 #[test]
 fn a_subquery_naming_no_column_reads_as_a_list_element() {
     let mut context = table();
@@ -227,6 +239,7 @@ fn an_array_whose_list_reads_otherwise_stays() {
         "k = ANY (ARRAY[current_user, 'x'::NAME])",
         "nm = ANY (ARRAY[current_setting('a'), 'x'::TEXT])",
         "v = ANY (ARRAY[current_setting('a'), 'x'::TEXT])",
+        "c = ANY (ARRAY[current_setting('a'), 'x'::TEXT])",
         "b = ANY (ARRAY[1, abs(1)])",
         "first = ANY (ARRAY[random(), 1])",
         "r <> ALL (ARRAY[(0.5)::DOUBLE PRECISION, (1)::DOUBLE PRECISION])",

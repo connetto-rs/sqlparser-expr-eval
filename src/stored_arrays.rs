@@ -135,11 +135,6 @@ fn listable<C: Context>(
     {
         return Ok(false);
     }
-    // PostgreSQL keeps the first of two string types that convert to each
-    // other, which `common_type` answers as `text`.
-    if common.scalar(context).is_text() && common != stored {
-        return Ok(false);
-    }
     for bare in &listed {
         let Some((Some(joined), _)) = common_type(&common, bare, context) else {
             return Ok(false);
