@@ -3,7 +3,7 @@
 use alloc::{borrow::Cow, collections::BTreeSet, string::String, vec::Vec};
 use core::{cmp::Ordering, fmt::Debug, ops::Bound};
 
-use sql_values::postgres::{BuiltinType, PgNumeric, PgValue};
+use sql_values::postgres::{BuiltinType, IntegerType, PgNumeric, PgValue};
 use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator};
 use sqlstate::pg;
 
@@ -967,6 +967,11 @@ pub(super) fn binary<C: Context>(
         BinaryOperator::Multiply | BinaryOperator::Divide | BinaryOperator::Modulo => {
             left_deep(state, left, op, right, Class::Multiplicative)
         }
+        BinaryOperator::BitwiseAnd
+        | BinaryOperator::BitwiseOr
+        | BinaryOperator::PGBitwiseXor
+        | BinaryOperator::PGBitwiseShiftLeft
+        | BinaryOperator::PGBitwiseShiftRight => left_deep(state, left, op, right, Class::Bitwise),
         BinaryOperator::And | BinaryOperator::Or => {
             let and = *op == BinaryOperator::And;
             and_or(state, &syntax::and_or_terms(left, right, and), [left, right], and)
@@ -1538,6 +1543,7 @@ pub(super) fn unary<C: Context>(
 enum Class {
     Additive,
     Multiplicative,
+    Bitwise,
     Concat,
 }
 
@@ -1548,6 +1554,11 @@ fn chain_class(op: &BinaryOperator) -> Option<Class> {
         BinaryOperator::Multiply | BinaryOperator::Divide | BinaryOperator::Modulo => {
             Some(Class::Multiplicative)
         }
+        BinaryOperator::BitwiseAnd
+        | BinaryOperator::BitwiseOr
+        | BinaryOperator::PGBitwiseXor
+        | BinaryOperator::PGBitwiseShiftLeft
+        | BinaryOperator::PGBitwiseShiftRight => Some(Class::Bitwise),
         BinaryOperator::StringConcat => Some(Class::Concat),
         _ => None,
     }
@@ -1610,6 +1621,7 @@ fn left_deep<C: Context>(
                 Class::Additive | Class::Multiplicative => {
                     arithmetic_combine(state, left, o, right)
                 }
+                Class::Bitwise => bitwise_combine(state, left, o, right),
                 Class::Concat => {
                     let collation = state.derived_collation([&left, &right]);
                     concat_combine(state, &left, &right)
@@ -1702,6 +1714,41 @@ fn arithmetic_combine<C: Context>(
             }
             state.dialect.arithmetic(&left, op, &right, state.context)
         };
+    state.parse(evaluation.parsing());
+    evaluation
+}
+
+/// The combination of two already-evaluated operands of a bitwise operator,
+/// an untyped one read as the type the other picks.
+fn bitwise_combine<C: Context>(
+    state: &mut State<'_, C>,
+    left: Evaluation<C::Type>,
+    op: &BinaryOperator,
+    right: Evaluation<C::Type>,
+) -> Evaluation<C::Type> {
+    let integer = Type::Builtin(BuiltinType::Integer);
+    let shift = syntax::shift_operator(op);
+    let (left, right) = match (left.scalar(state.context), right.scalar(state.context)) {
+        (ScalarType::Integer(_), _) if right.is_untyped() => {
+            let target = if shift { Some(&integer) } else { left.ty() };
+            let right = state.reinterpret_unknown(right, target);
+            (left, right)
+        }
+        (_, ScalarType::Integer(width))
+            if left.is_untyped() && (!shift || width == IntegerType::Integer) =>
+        {
+            (state.reinterpret_unknown(left, right.ty()), right)
+        }
+        _ => (left, right),
+    };
+    if left.is_impossible() || right.is_impossible() {
+        return Evaluation::impossible(None);
+    }
+    let evaluation = state.dialect.bitwise(&left, op, &right, state.context).unwrap_or_else(|| {
+        // An operator the reading does not model may raise or answer
+        // `NULL`.
+        Evaluation::new(None, true, Raises::Any, Values::Unlisted(Unlisted::any()))
+    });
     state.parse(evaluation.parsing());
     evaluation
 }
@@ -2559,7 +2606,7 @@ mod tests {
     fn an_unmodelled_binary_operator_stays_unknown() {
         let expression = Expr::BinaryOp {
             left: Box::new(number_value("1")),
-            op: BinaryOperator::PGBitwiseXor,
+            op: BinaryOperator::PGOverlap,
             right: Box::new(number_value("2")),
         };
         let result = evaluate(
