@@ -17,6 +17,7 @@ use sqlparser_walk::{WalkMut, walk_expressions, walk_expressions_mut, walk_mut};
 use crate::{
     Context, Evaluation, Guarantees, builtin_type, call_arguments,
     forward::evaluate,
+    operand_casts,
     postgres::{catalog_name, spells},
     predicate::{normalize_identifier, string_value},
     range_names::drop_invented_ranges,
@@ -24,6 +25,7 @@ use crate::{
     stored_arrays,
     stored_forms::respell,
     stored_predicates,
+    support::simple_name,
     syntax::{signed_number, unnest},
 };
 
@@ -61,6 +63,15 @@ use crate::{
 /// `f(('write'::text)::character varying)`, where
 /// [`Context::call_resolution`] resolves the call without it to the same
 /// function, reading the argument as the same value.
+///
+/// A string literal operand of any other binary operator, or of one of those
+/// comparisons over another type, loses its cast, as in `name || '!'::text`,
+/// where [`Context::operator_coercions`] resolves the expression without it
+/// to the same operator, reading the bare literal as the cast's type.
+///
+/// A string literal argument of `COALESCE`, `GREATEST`, `LEAST` or `NULLIF`
+/// loses its cast, as in `COALESCE(state, ''::text)`, where the cast's type
+/// is the one PostgreSQL joins the other arguments into.
 ///
 /// A cast carrying a modifier, as `'writer'::varchar(3)`, is kept, and so is
 /// a number cast to another type than the one it resolves to, as
@@ -220,7 +231,12 @@ impl<C: Context> Writer<'_, C> {
             return Ok(());
         }
         match node {
-            Expr::BinaryOp { left, op, right } if compares(op) => self.pair(left, right),
+            Expr::BinaryOp { left, op, right } => {
+                if compares(op) {
+                    self.pair(left, right)?;
+                }
+                operand_casts::operator(node, self.context)
+            }
             Expr::IsDistinctFrom(left, right)
             | Expr::IsNotDistinctFrom(left, right)
             | Expr::Like { any: false, expr: left, pattern: right, .. }
@@ -245,7 +261,14 @@ impl<C: Context> Writer<'_, C> {
                 Ok(())
             }
             Expr::AnyOp { .. } | Expr::AllOp { .. } => stored_arrays::listed(node, self.context),
-            Expr::Function(_) => call_arguments::bare(node, self.context),
+            Expr::Function(call) => {
+                match simple_name(&call.name).as_deref() {
+                    Some("coalesce" | "greatest" | "least" | "nullif") => {
+                        operand_casts::joined(&mut call.args, self.context)
+                    }
+                    _ => call_arguments::bare(node, self.context),
+                }
+            }
             _ => Ok(()),
         }
     }

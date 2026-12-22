@@ -476,8 +476,9 @@ pub trait Context {
         Ok(crate::CastResolution::Unresolved)
     }
 
-    /// Resolves an operator at its original occurrence, including the equality
-    /// selected by `NULLIF`.
+    /// Resolves an operator at its original occurrence, or as
+    /// [`crate::bare_literals`] writes its operands, including the equality
+    /// selected by `NULLIF`, `None` when the context does not resolve it.
     ///
     /// Backward inference requires a modeled built-in and value-preserving
     /// conversions.
