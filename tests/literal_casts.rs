@@ -504,6 +504,59 @@ fn a_context_with_one_scope_reads_every_select() {
     );
 }
 
+/// `stored` as `bare_literals` writes it beside domains over `text`,
+/// `varchar(3)`, `char(3)`, an enum and another domain.
+fn bare_over_domains(stored: &str) -> String {
+    let catalog = |name: &str| Type::Catalog(name.to_string());
+    let mut context = charms();
+    context.enums.push(("mood".to_string(), vec!["ok".to_string()]));
+    context.domains.extend(
+        [
+            ("doc_tag", Type::Builtin(BuiltinType::Text)),
+            ("code", Type::Builtin(BuiltinType::Varchar(CharLength::new(3)))),
+            ("padded", Type::Builtin(BuiltinType::Bpchar(CharLength::new(3)))),
+            ("nested", catalog("doc_tag")),
+            ("feeling", catalog("mood")),
+        ]
+        .map(|(name, base)| (name.to_string(), base)),
+    );
+    bare_literals(parse(stored), None, &mut context).expect("the columns resolve").to_string()
+}
+
+/// PostgreSQL 18.7 prints each first spelling for the second.
+#[test]
+fn a_literal_cast_to_a_domain_loses_the_cast_to_its_underlying_type() {
+    for (stored, written) in [
+        ("('write'::text)::doc_tag", "'write'::doc_tag"),
+        ("('write'::character varying)::code", "'write'::code"),
+        ("('write'::bpchar)::padded", "'write'::padded"),
+        ("('write'::text)::nested", "'write'::nested"),
+        ("(('write'::text)::doc_tag)::nested", "('write'::doc_tag)::nested"),
+        ("('ok'::mood)::feeling", "'ok'::feeling"),
+        ("('write'::text)::doc_tag IS NULL", "'write'::doc_tag IS NULL"),
+    ] {
+        assert_eq!(bare_over_domains(stored), parse(written).to_string(), "{stored}");
+        assert_eq!(bare_over_domains(written), parse(written).to_string(), "{written}");
+    }
+}
+
+/// PostgreSQL 18.7 stores each as it is, and a literal cast to the outer type
+/// alone as another expression.
+#[test]
+fn a_cast_postgresql_adds_to_no_literal_stays() {
+    for kept in [
+        "('write'::character varying)::doc_tag",
+        "('write'::character varying(3))::code",
+        "('write'::text)::code",
+        "('ok'::text)::mood",
+        "('ok'::text)::feeling",
+        "('write'::text)::doc_tag[]",
+        "(i::text)::doc_tag",
+    ] {
+        assert_eq!(bare_over_domains(kept), parse(kept).to_string(), "{kept}");
+    }
+}
+
 #[test]
 fn a_default_loses_the_cast_to_its_destination_type() {
     for (stored, destination, written) in [
