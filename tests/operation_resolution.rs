@@ -824,11 +824,13 @@ fn a_catalog_refusal_names_the_operator_and_its_operand_types() {
         let evaluation = read(sqlstate::pg::UNDEFINED_FUNCTION, sql);
         assert_eq!(evaluation.parse_refusal_message(), Some(message), "{sql}");
     }
-    // No operator, a qualified one, and a SQLSTATE of another refusal.
+    // No operator, a qualified one, a row whose refused field is unknown, and
+    // a SQLSTATE of another refusal.
     for (sqlstate, sql) in [
         (sqlstate::pg::UNDEFINED_FUNCTION, "lower(n)"),
         (sqlstate::pg::UNDEFINED_FUNCTION, "n SIMILAR TO s"),
         (sqlstate::pg::UNDEFINED_FUNCTION, "n OPERATOR(pg_catalog.+) b"),
+        (sqlstate::pg::UNDEFINED_FUNCTION, "(n, s) = (n, d)"),
         (sqlstate::pg::DATATYPE_MISMATCH, "n || b"),
         (sqlstate::pg::DATATYPE_MISMATCH, "b AND b"),
     ] {

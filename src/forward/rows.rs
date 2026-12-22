@@ -1,12 +1,17 @@
 //! Comparisons between two row constructors, read field by field as
 //! PostgreSQL rewrites them.
 
+use alloc::{string::String, vec::Vec};
+
 use sql_values::postgres::BuiltinType;
 use sqlparser::ast::{BinaryOperator, Expr};
-use sqlstate::pg;
+use sqlstate::{SqlState, pg};
 
 use super::{State, fold, forward, functions, resolved};
-use crate::{Context, Evaluation, Outcomes, Raises, Type, raises::Parsing, support};
+use crate::{
+    Context, ContextFreeDialect, Evaluation, Outcomes, Raises, Type, raises::Parsing, refusal,
+    support,
+};
 
 /// The field readings of a row comparison combined under `AND` or `OR`.
 struct Chain {
@@ -95,6 +100,67 @@ pub(super) fn resolved<C: Context>(
         chain.push(&field);
     }
     Ok(Some(chain.finish()))
+}
+
+/// A comparison of two row constructors.
+pub(super) struct Compared<'e> {
+    left: Vec<&'e Expr>,
+    /// The operator comparing each field pair, `None` for one no message
+    /// names.
+    operator: Option<String>,
+    right: Vec<&'e Expr>,
+}
+
+/// `expression` where it compares two row constructors field by field.
+pub(super) fn compared<'e>(
+    dialect: &dyn ContextFreeDialect,
+    expression: &'e Expr,
+) -> Option<Compared<'e>> {
+    let (left, op, right) = match expression {
+        Expr::BinaryOp { op: BinaryOperator::And | BinaryOperator::Or, .. } => return None,
+        Expr::BinaryOp { left, op, right } => (left, op, right),
+        Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => {
+            (left, &BinaryOperator::Eq, right)
+        }
+        _ => return None,
+    };
+    let (left, right) = support::row_operands(dialect, left, right)?;
+    Some(Compared { left, operator: refusal::operator_name(op), right })
+}
+
+/// Reads the fields of `occurrence`, a row comparison the context refuses
+/// with `sqlstate`, and words the refusal from the types of the first field
+/// pair it resolves no operator for. PostgreSQL parses the left row, then the
+/// right one, then compares the field pairs in order, so the literals of the
+/// pairs before that one are read too.
+pub(super) fn refused<C: Context>(
+    state: &mut State<'_, C>,
+    occurrence: &Expr,
+    comparison: Compared<'_>,
+    sqlstate: SqlState,
+) -> Result<Option<String>, C::Error> {
+    state.ordered = true;
+    let mut read = |fields: Vec<&Expr>| {
+        fields.into_iter().map(|field| forward(state, field)).collect::<Result<Vec<_>, _>>()
+    };
+    let left = read(comparison.left)?;
+    let right = read(comparison.right)?;
+    let fields = state.context.row_coercions(occurrence)?.unwrap_or_default();
+    for ((left, right), field) in left.into_iter().zip(right).zip(&fields) {
+        let Some(field) = field else {
+            return Ok(comparison.operator.and_then(|operator| {
+                refusal::binary_operator(
+                    sqlstate,
+                    refusal::operand_name(&left, state.context),
+                    &operator,
+                    refusal::operand_name(&right, state.context),
+                )
+            }));
+        };
+        resolved::operand(state, left, field.left.as_ref())?;
+        resolved::operand(state, right, field.right.as_ref())?;
+    }
+    Ok(None)
 }
 
 /// `(left, ...) IS [NOT] DISTINCT FROM (right, ...)`, each field pair read
