@@ -15,7 +15,7 @@ use crate::{
         datetime_common, datetime_widened, datetime_widens, literal_input_type, reinterpret_unknown,
     },
     raises::Parsing,
-    scalar::{ScalarType, TextRules, Type, ValueOrder},
+    scalar::{Collation, ScalarType, TextRules, Type, ValueOrder},
     support,
 };
 
@@ -151,11 +151,13 @@ pub(super) fn name_recognised<C: Context>(
                 .and_then(|ty| ty.element(context))
                 .is_some_and(|element| element.scalar(context).is_text())
         });
-    let raises = arguments
-        .iter()
-        .fold(raises | Raises::Any.when(unsure || text_arrays), |raises, argument| {
-            raises | argument.raises()
-        });
+    let unordered = name != "coalesce" && unsettled_collation(argument_evaluations, context);
+    let raises = arguments.iter().fold(
+        raises
+            | Raises::Any.when(unsure || text_arrays)
+            | Raises::Only(pg::INDETERMINATE_COLLATION).when(unordered),
+        |raises, argument| raises | argument.raises(),
+    );
     let collation = Evaluation::derived_collation(arguments, context);
     match name {
         "nullif" => nullif(arguments, ty, raises, context),
@@ -163,6 +165,18 @@ pub(super) fn name_recognised<C: Context>(
         _ => Some(extremum(name == "least", arguments, ty, raises, context)),
     }
     .map(|evaluation| evaluation.with_parsing(parsing).with_derived_collation(collation, context))
+}
+
+/// Whether comparing the arguments may find no collation, as their implicit
+/// ones conflict or one of them is unknown beside another.
+fn unsettled_collation<C: Context>(arguments: &[Evaluation<C::Type>], context: &C) -> bool {
+    let unknown = |rules: TextRules| rules.collation == Collation::Unknown;
+    Evaluation::derived_collation(arguments, context)
+        .rules
+        .is_some_and(|rules| unknown(rules) && !rules.explicit)
+        && arguments
+            .iter()
+            .any(|argument| argument.collatable(context) && !unknown(argument.collation()))
 }
 
 /// The type of a `NULLIF` over no two strings, whose `=` reads `first` as its
@@ -448,18 +462,11 @@ where
     }
     let mut resolved = None;
     let mut unsure = false;
-    let mut collation = None;
     let mut seen = false;
     let mut unresolved = false;
     for evaluation in argument_evaluations.clone() {
         if evaluation.is_untyped() {
             continue;
-        }
-        if evaluation.scalar(context).is_text() {
-            if collation.is_some_and(|previous| previous != evaluation.collation()) {
-                unsure = true;
-            }
-            collation = Some(evaluation.collation());
         }
         let Some(ty) = evaluation.ty() else { continue };
         seen = true;
@@ -922,9 +929,9 @@ mod tests {
         assert_eq!(call.constant(), Some(&PgValue::Integer(2)));
     }
 
-    /// Text under different collations may raise where the call compares it.
+    /// The default collation gives way to another one.
     #[test]
-    fn text_under_different_collations_may_raise() {
+    fn text_under_the_default_collation_takes_the_other_one() {
         let default = column(Some(Type::Builtin(BuiltinType::Text)));
         let bytewise = column(Some(Type::Builtin(BuiltinType::Text))).with_collation(TextRules::C);
         let call = super::name_recognised(
@@ -936,7 +943,7 @@ mod tests {
         .expect("resolves");
         assert_eq!(call.ty().cloned(), Some(Type::Builtin(BuiltinType::Text)));
         assert_eq!(call.collation(), TextRules::C);
-        assert!(call.may_raise());
+        assert_eq!(call.raises(), Raises::Never);
     }
 
     /// A `COALESCE` of `numeric` and an integer resolves to `numeric`.

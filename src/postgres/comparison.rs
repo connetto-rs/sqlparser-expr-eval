@@ -72,41 +72,37 @@ impl<'catalog> PairRule<'catalog> {
         let operator = ComparisonOperator::from_binary(op);
         let valid_op = operator.is_some();
         if !modelled {
+            // PostgreSQL compares a domain as the type it is over.
+            let base =
+                |side: &Evaluation<C::Type>| side.ty().and_then(|ty| ty.base(context).builtin());
+            let Some((left_type, right_type)) = base(left).zip(base(right)) else {
+                return Self::Open { raises: true };
+            };
             if let Some(operator) = operator
-                && let Some(rule) = cast_rule(left.ty(), right.ty(), operator)
+                && let Some(rule) = cast_rule(left_type, right_type, operator)
             {
                 if TextRules::conflicting(left.collation(), right.collation()) {
                     return Self::ConflictingCollations;
                 }
                 return rule;
             }
-            if [left, right].iter().any(|side| {
-                matches!(
-                    side.ty().and_then(|ty| ty.base(context).builtin()),
-                    Some(BuiltinType::Bpchar(_))
-                )
-            }) && [left, right]
-                .iter()
-                .all(|side| side.ty().and_then(|ty| ty.base(context).builtin()).is_some())
-            {
+            if [left_type, right_type].iter().any(|side| matches!(side, BuiltinType::Bpchar(_))) {
                 return Self::Refused;
             }
-            if valid_op && let Some(raises) = cross_type_raises(left.ty(), right.ty()) {
+            if valid_op && let Some(raises) = cross_type_raises(left_type, right_type) {
                 if TextRules::conflicting(left.collation(), right.collation()) {
                     return Self::ConflictingCollations;
                 }
                 return Self::CrossType { raises };
             }
-            if !valid_op || !ordered_builtin(left.ty(), right.ty()) {
+            if !valid_op || !ordered_builtin(left_type, right_type) {
                 return Self::Open { raises: true };
             }
-            return match left.ty().and_then(Type::builtin).map(BuiltinType::catalog_name) {
-                Some("uuid" | "timestamptz" | "time" | "timetz" | "interval" | "bytea") => {
-                    Self::Ordered
-                }
+            return match left_type.catalog_name() {
+                "uuid" | "timestamptz" | "time" | "timetz" | "interval" | "bytea" => Self::Ordered,
                 // `jsonb` orders its strings under the database collation, so
                 // only its equality compares by value.
-                Some("jsonb") if matches!(op, BinaryOperator::Eq | BinaryOperator::NotEq) => {
+                "jsonb" if matches!(op, BinaryOperator::Eq | BinaryOperator::NotEq) => {
                     Self::Ordered
                 }
                 _ => Self::Open { raises: false },
@@ -337,15 +333,8 @@ fn json<C: Context>(side: &Evaluation<C::Type>, context: &C) -> bool {
 /// pair of types. A `date` or a `timestamp` meets a `timestamptz` through an
 /// operator that never raises, and only a `bigint` past the `oid` range
 /// raises as it converts.
-fn cross_type_raises<H: Clone + Ord + core::fmt::Debug>(
-    left: Option<&Type<H>>,
-    right: Option<&Type<H>>,
-) -> Option<Raises> {
+fn cross_type_raises(left: BuiltinType, right: BuiltinType) -> Option<Raises> {
     use BuiltinType as B;
-    let (Some(left), Some(right)) = (left.and_then(Type::builtin), right.and_then(Type::builtin))
-    else {
-        return None;
-    };
     let one_way = |left: B, right: B| {
         Some(match (left, right) {
             (B::Date | B::Timestamp(_), B::TimestampTz(_))
@@ -360,13 +349,13 @@ fn cross_type_raises<H: Clone + Ord + core::fmt::Debug>(
 }
 
 /// Comparisons reached through implicit text or interval casts.
-fn cast_rule<'catalog, H: Clone + Ord + core::fmt::Debug>(
-    left: Option<&Type<H>>,
-    right: Option<&Type<H>>,
+fn cast_rule<'catalog>(
+    left: BuiltinType,
+    right: BuiltinType,
     operator: ComparisonOperator,
 ) -> Option<PairRule<'catalog>> {
     use BuiltinType as B;
-    match (left.and_then(Type::builtin)?, right.and_then(Type::builtin)?) {
+    match (left, right) {
         (B::Bpchar(_), B::Bpchar(_) | B::Varchar(_)) | (B::Varchar(_), B::Bpchar(_)) => {
             Some(PairRule::Bpchar(operator))
         }
@@ -390,14 +379,7 @@ fn cast_rule<'catalog, H: Clone + Ord + core::fmt::Debug>(
 }
 
 /// Whether both operands use the same ordered built-in type.
-fn ordered_builtin<H: Clone + Ord + core::fmt::Debug>(
-    left: Option<&Type<H>>,
-    right: Option<&Type<H>>,
-) -> bool {
-    let (Some(left), Some(right)) = (left.and_then(Type::builtin), right.and_then(Type::builtin))
-    else {
-        return false;
-    };
+fn ordered_builtin(left: BuiltinType, right: BuiltinType) -> bool {
     left.catalog_name() == right.catalog_name()
         && matches!(
             left.catalog_name(),
