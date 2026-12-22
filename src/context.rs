@@ -1,6 +1,6 @@
 //! What the evaluator asks of the scope an expression is read in.
 
-use alloc::{string::String, vec::Vec};
+use alloc::{borrow::Cow, string::String, vec::Vec};
 use core::{convert::Infallible, fmt::Debug};
 
 use sqlparser::ast::{DataType, Expr, Function, ObjectName, Query, Select};
@@ -663,6 +663,20 @@ pub trait Context {
         Ok(None)
     }
 
+    /// The primary message PostgreSQL reports for the refusal
+    /// [`Self::parse_refusal`] answers for `expression`, such as `function
+    /// lower(integer) does not exist`.
+    ///
+    /// Without one, the reading words the refusal of an operator from the
+    /// types of its operands.
+    ///
+    /// # Errors
+    /// Returns the catalog's resolution error.
+    fn parse_refusal_message(&mut self, expression: &Expr) -> Result<Option<String>, Self::Error> {
+        let _ = expression;
+        Ok(None)
+    }
+
     /// Resolves a construct's common type in supplied input order.
     ///
     /// # Errors
@@ -781,6 +795,13 @@ pub trait Context {
 
     /// The labels of an enum in declaration order.
     fn enum_labels(&self, handle: &Self::Type) -> Option<&[String]> {
+        let _ = handle;
+        None
+    }
+
+    /// The name PostgreSQL's `format_type` gives a catalog type in an error
+    /// message, `None` where the message is to stay unknown.
+    fn type_name(&self, handle: &Self::Type) -> Option<Cow<'_, str>> {
         let _ = handle;
         None
     }

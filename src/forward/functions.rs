@@ -1589,7 +1589,7 @@ pub(super) fn case<C: Context>(
             raises |= condition.raises;
             condition.outcomes()
         } else {
-            let evaluation = state.condition(&when.condition)?;
+            let evaluation = state.condition("CASE/WHEN", &when.condition)?;
             raises |= evaluation.raises();
             evaluation.outcomes()
         };
@@ -1616,7 +1616,7 @@ pub(super) fn case<C: Context>(
     } else if end_reachable {
         null = true;
     }
-    if let Some(refused) = state.no_common_type(results.iter().map(|(result, _)| result)) {
+    if let Some(refused) = state.no_common_type("CASE", results.iter().map(|(result, _)| result)) {
         return Ok(refused);
     }
     // Untyped literals and `NULL`s alone resolve to `text`, as PostgreSQL
@@ -1694,7 +1694,7 @@ pub(super) fn in_target<C: Context>(
                     .collect()
             };
             let read = |state: &mut State<'_, C>, constant: &[bool]| {
-                list_reading(state, &value, &members, constant, ty.as_ref())
+                list_reading(state, &value, &members, constant, ty.as_ref(), negated)
             };
             // A nested query may or may not read a column of the outer row,
             // so one such member is read both ways and several leave the
@@ -1808,12 +1808,14 @@ impl sqlparser::ast::Visitor for MemberWalk {
 /// cast to the type common to them and the value, and the other members
 /// compare one by one, an untyped literal read as the other side's type in
 /// PostgreSQL and as `joined`, the type of the whole list, in another engine.
+/// `NOT IN` is `negated` and applies `<>`.
 fn list_reading<C: Context>(
     state: &mut State<'_, C>,
     value: &Evaluation<C::Type>,
     members: &[Evaluation<C::Type>],
     constant: &[bool],
     joined: Option<&Type<C::Type>>,
+    negated: bool,
 ) -> (Outcomes, Raises) {
     let resolves = state.dialect.resolves_operators_while_parsing();
     let untyped =
@@ -1864,7 +1866,7 @@ fn list_reading<C: Context>(
     }
     for (value, member) in pairs {
         raises |= value.raises() | member.raises();
-        let compared = comparison_evals(state, value.clone(), &BinaryOperator::Eq, member);
+        let compared = membership_comparison(state, value, member, negated);
         raises |= compared.raises;
         outcomes = support::or_outcomes(outcomes, compared.outcomes());
     }
@@ -1872,6 +1874,27 @@ fn list_reading<C: Context>(
         outcomes = Outcomes::NONE;
     }
     (outcomes, raises | mismatch.raises())
+}
+
+/// `value = member`, whose refusal names the `<>` of a `negated` membership.
+fn membership_comparison<C: Context>(
+    state: &mut State<'_, C>,
+    value: &Evaluation<C::Type>,
+    member: Evaluation<C::Type>,
+    negated: bool,
+) -> Compared {
+    if !negated {
+        return comparison_evals(state, value.clone(), &BinaryOperator::Eq, member);
+    }
+    let recorded = core::mem::take(&mut state.parsing);
+    let mut compared = comparison_evals(state, value.clone(), &BinaryOperator::Eq, member.clone());
+    if state.parsing.refused {
+        state.parsing = Parsing::default();
+        compared = comparison_evals(state, value.clone(), &BinaryOperator::NotEq, member);
+    }
+    let read = core::mem::replace(&mut state.parsing, recorded);
+    state.parse(read);
+    compared
 }
 
 /// The forward evaluation of `LIKE`, `ILIKE` and `SIMILAR TO`; `NOT` keeps
@@ -2033,7 +2056,7 @@ fn value_any_all<C: Context>(
             let mut raises = value.raises() | Raises::Any.when(row);
             let (evaluations, ty, unjoined) = joined_elements(state, &elements)?;
             raises |= Raises::Any.when(unjoined);
-            if !row && let Some(refused) = state.no_common_type(&evaluations) {
+            if !row && let Some(refused) = state.no_common_type("ARRAY", &evaluations) {
                 return Ok(refused.with_type(Type::Builtin(BuiltinType::Boolean)));
             }
             if row || unjoined {
@@ -2592,7 +2615,8 @@ pub(super) fn is_unknown<C: Context>(
     expr: &Expr,
     negated: bool,
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    let inner = state.condition(expr)?;
+    let construct = if negated { "IS NOT UNKNOWN" } else { "IS UNKNOWN" };
+    let inner = state.condition(construct, expr)?;
     Ok(null_test(&inner, negated))
 }
 
@@ -2614,7 +2638,13 @@ pub(super) fn is_true_false<C: Context>(
     is_true: bool,
     negated: bool,
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    let inner = state.condition(expr)?;
+    let construct = match (is_true, negated) {
+        (true, false) => "IS TRUE",
+        (true, true) => "IS NOT TRUE",
+        (false, false) => "IS FALSE",
+        (false, true) => "IS NOT FALSE",
+    };
+    let inner = state.condition(construct, expr)?;
     // A `NULL` operand reads false from `IS TRUE` and `IS FALSE`, so the
     // `NULL` possibility sits on the outcome the test rejects.
     let (truth, falsity) = if is_true {

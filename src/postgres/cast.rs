@@ -47,7 +47,11 @@ pub(super) fn cast<C: Context>(
     let uncastable = (source.is_always_null() || source.always_raises())
         && !cast_exists(source.scalar(context), to.as_ref(), context)
         && cast_raises(source, to.as_ref(), context);
-    let mut parsing = if uncastable { Parsing::refusing(missing) } else { Parsing::default() };
+    let refuse_missing = || {
+        let message = crate::refusal::missing_cast(source.ty(), to.as_ref(), context);
+        Parsing::refusing(missing, message)
+    };
+    let mut parsing = if uncastable { refuse_missing() } else { Parsing::default() };
     if !uncastable
         && (to.is_none()
             || (!source.scalar(context).is_text()
@@ -77,7 +81,7 @@ pub(super) fn cast<C: Context>(
             // A missing cast refuses every value of the type alike.
             if fold.raises == missing {
                 parsing.unmodelled = false;
-                parsing = parsing.then(Parsing::refusing(missing));
+                parsing = parsing.then(refuse_missing());
             } else if source.scalar(context) == ScalarType::UnknownLiteral {
                 let refused = !null && values.is_empty();
                 parsing =
@@ -103,7 +107,11 @@ pub(super) fn cast<C: Context>(
         Modifier::Refused => {
             // PostgreSQL refuses the type itself while it parses, before it
             // reads the source.
-            return Evaluation::refused(evaluation.ty().cloned(), pg::INVALID_PARAMETER_VALUE);
+            return Evaluation::refused(
+                evaluation.ty().cloned(),
+                pg::INVALID_PARAMETER_VALUE,
+                crate::refusal::modifier(data_type),
+            );
         }
         Modifier::Numeric(typmod) => {
             let overflows = !source.is_always_null() && numeric_typmod_raises(source, typmod);
@@ -163,17 +171,21 @@ fn literal_parsing<C: Context>(
     // PostgreSQL reads the literal without the modifier and checks it as the
     // cast runs.
     let unmodified = Type::Builtin(BuiltinType::Numeric(None));
-    let (raises, refused) = match (to.and_then(Type::builtin), source.values()) {
+    let (raises, refused, input) = match (to.and_then(Type::builtin), source.values()) {
         (Some(BuiltinType::Numeric(Some(_))), Values::Listed(listed)) => {
             let input = scalar::cast_datums(listed, |datum| {
                 scalar::cast(datum, source.ty(), Some(&unmodified), context)
             });
             let refused = !input.null && !input.undecided && input.values.is_empty();
-            (input.raises, refused)
+            (input.raises, refused, Some(&unmodified))
         }
-        _ => (read, refused),
+        _ => (read, refused, to),
     };
-    if refused && raises.may_raise() { Parsing::refusing(raises) } else { Parsing::may(raises) }
+    if refused && raises.may_raise() {
+        Parsing::refusing(raises, crate::refusal::literal_input(source, input, context))
+    } else {
+        Parsing::may(raises)
+    }
 }
 
 /// The values a cast of `source` to `to` takes when they are not listed. A
@@ -209,11 +221,16 @@ fn cast_array<C: Context>(
             | ScalarType::Other
     );
     if !readable {
-        return Evaluation::refused(array, pg::CANNOT_COERCE);
+        let message = crate::refusal::missing_cast(source.ty(), array.as_ref(), context);
+        return Evaluation::refused(array, pg::CANNOT_COERCE, message);
     }
     let target = match element_target(element, ty, context) {
         ElementTarget::Refused => {
-            return Evaluation::refused(array, pg::INVALID_PARAMETER_VALUE);
+            return Evaluation::refused(
+                array,
+                pg::INVALID_PARAMETER_VALUE,
+                crate::refusal::modifier(element),
+            );
         }
         ElementTarget::Unmodelled => None,
         ElementTarget::Cast(target) => Some(target),
@@ -245,7 +262,8 @@ fn cast_array<C: Context>(
     let null = source.may_be_null() || fold.null;
     let untyped = source.scalar(context) == ScalarType::UnknownLiteral;
     let parsing = if untyped && !null && values.is_empty() && read.may_raise() {
-        Parsing::refusing(read)
+        let message = crate::refusal::literal_input(source, array.as_ref(), context);
+        Parsing::refusing(read, message)
     } else {
         Parsing { unmodelled, ..Parsing::may(read.when(untyped)) }
     };
@@ -306,16 +324,17 @@ enum Modifier {
 
 /// Whether PostgreSQL refuses the modifier `data_type` states.
 pub(crate) fn refuses_modifier(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Array(definition) => {
-            scalar::array_element(definition).is_some_and(refuses_modifier)
-        }
-        _ => matches!(modifier(data_type), Modifier::Refused),
-    }
+    matches!(modifier(data_type), Modifier::Refused)
 }
 
-/// The modifier `data_type` states.
+/// The modifier `data_type` states, an array only one its elements' type is
+/// refused for.
 fn modifier(data_type: &DataType) -> Modifier {
+    if let DataType::Array(definition) = data_type
+        && scalar::array_element(definition).is_some_and(refuses_modifier)
+    {
+        return Modifier::Refused;
+    }
     if let Some(limit) = varchar_limit(data_type) {
         return match CharLength::new(limit) {
             Some(_) => Modifier::Varchar(limit),
@@ -338,7 +357,7 @@ fn modifier(data_type: &DataType) -> Modifier {
 }
 
 /// The maximum length `varchar` typmods state, when they name one.
-fn varchar_limit(data_type: &DataType) -> Option<usize> {
+pub(crate) fn varchar_limit(data_type: &DataType) -> Option<usize> {
     let (DataType::Varchar(length)
     | DataType::CharacterVarying(length)
     | DataType::CharVarying(length)) = data_type
@@ -353,7 +372,7 @@ fn varchar_limit(data_type: &DataType) -> Option<usize> {
 
 /// The precision and scale of a `numeric(p, s)` or `numeric(p)` type, the
 /// scale of `numeric(p)` being zero.
-fn numeric_modifier(data_type: &DataType) -> Option<(u64, i64)> {
+pub(crate) fn numeric_modifier(data_type: &DataType) -> Option<(u64, i64)> {
     match data_type {
         DataType::Numeric(ExactNumberInfo::PrecisionAndScale(precision, scale))
         | DataType::Decimal(ExactNumberInfo::PrecisionAndScale(precision, scale))

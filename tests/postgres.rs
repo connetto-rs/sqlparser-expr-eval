@@ -3267,10 +3267,195 @@ fn parse_refusals_hold_whatever_the_rows() {
     assert!(!read(context(), "nu = '12345'").may_raise());
 }
 
-/// The SQLSTATE PostgreSQL 18.7 refuses each of these with over an empty
-/// table, and `None` where it runs.
+/// The SQLSTATE and message PostgreSQL 18.7 reports for each of these over an
+/// empty table, and `None` where it runs.
+const PARSE_REFUSALS: &[(&str, Option<(&str, &str)>)] = &[
+    ("n = CAST('abc' AS bigint)", Some(("22P02", "invalid input syntax for type bigint: \"abc\""))),
+    ("(NULL + NULL) IS NULL", Some(("42725", "operator is not unique: unknown + unknown"))),
+    ("(- NULL) IS NULL", Some(("42725", "operator is not unique: - unknown"))),
+    ("payload > '{}'", Some(("42883", "operator does not exist: json > unknown"))),
+    ("payload = '{}'", Some(("42883", "operator does not exist: json = unknown"))),
+    (
+        "payload IS NOT DISTINCT FROM '{}'",
+        Some(("42883", "operator does not exist: json = unknown")),
+    ),
+    ("payload IS DISTINCT FROM payload", Some(("42883", "operator does not exist: json = json"))),
+    ("payload IS NOT DISTINCT FROM NULL", None),
+    ("NULL IS DISTINCT FROM payload", None),
+    ("bin IS NOT DISTINCT FROM '{}'", None),
+    ("bin IS NOT DISTINCT FROM '{'", Some(("22P02", "invalid input syntax for type json"))),
+    ("payload IN ('{}')", Some(("42883", "operator does not exist: json = unknown"))),
+    ("payload NOT IN ('{}')", Some(("42883", "operator does not exist: json <> unknown"))),
+    ("NULLIF(payload, '{}') IS NULL", Some(("42883", "operator does not exist: json = unknown"))),
+    ("n = ANY(ARRAY[NULL])", Some(("42883", "operator does not exist: bigint = text"))),
+    ("n = ANY(ARRAY[n, b])", Some(("42804", "ARRAY types bigint and boolean cannot be matched"))),
+    ("n = ANY(n)", Some(("42809", "op ANY/ALL (array) requires array on right side"))),
+    (
+        "CAST(CAST(NULL AS bigint) AS json) IS NULL",
+        Some(("42846", "cannot cast type bigint to json")),
+    ),
+    (
+        "CAST(n AS varchar(0)) IS NULL",
+        Some(("22023", "length for type varchar must be at least 1")),
+    ),
+    (
+        "n = 'abc' OR payload = '{}'",
+        Some(("22P02", "invalid input syntax for type bigint: \"abc\"")),
+    ),
+    ("payload = '{}' OR n = 'abc'", Some(("42883", "operator does not exist: json = unknown"))),
+    ("n BETWEEN b AND 'abc'", Some(("42883", "operator does not exist: bigint >= boolean"))),
+    (
+        "n = TRUE AND CAST(n AS json) IS NULL",
+        Some(("42883", "operator does not exist: bigint = boolean")),
+    ),
+    (
+        "CASE WHEN payload = '{}' THEN 1 ELSE b END IS NULL",
+        Some(("42883", "operator does not exist: json = unknown")),
+    ),
+    (
+        "COALESCE(n, payload = '{}') IS NULL",
+        Some(("42883", "operator does not exist: json = unknown")),
+    ),
+    (
+        "COALESCE(n, TRUE) = 1",
+        Some(("42804", "COALESCE types bigint and boolean cannot be matched")),
+    ),
+    ("b OR n", Some(("42804", "argument of OR must be type boolean, not type bigint"))),
+    ("n > 0 OR NOT n", Some(("42804", "argument of NOT must be type boolean, not type bigint"))),
+    (
+        "n > 0 OR n IS TRUE",
+        Some(("42804", "argument of IS TRUE must be type boolean, not type bigint")),
+    ),
+    (
+        "n > 0 OR CASE WHEN n THEN TRUE END",
+        Some(("42804", "argument of CASE/WHEN must be type boolean, not type bigint")),
+    ),
+    (
+        "n > 0 OR GREATEST(n, b) IS NULL",
+        Some(("42804", "GREATEST types bigint and boolean cannot be matched")),
+    ),
+    (
+        "n > 0 OR ARRAY[n, b] IS NULL",
+        Some(("42804", "ARRAY types bigint and boolean cannot be matched")),
+    ),
+    (
+        "n > 0 OR COALESCE(s, d) IS NULL",
+        Some(("42804", "COALESCE types text and date cannot be matched")),
+    ),
+    (
+        "n > 0 OR CASE WHEN b THEN n ELSE s END IS NULL",
+        Some(("42804", "CASE types text and bigint cannot be matched")),
+    ),
+    (
+        "CASE WHEN n > 0 THEN 1 ELSE 'x' END = 1",
+        Some(("22P02", "invalid input syntax for type integer: \"x\"")),
+    ),
+    ("COALESCE(n, 'x') = 1", Some(("22P02", "invalid input syntax for type bigint: \"x\""))),
+    ("n > 0 OR d = 'garbage'", Some(("22007", "invalid input syntax for type date: \"garbage\""))),
+    (
+        "n > 0 OR ts = '2024-13-45'",
+        Some(("22008", "date/time field value out of range: \"2024-13-45\"")),
+    ),
+    ("n > 0 OR 1 = TRUE", Some(("42883", "operator does not exist: integer = boolean"))),
+    // The planner folds the cast, after parsing.
+    ("si = CAST(40000 AS smallint)", None),
+    ("f % 'x' IS NULL", Some(("42883", "operator does not exist: double precision % unknown"))),
+    ("'x' % f IS NULL", Some(("42883", "operator does not exist: unknown % double precision"))),
+    (
+        "COALESCE(si, n, b) IS NULL",
+        Some(("42804", "COALESCE types bigint and boolean cannot be matched")),
+    ),
+    (
+        "COALESCE(n, n, b) IS NULL",
+        Some(("42804", "COALESCE types bigint and boolean cannot be matched")),
+    ),
+    (
+        "COALESCE(n, si, b) IS NULL",
+        Some(("42804", "COALESCE types bigint and boolean cannot be matched")),
+    ),
+    (
+        "CAST(s AS varchar(10485761)) IS NULL",
+        Some(("22023", "length for type varchar cannot exceed 10485760")),
+    ),
+    (
+        "CAST(s AS varchar(0)[]) IS NULL",
+        Some(("22023", "length for type varchar must be at least 1")),
+    ),
+    (
+        "CAST(s AS numeric(0)) IS NULL",
+        Some(("22023", "NUMERIC precision 0 must be between 1 and 1000")),
+    ),
+    (
+        "CAST(s AS numeric(5, 2000)) IS NULL",
+        Some(("22023", "NUMERIC scale 2000 must be between -1000 and 1000")),
+    ),
+    (
+        "CAST('{1,x}' AS int[]) IS NULL",
+        Some(("22P02", "invalid input syntax for type integer: \"x\"")),
+    ),
+    ("CAST('{1' AS int[]) IS NULL", Some(("22P02", "malformed array literal: \"{1\""))),
+    ("CAST('{' AS jsonb) IS NULL", Some(("22P02", "invalid input syntax for type json"))),
+    (
+        "n = '99999999999999999999'",
+        Some(("22003", "value \"99999999999999999999\" is out of range for type bigint")),
+    ),
+    ("f = '1e400'", Some(("22003", "\"1e400\" is out of range for type double precision"))),
+    ("CAST('1e200000' AS numeric) IS NULL", Some(("22003", "value overflows numeric format"))),
+    (
+        "CAST('99999999999 years' AS interval) IS NULL",
+        Some(("22015", "interval field value out of range: \"99999999999 years\"")),
+    ),
+    (
+        "interval '99999999999 years' IS NULL",
+        Some(("22015", "interval field value out of range: \"99999999999 years\"")),
+    ),
+    ("NULLIF(n, 1) IS NULL", None),
+    ("s = ANY(ARRAY[NULL])", None),
+    ("n = ANY(ARRAY['1'])", Some(("42883", "operator does not exist: bigint = text"))),
+    ("f + '1' IS NULL", None),
+    ("f + 'x' IS NULL", Some(("22P02", "invalid input syntax for type double precision: \"x\""))),
+    ("COALESCE(CAST(NULL AS numeric(5, 2)), 0.125) = 0.125", None),
+    (
+        "n = 'abc' OR TRUE OR payload = '{}'",
+        Some(("22P02", "invalid input syntax for type bigint: \"abc\"")),
+    ),
+    (
+        "payload = '{}' OR 1 = 1 OR n = 'abc'",
+        Some(("42883", "operator does not exist: json = unknown")),
+    ),
+    (
+        "1 = TRUE OR n = 'abc' OR TRUE",
+        Some(("42883", "operator does not exist: integer = boolean")),
+    ),
+    ("n BETWEEN 'abc' AND b", Some(("22P02", "invalid input syntax for type bigint: \"abc\""))),
+    (
+        "COALESCE(n, b, payload = '{}') IS NULL",
+        Some(("42883", "operator does not exist: json = unknown")),
+    ),
+    (
+        "n = 'abc' OR s COLLATE \"C\" = s COLLATE \"POSIX\"",
+        Some(("22P02", "invalid input syntax for type bigint: \"abc\"")),
+    ),
+    ("n IN (1, 'abc', b)", Some(("22P02", "invalid input syntax for type bigint: \"abc\""))),
+    (
+        "CAST(s AS varchar(0)[][]) IS NULL",
+        Some(("22023", "length for type varchar must be at least 1")),
+    ),
+    ("n << n IS NULL", Some(("42883", "operator does not exist: bigint << bigint"))),
+    ("(1 / 0) << n IS NULL", Some(("42883", "operator does not exist: integer << bigint"))),
+    ("'5' << n IS NULL", Some(("42883", "operator does not exist: unknown << bigint"))),
+    ("s | s IS NULL", Some(("42883", "operator does not exist: text | text"))),
+    ("NULL & s IS NULL", Some(("42883", "operator does not exist: unknown & text"))),
+    ("f # '5' IS NULL", Some(("42883", "operator does not exist: double precision # unknown"))),
+    ("'5' << si IS NULL", Some(("42725", "operator is not unique: unknown << smallint"))),
+    ("(NULL & NULL) IS NULL", Some(("42725", "operator is not unique: unknown & unknown"))),
+    ("n & 'x' IS NULL", Some(("22P02", "invalid input syntax for type bigint: \"x\""))),
+    ("si & '99999' IS NULL", Some(("22003", "value \"99999\" is out of range for type smallint"))),
+    ("n & si IS NULL", None),
+];
+
 #[test]
-fn an_operator_resolved_inside_a_construct_refuses_it() {
+fn a_parse_refusal_answers_the_message_postgresql_reports() {
     let columns = || {
         Ctx::with_columns(
             [
@@ -3278,7 +3463,9 @@ fn an_operator_resolved_inside_a_construct_refuses_it() {
                 ("s", BuiltinType::Text),
                 ("b", BuiltinType::Boolean),
                 ("d", BuiltinType::Date),
+                ("ts", BuiltinType::Timestamp(None)),
                 ("f", BuiltinType::DoublePrecision),
+                ("si", BuiltinType::Smallint),
                 ("payload", BuiltinType::Json),
                 ("bin", BuiltinType::Jsonb),
             ]
@@ -3287,85 +3474,31 @@ fn an_operator_resolved_inside_a_construct_refuses_it() {
             .collect(),
         )
     };
-    let misread = [
-        ("payload = '{}'", Some("42883")),
-        ("payload IS NOT DISTINCT FROM '{}'", Some("42883")),
-        ("payload IS DISTINCT FROM payload", Some("42883")),
-        ("payload IS NOT DISTINCT FROM NULL", None),
-        ("NULL IS DISTINCT FROM payload", None),
-        ("bin IS NOT DISTINCT FROM '{}'", None),
-        ("bin IS NOT DISTINCT FROM '{'", Some("22P02")),
-        ("payload IN ('{}')", Some("42883")),
-        ("payload NOT IN ('{}')", Some("42883")),
-        ("NULLIF(payload, '{}') IS NULL", Some("42883")),
-        ("NULLIF(n, 1) IS NULL", None),
-        ("n = ANY(ARRAY[NULL])", Some("42883")),
-        ("s = ANY(ARRAY[NULL])", None),
-        ("n = ANY(ARRAY[n, b])", Some("42804")),
-        ("n = ANY(ARRAY['1'])", Some("42883")),
-        ("f + '1' IS NULL", None),
-        ("f + 'x' IS NULL", Some("22P02")),
-        ("COALESCE(CAST(NULL AS numeric(5, 2)), 0.125) = 0.125", None),
-    ]
-    .into_iter()
-    .filter_map(|(sql, expected)| {
-        let refusal = read(columns(), sql).parse_refusal();
-        let sqlstate = refusal.map(|raises| raises.sqlstate().map(|sqlstate| sqlstate.to_string()));
-        (sqlstate != expected.map(|expected| Some(expected.to_string())))
-            .then(|| format!("{sql}: {sqlstate:?}, not {expected:?}"))
-    })
-    .collect::<Vec<_>>();
+    let misread = PARSE_REFUSALS
+        .iter()
+        .filter_map(|&(sql, expected)| {
+            let evaluation = read(columns(), sql);
+            let sqlstate = evaluation.parse_refusal().map(|raises| {
+                raises.sqlstate().map_or("any".into(), |sqlstate| sqlstate.to_string())
+            });
+            let message = evaluation.parse_refusal_message();
+            (sqlstate.as_deref() != expected.map(|(sqlstate, _)| sqlstate)
+                || message != expected.map(|(_, message)| message))
+            .then(|| format!("{sql}: {sqlstate:?} {message:?}"))
+        })
+        .collect::<Vec<_>>();
     assert!(misread.is_empty(), "{misread:#?}");
+    // Refused, with a message the reading does not word.
+    for sql in ["CAST(s AS numeric(99999999999)) IS NULL", "CAST('{\"x\"}' AS int[]) IS NULL"] {
+        let evaluation = read(columns(), sql);
+        assert!(evaluation.parse_refusal().is_some(), "{sql}");
+        assert_eq!(evaluation.parse_refusal_message(), None, "{sql}");
+    }
     let absent = read(columns(), "COALESCE(CAST(NULL AS numeric(5, 2)), 0.125) = 0.125");
     assert_eq!(absent.outcomes(), Outcomes::TRUE);
-}
-
-/// The SQLSTATE of the refusal PostgreSQL 18.7 meets first in each of these
-/// over an empty table.
-#[test]
-fn the_first_refusal_postgresql_meets_is_the_one_answered() {
-    let columns = || {
-        Ctx::with_columns(
-            [
-                ("n", BuiltinType::Bigint),
-                ("s", BuiltinType::Text),
-                ("b", BuiltinType::Boolean),
-                ("d", BuiltinType::Date),
-                ("f", BuiltinType::DoublePrecision),
-                ("payload", BuiltinType::Json),
-                ("bin", BuiltinType::Jsonb),
-            ]
-            .into_iter()
-            .map(|(name, ty)| (name.into(), column(Type::Builtin(ty), true)))
-            .collect(),
-        )
-    };
-    let misread = [
-        ("f % 'x' IS NULL", Some("42883")),
-        ("'x' % f IS NULL", Some("42883")),
-        ("n = 'abc' OR payload = '{}'", Some("22P02")),
-        ("payload = '{}' OR n = 'abc'", Some("42883")),
-        ("n = 'abc' OR TRUE OR payload = '{}'", Some("22P02")),
-        ("payload = '{}' OR 1 = 1 OR n = 'abc'", Some("42883")),
-        ("1 = TRUE OR n = 'abc' OR TRUE", Some("42883")),
-        ("n BETWEEN b AND 'abc'", Some("42883")),
-        ("n BETWEEN 'abc' AND b", Some("22P02")),
-        ("n = TRUE AND CAST(n AS json) IS NULL", Some("42883")),
-        ("CASE WHEN payload = '{}' THEN 1 ELSE b END IS NULL", Some("42883")),
-        ("COALESCE(n, payload = '{}') IS NULL", Some("42883")),
-        ("COALESCE(n, b, payload = '{}') IS NULL", Some("42883")),
-        ("n = 'abc' OR s COLLATE \"C\" = s COLLATE \"POSIX\"", Some("22P02")),
-        ("n IN (1, 'abc', b)", Some("22P02")),
-    ]
-    .into_iter()
-    .filter_map(|(sql, expected)| {
-        let refusal = read(columns(), sql).parse_refusal();
-        let sqlstate = refusal.map(|raises| raises.sqlstate().map(|sqlstate| sqlstate.to_string()));
-        (sqlstate != expected.map(|expected| Some(expected.to_string())))
-            .then(|| format!("{sql}: {sqlstate:?}, not {expected:?}"))
-    })
-    .collect::<Vec<_>>();
-    assert!(misread.is_empty(), "{misread:#?}");
+    // Several errors possible, no message.
+    let either = read(columns(), "s COLLATE \"C\" = s COLLATE \"POSIX\" OR n = 'abc'");
+    assert_eq!(either.parse_refusal_message(), None);
 }
 
 /// An engine that takes a row after `ANY` reads its untyped side as the type
@@ -3439,6 +3572,45 @@ fn one_category_joins_only_through_a_conversion() {
     }
     for sql in ["CASE WHEN TRUE THEN kind ELSE kind END IS NULL", "kind AND TRUE"] {
         assert_eq!(read(kinds(None), sql).parse_refusal(), None, "{sql}");
+    }
+}
+
+/// PostgreSQL 18.7 names an enum by the name `format_type` gives it.
+#[test]
+fn a_refusal_names_the_enums_the_context_names() {
+    for (sql, message) in [
+        ("kind = 'missing'", "invalid input value for enum resource_kind: \"missing\""),
+        (
+            "COALESCE(kind, mirror) IS NULL",
+            "COALESCE could not convert type mirror_kind to resource_kind",
+        ),
+        (
+            "CASE WHEN TRUE THEN kind ELSE mirror END IS NULL",
+            "CASE/WHEN could not convert type resource_kind to mirror_kind",
+        ),
+        (
+            "ARRAY[kind, kind, mirror] IS NULL",
+            "ARRAY could not convert type mirror_kind to resource_kind",
+        ),
+        (
+            "ARRAY[kind, mirror, kind] IS NULL",
+            "ARRAY could not convert type mirror_kind to resource_kind",
+        ),
+        (
+            "COALESCE(ARRAY[1], ARRAY[TRUE]) IS NULL",
+            "COALESCE could not convert type boolean[] to integer[]",
+        ),
+    ] {
+        assert_eq!(read(kinds(None), sql).parse_refusal_message(), Some(message), "{sql}");
+    }
+    // A third type may change the type the first two would convert to.
+    for (sql, sqlstate) in [
+        ("ARRAY[kind, mirror, ARRAY[1]] IS NULL", pg::DATATYPE_MISMATCH),
+        ("COALESCE(ARRAY[1], ARRAY[TRUE], ARRAY[1.5]) IS NULL", pg::CANNOT_COERCE),
+    ] {
+        let evaluation = read(kinds(None), sql);
+        assert_eq!(evaluation.parse_refusal(), Some(Raises::Only(sqlstate)), "{sql}");
+        assert_eq!(evaluation.parse_refusal_message(), None, "{sql}");
     }
 }
 

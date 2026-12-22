@@ -56,10 +56,11 @@ enum Common<Handle> {
 fn common<C: Context>(
     state: &mut State<'_, C>,
     kind: crate::CommonTypeKind,
+    construct: &str,
     inputs: &[&Expr],
 ) -> Result<Common<C::Type>, C::Error> {
     let Some(resolution) = state.context.common_type(kind, inputs)? else {
-        return mismatched_categories(state, kind, inputs);
+        return mismatched_categories(state, construct, inputs);
     };
     if resolution.inputs.len() != inputs.len() {
         return Ok(Common::Unresolved(None));
@@ -76,24 +77,21 @@ fn common<C: Context>(
     Ok(Common::Resolved(resolution.target, converted))
 }
 
-/// A construct whose common type the context does not resolve, refused as
+/// A `construct` whose common type the context does not resolve, refused as
 /// [`State::no_common_type`] refuses it.
 fn mismatched_categories<C: Context>(
     state: &mut State<'_, C>,
-    kind: crate::CommonTypeKind,
+    construct: &str,
     inputs: &[&Expr],
 ) -> Result<Common<C::Type>, C::Error> {
-    // An `IN` list without a common type compares each member alone.
-    if kind == crate::CommonTypeKind::Membership
-        || !state.dialect.resolves_operators_while_parsing()
-    {
+    if !state.dialect.resolves_operators_while_parsing() {
         return Ok(Common::Unresolved(None));
     }
     let mut values = Vec::with_capacity(inputs.len());
     for input in inputs {
         values.push(forward(state, input)?);
     }
-    Ok(match state.no_common_type(&values) {
+    Ok(match state.no_common_type(construct, &values) {
         Some(refused) => Common::Refused(alloc::boxed::Box::new(refused)),
         None => Common::Unresolved(Some(values)),
     })
@@ -103,13 +101,14 @@ fn common_call<C: Context>(
     state: &mut State<'_, C>,
     function: &sqlparser::ast::Function,
     kind: crate::CommonTypeKind,
+    construct: &str,
 ) -> Result<Option<Evaluation<C::Type>>, C::Error> {
     let Some(arguments) = crate::syntax::plain_arguments(function) else {
         return Ok(Some(Evaluation::unknown(None)));
     };
     let inputs: Vec<&Expr> =
         arguments.iter().filter_map(crate::syntax::argument_expression).collect();
-    let (target, values) = match common(state, kind, &inputs)? {
+    let (target, values) = match common(state, kind, construct, &inputs)? {
         Common::Resolved(target, values) => (target, values),
         Common::Refused(refused) => return Ok(Some(*refused)),
         Common::Unresolved(values) => {
@@ -210,14 +209,15 @@ pub(super) fn evaluate<C: Context>(
     match expression {
         Expr::Array(array) => {
             let inputs: Vec<&Expr> = array.elem.iter().collect();
-            let (element, values) = match common(state, crate::CommonTypeKind::Array, &inputs)? {
-                Common::Resolved(element, values) => (element, values),
-                Common::Refused(refused) => return Ok(Some(*refused)),
-                Common::Unresolved(Some(values)) => {
-                    return Ok(Some(unresolved_values(state, &values)));
-                }
-                Common::Unresolved(None) => return unresolved_operands(state, inputs),
-            };
+            let (element, values) =
+                match common(state, crate::CommonTypeKind::Array, "ARRAY", &inputs)? {
+                    Common::Resolved(element, values) => (element, values),
+                    Common::Refused(refused) => return Ok(Some(*refused)),
+                    Common::Unresolved(Some(values)) => {
+                        return Ok(Some(unresolved_values(state, &values)));
+                    }
+                    Common::Unresolved(None) => return unresolved_operands(state, inputs),
+                };
             let collation = state.derived_collation(&values);
             // Sub-arrays of the common array type add a dimension.
             let array = if element.element(state.context).is_some() {
@@ -276,12 +276,24 @@ pub(super) fn evaluate<C: Context>(
         Expr::Function(function) => {
             match crate::support::simple_name(&function.name).as_deref() {
                 Some("coalesce") => {
-                    return common_call(state, function, crate::CommonTypeKind::Coalesce);
+                    return common_call(
+                        state,
+                        function,
+                        crate::CommonTypeKind::Coalesce,
+                        "COALESCE",
+                    );
                 }
                 Some("greatest") => {
-                    return common_call(state, function, crate::CommonTypeKind::Greatest);
+                    return common_call(
+                        state,
+                        function,
+                        crate::CommonTypeKind::Greatest,
+                        "GREATEST",
+                    );
                 }
-                Some("least") => return common_call(state, function, crate::CommonTypeKind::Least),
+                Some("least") => {
+                    return common_call(state, function, crate::CommonTypeKind::Least, "LEAST");
+                }
                 Some("nullif") => return nullif(state, expression, function),
                 _ => {}
             }
@@ -609,7 +621,7 @@ fn conditional<C: Context>(
 ) -> Result<Option<Evaluation<C::Type>>, C::Error> {
     let inputs: Vec<&Expr> =
         default.into_iter().chain(conditions.iter().map(|branch| &branch.result)).collect();
-    let (target, results) = match common(state, crate::CommonTypeKind::Case, &inputs)? {
+    let (target, results) = match common(state, crate::CommonTypeKind::Case, "CASE", &inputs)? {
         Common::Resolved(target, results) => (target, results),
         Common::Refused(refused) => {
             // PostgreSQL reads every condition before it joins the results.
@@ -619,7 +631,7 @@ fn conditional<C: Context>(
             for branch in conditions {
                 let condition = forward(state, &branch.condition)?;
                 if tested.is_none() {
-                    state.as_condition(condition);
+                    state.as_condition("CASE/WHEN", condition);
                 }
             }
             return Ok(Some(*refused));
@@ -658,7 +670,7 @@ fn conditional<C: Context>(
                     resolution.as_ref(),
                 )?
             }
-            None => state.as_condition(condition),
+            None => state.as_condition("CASE/WHEN", condition),
         };
         raises |= condition.raises() | value.raises();
         if reachable && condition.may_be_true() {

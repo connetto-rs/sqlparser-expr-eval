@@ -672,6 +672,7 @@ fn missing_plans_do_not_promote_skipped_operand_failures() {
 /// `+` when `refuses` holds.
 struct AmbiguousPlus {
     refuses: bool,
+    message: Option<&'static str>,
 }
 
 impl Context for AmbiguousPlus {
@@ -706,6 +707,10 @@ impl Context for AmbiguousPlus {
             .then_some(sqlstate::pg::AMBIGUOUS_FUNCTION)
             .filter(|_| self.refuses))
     }
+
+    fn parse_refusal_message(&mut self, _: &Expr) -> Result<Option<String>, Self::Error> {
+        Ok(self.message.map(Into::into))
+    }
 }
 
 #[test]
@@ -716,15 +721,121 @@ fn a_catalog_refusal_raises_whatever_decides_the_expression() {
         .expect("SQL")
         .parse_expr()
         .expect("expression");
-    let refused =
-        evaluate(&expression, &dialect, &mut AmbiguousPlus { refuses: true }, &Guarantees::new())
-            .expect("infallible");
+    let refused = evaluate(
+        &expression,
+        &dialect,
+        &mut AmbiguousPlus { refuses: true, message: None },
+        &Guarantees::new(),
+    )
+    .expect("infallible");
     assert!(refused.always_raises(), "{refused:?}");
     assert_eq!(refused.raises(), Raises::Only(sqlstate::pg::AMBIGUOUS_FUNCTION));
-    let resolved =
-        evaluate(&expression, &dialect, &mut AmbiguousPlus { refuses: false }, &Guarantees::new())
-            .expect("infallible");
+    assert_eq!(refused.parse_refusal_message(), Some("operator is not unique: unknown + unknown"),);
+    let mut catalog = AmbiguousPlus { refuses: true, message: Some("the catalog's message") };
+    let worded = evaluate(&expression, &dialect, &mut catalog, &Guarantees::new());
+    let worded = worded.expect("infallible");
+    assert_eq!(worded.parse_refusal_message(), Some("the catalog's message"));
+    let resolved = evaluate(
+        &expression,
+        &dialect,
+        &mut AmbiguousPlus { refuses: false, message: None },
+        &Guarantees::new(),
+    )
+    .expect("infallible");
     assert_eq!(resolved.outcomes(), sqlparser_expr_eval::Outcomes::TRUE);
+}
+
+/// A catalog of typed columns that refuses every operator and call with the
+/// SQLSTATE it holds and words no message.
+struct Refusing(sqlstate::SqlState);
+
+impl Context for Refusing {
+    type Reference = String;
+    type Type = u32;
+    type Operator = u32;
+    type Function = u32;
+    type Cast = u32;
+    type OperatorFamily = Infallible;
+    type Error = Infallible;
+
+    fn has_catalog(&self) -> bool {
+        true
+    }
+
+    fn reference(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<Resolved<Self::Reference, Self::Type>>, Self::Error> {
+        let Expr::Identifier(name) = expression else { return Ok(None) };
+        let ty = match name.value.as_str() {
+            "n" => BuiltinType::Bigint,
+            "s" => BuiltinType::Text,
+            "b" => BuiltinType::Boolean,
+            "d" => BuiltinType::Date,
+            "payload" => BuiltinType::Json,
+            "bin" => BuiltinType::Jsonb,
+            _ => return Ok(None),
+        };
+        let evaluation =
+            sqlparser_expr_eval::Evaluation::unknown(Type::Builtin(ty)).with_raises(Raises::Never);
+        Ok(Some(Resolved { reference: name.value.clone(), evaluation }))
+    }
+
+    fn callees(&mut self, _: &Function) -> Result<Vec<Callee<Self::Type>>, Self::Error> {
+        Ok(Vec::new())
+    }
+
+    fn parse_refusal(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<sqlstate::SqlState>, Self::Error> {
+        Ok((!matches!(expression, Expr::Identifier(_))).then_some(self.0))
+    }
+}
+
+/// The messages PostgreSQL 18.7 reports, worded from the operand types of an
+/// operator the catalog refuses.
+#[test]
+fn a_catalog_refusal_names_the_operator_and_its_operand_types() {
+    let read = |sqlstate, sql: &str| {
+        let dialect = PostgreSqlDialect {};
+        let expression = Parser::new(&dialect)
+            .try_with_sql(sql)
+            .expect("SQL parses")
+            .parse_expr()
+            .expect("expression parses");
+        evaluate(&expression, &dialect, &mut Refusing(sqlstate), &Guarantees::new())
+            .expect("infallible")
+    };
+    for (sql, message) in [
+        ("n LIKE s", "operator does not exist: bigint ~~ text"),
+        ("n NOT LIKE s", "operator does not exist: bigint !~~ text"),
+        ("n ILIKE s", "operator does not exist: bigint ~~* text"),
+        ("n NOT ILIKE s", "operator does not exist: bigint !~~* text"),
+        ("n || b", "operator does not exist: bigint || boolean"),
+        ("- b", "operator does not exist: - boolean"),
+        ("payload = payload", "operator does not exist: json = json"),
+        ("payload IS DISTINCT FROM payload", "operator does not exist: json = json"),
+        ("payload IS NOT DISTINCT FROM payload", "operator does not exist: json = json"),
+        ("NULLIF(d, bin)", "operator does not exist: date = jsonb"),
+        ("n IS DISTINCT FROM n", "operator does not exist: bigint = bigint"),
+        ("n ### s", "operator does not exist: bigint ### text"),
+    ] {
+        let evaluation = read(sqlstate::pg::UNDEFINED_FUNCTION, sql);
+        assert_eq!(evaluation.parse_refusal_message(), Some(message), "{sql}");
+    }
+    // No operator, a qualified one, and a SQLSTATE of another refusal.
+    for (sqlstate, sql) in [
+        (sqlstate::pg::UNDEFINED_FUNCTION, "lower(n)"),
+        (sqlstate::pg::UNDEFINED_FUNCTION, "n SIMILAR TO s"),
+        (sqlstate::pg::UNDEFINED_FUNCTION, "n OPERATOR(pg_catalog.+) b"),
+        (sqlstate::pg::DATATYPE_MISMATCH, "n || b"),
+        (sqlstate::pg::DATATYPE_MISMATCH, "b AND b"),
+    ] {
+        let evaluation = read(sqlstate, sql);
+        assert_eq!(evaluation.parse_refusal(), Some(Raises::Only(sqlstate)), "{sql}");
+        assert_eq!(evaluation.parse_refusal_message(), None, "{sql}");
+    }
 }
 
 /// The columns `n bigint`, `b boolean`, `d date`, `ts timestamp`,
@@ -936,6 +1047,14 @@ fn a_catalog_reads_parse_refusals_whatever_the_rows() {
         ("n = ANY(SELECT n)", None),
     ] {
         assert_eq!(read(&postgres, sql).parse_refusal(), refusal, "{sql}");
+    }
+    for (sql, message) in [
+        ("COALESCE(n, TRUE) = 1", "COALESCE types bigint and boolean cannot be matched"),
+        ("b OR n", "argument of OR must be type boolean, not type bigint"),
+        ("n > 0 OR n = 'abc'", "invalid input syntax for type bigint: \"abc\""),
+        ("n > 0 OR n = ANY(n)", "op ANY/ALL (array) requires array on right side"),
+    ] {
+        assert_eq!(read(&postgres, sql).parse_refusal_message(), Some(message), "{sql}");
     }
     // PostgreSQL reads `n = 'abc'` before it joins the results.
     let case = read(&postgres, "CASE WHEN n = 'abc' THEN 1 ELSE TRUE END = 1").parse_refusal();

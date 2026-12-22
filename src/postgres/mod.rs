@@ -16,7 +16,9 @@ pub(crate) use calls::{
     catalog_name, common_type, extremum, join_refusal, mismatched_categories, numeric_call_scale,
     spells,
 };
-pub(crate) use cast::{cast_raises, numeric_typmod_raises, refuses_modifier};
+pub(crate) use cast::{
+    cast_raises, numeric_modifier, numeric_typmod_raises, refuses_modifier, varchar_limit,
+};
 pub use pattern::{regex_longest_match, regex_matches_empty};
 pub use prepared::{
     ComparisonError, ComparisonOperator, PreparedComparison, PreparedMembership, Quantifier, Truth,
