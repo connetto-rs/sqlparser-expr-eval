@@ -24,8 +24,11 @@ use sqlparser::{
 use sqlparser_walk::{Walk, WalkMut, walk, walk_expressions, walk_expressions_mut, walk_mut};
 
 use crate::{
-    Context, Evaluation, Unresolved, call_arguments, forward::evaluate, guarantees::Guarantees,
-    support::row_call_arguments, syntax::unnest,
+    Context, Evaluation, Unresolved, call_arguments,
+    forward::evaluate,
+    guarantees::Guarantees,
+    support::row_call_arguments,
+    syntax::{ArgumentNames, unnest},
 };
 
 /// What a name a filter writes like a column's stands for.
@@ -884,27 +887,61 @@ pub fn is_column(expression: &Expr) -> bool {
     is_column_reference(unwrapped(expression))
 }
 
-/// Whether `node` mentions a column, which in a policy can be one of the
-/// row's.
-fn references_column<N: Walk + ?Sized>(node: &N) -> bool {
-    walk_expressions(node, |expression| {
-        if is_column(expression) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
-    })
+/// Stops at the first expression `sought` accepts, passing over the names
+/// arguments are passed under.
+struct Search<F> {
+    sought: F,
+    names: ArgumentNames,
+}
+
+impl<F: Fn(&Expr) -> bool> Visitor for Search<F> {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<()> {
+        if self.names.meets(expression) {
+            return ControlFlow::Continue(());
+        }
+        if let Expr::Function(call) = expression {
+            self.names.enter_call(call);
+        }
+        if (self.sought)(expression) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        self.names.enter_factor(factor);
+        ControlFlow::Continue(())
+    }
+}
+
+/// Whether `expression` mentions a column, which in a policy can be one of
+/// the row's.
+fn references_column(expression: &Expr) -> bool {
+    walk(expression, &mut Search { sought: is_column, names: ArgumentNames::default() }).is_break()
+}
+
+/// Whether `expression` is a column or an input parameter read as `$n`.
+fn is_column_or_parameter(expression: &Expr) -> bool {
+    is_column(expression) || parameter_ordinal(expression).is_some()
+}
+
+/// Whether `expression` mentions a column or reads an input parameter as
+/// `$n`, either of which may hold another value where it is read again.
+#[must_use]
+pub fn reads_column_or_parameter(expression: &Expr) -> bool {
+    walk(
+        expression,
+        &mut Search { sought: is_column_or_parameter, names: ArgumentNames::default() },
+    )
     .is_break()
 }
 
-/// Whether `node` mentions a column or reads an input parameter as `$n`,
-/// either of which may hold another value where it is read again.
+/// Whether `call` mentions a column or reads an input parameter, as
+/// [`reads_column_or_parameter`] tells of an expression.
 #[must_use]
-pub fn reads_column_or_parameter<N: Walk + ?Sized>(node: &N) -> bool {
-    walk_expressions(node, |expression| {
-        if is_column(expression) || parameter_ordinal(expression).is_some() {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    })
-    .is_break()
+pub fn call_reads_column_or_parameter(call: &Function) -> bool {
+    let mut names = ArgumentNames::default();
+    names.enter_call(call);
+    walk(call, &mut Search { sought: is_column_or_parameter, names }).is_break()
 }
 
 /// The numbered placeholder `$n` PostgreSQL reads as the input parameter at
@@ -936,9 +973,10 @@ pub struct StoredRelation {
     pub columns: Vec<String>,
 }
 
-/// `node` with every column reference of the row it tests named, quoted,
-/// by the column `rename` resolves it to, every parameter reference written
-/// as `$n`, every call `inline` resolves replaced by the value it returns,
+/// `node`, an expression or a query, with every column reference of the row
+/// it tests named, quoted, by the column `rename` resolves it to, every
+/// parameter reference written as `$n`, every call `inline` resolves
+/// replaced by the value it returns,
 /// every scalar subquery that reads no relation, such as
 /// `(SELECT auth.uid())`, replaced by the value it projects, and every
 /// comparison with `TRUE` or `FALSE` written as its operand or `NOT` of it,
@@ -948,9 +986,10 @@ pub struct StoredRelation {
 /// alias `"depth.position"`, names their columns through that alias and the
 /// columns of the tested row through `"0"`, so that two spellings of one
 /// subquery rename alike and renaming the result again yields it unchanged.
-/// The arguments of a call see only the relations before it. A bare
-/// reference to no column of a query reading such a call does not resolve,
-/// since the list may name fewer columns than the call returns. A subquery
+/// The arguments of a call see only the relations before it, and the name an
+/// argument is passed under is kept as written. A bare reference to no
+/// column of a query reading such a call does not resolve, since the list
+/// may name fewer columns than the call returns. A subquery
 /// yielding every row of a `WITH` item, whose body `item` resolves its name
 /// to, is written as that body, renamed alike, when no query around it
 /// inside `node` declares a `WITH` of its own and the body reads no column
@@ -1153,6 +1192,8 @@ struct Resolver<'r, 'q> {
     /// The scalar subquery about to be walked, when it reads nothing and
     /// renames to the value it projects.
     inlining: Option<*const Query>,
+    /// The names arguments are passed under, which resolve to themselves.
+    names: ArgumentNames,
     resolved: Vec<Expr>,
     /// The stored name and alias each table factor renames to, with no
     /// stored name for a call, `None` for one left as written.
@@ -1181,6 +1222,7 @@ impl<'r, 'q> Resolver<'r, 'q> {
             stored_only: false,
             scopes: Vec::new(),
             inlining: None,
+            names: ArgumentNames::default(),
             resolved: Vec::new(),
             relations: Vec::new(),
             inlined: Vec::new(),
@@ -1302,6 +1344,9 @@ impl Visitor for Resolver<'_, '_> {
         {
             self.inlining = Some(ptr::from_ref(query.as_ref()));
         }
+        if let Expr::Function(call) = expression {
+            self.names.enter_call(call);
+        }
         ControlFlow::Continue(())
     }
 
@@ -1333,6 +1378,7 @@ impl Visitor for Resolver<'_, '_> {
         {
             return ControlFlow::Break(());
         }
+        self.names.enter_factor(factor);
         let renamed = self.scopes.last_mut().and_then(|scope| {
             let bound = scope.bound.as_ref()?.get(scope.met)?;
             if bound.stored.is_none() {
@@ -1355,6 +1401,10 @@ impl Visitor for Resolver<'_, '_> {
     }
 
     fn post_visit_expr(&mut self, expression: &Expr) -> ControlFlow<()> {
+        if self.names.meets(expression) {
+            self.resolved.push(expression.clone());
+            return ControlFlow::Continue(());
+        }
         let parts = match expression {
             Expr::Identifier(column) => slice::from_ref(column),
             Expr::CompoundIdentifier(parts) => parts.as_slice(),
@@ -2136,7 +2186,7 @@ pub fn projected_row(select: &Select) -> Option<Expr> {
 /// another row's value.
 #[must_use]
 pub fn aliased_columns(select: &Select) -> Option<(Function, &TableAlias, Vec<String>)> {
-    projected_columns(select).filter(|(call, ..)| !reads_column_or_parameter(call))
+    projected_columns(select).filter(|(call, ..)| !call_reads_column_or_parameter(call))
 }
 
 /// The call `select` reads alone, with its alias and the stored name of

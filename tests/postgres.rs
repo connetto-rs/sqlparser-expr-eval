@@ -2132,6 +2132,12 @@ fn real_compares_as_postgresql_widens_it() {
         assert_eq!(evaluation.constant(), Some(&PgValue::Boolean(expected)), "{sql}");
         assert!(!evaluation.may_raise(), "{sql}");
     }
+    // The name an argument is passed under is no column the member reads.
+    for (member, expected) in [("f(r => 1)", Outcomes::TRUE), ("f(k => r)", Outcomes::FALSE)] {
+        let sql = format!("CAST('0.1' AS real) IN (0.1, CASE WHEN {member} THEN 2 ELSE 3 END)");
+        let context = Ctx::with_columns(vec![("r".into(), real.clone())]);
+        assert_eq!(read(context, &sql).outcomes(), expected, "{sql}");
+    }
     // PostgreSQL 18.7 refuses `1e39` as it casts the list to `real`.
     assert!(read(context(), "CAST(1 AS real) IN (1e39, 1)").may_raise());
 }
