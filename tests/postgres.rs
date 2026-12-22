@@ -4,7 +4,7 @@
 
 use sqlparser::{
     ast::Expr,
-    dialect::{GenericDialect, PostgreSqlDialect},
+    dialect::{GenericDialect, PostgreSqlDialect, SQLiteDialect},
     parser::Parser,
 };
 use sqlparser_expr_eval::{
@@ -3543,6 +3543,135 @@ fn a_subquery_error_hides_a_refusal_only_where_parsing_may_raise_it() {
         let evaluation = read(columns().with_query(refused), sql);
         assert_eq!(evaluation.parse_refusal(), misread.parse_refusal(), "{sql}");
         assert_eq!(evaluation.parse_refusal_message(), misread.parse_refusal_message(), "{sql}");
+    }
+}
+
+/// A context whose nested queries parse to `width` columns.
+fn querying(width: usize) -> Ctx {
+    let columns = vec![column(Type::Builtin(BuiltinType::Bigint), true); width];
+    context().with_query(
+        QueryEvaluation::new(Rows::ANY, Some(columns), false).with_parsing(Parsing::default()),
+    )
+}
+
+/// PostgreSQL 18.7 refuses each expression with the message beside it.
+#[test]
+fn a_subquery_of_the_wrong_width_is_refused_while_parsing() {
+    let (many, few, one) = (
+        "subquery has too many columns",
+        "subquery has too few columns",
+        "subquery must return only one column",
+    );
+    for (width, sql, message) in [
+        (2, "id IN (SELECT q)", many),
+        (2, "id NOT IN (SELECT q)", many),
+        (0, "id IN (SELECT q)", few),
+        (2, "id = ANY (SELECT q)", many),
+        (2, "id <> ALL (SELECT q)", many),
+        (2, "id + ANY (SELECT q)", many),
+        (2, "id LIKE ANY (SELECT q)", many),
+        (2, "x NOT ILIKE ANY ((SELECT q))", many),
+        (1, "(id, x) IN (SELECT q)", few),
+        (3, "(id, x) NOT IN (SELECT q)", many),
+        (1, "ROW(id, x) = ANY (SELECT q)", few),
+        (3, "(id, x) < ALL (SELECT q)", many),
+        (1, "(id, x) = (SELECT q)", few),
+        (3, "(id, x) < (SELECT q)", many),
+        (2, "ROW(id) = (SELECT q)", many),
+        (2, "(SELECT q) = 1", one),
+        (0, "(SELECT q) = 1", one),
+        (2, "id = (SELECT q)", one),
+        (2, "(SELECT q) = (id, x)", one),
+        (2, "(SELECT q) IN (SELECT q)", one),
+        (2, "id IS DISTINCT FROM (SELECT q)", one),
+        (2, "id IN ((SELECT q), 3)", one),
+        (2, "id BETWEEN (SELECT q) AND 3", one),
+        (2, "CASE WHEN true THEN 1 ELSE (SELECT q) END = 1", one),
+        (2, "ARRAY(SELECT q) = ARRAY[1]", one),
+    ] {
+        for sql in [sql.to_owned(), format!("{sql} OR x = id")] {
+            let refused = read(querying(width), &sql);
+            assert_eq!(refused.parse_refusal(), Some(Raises::Only(pg::SYNTAX_ERROR)), "{sql}");
+            assert_eq!(refused.parse_refusal_message(), Some(message), "{sql}");
+        }
+    }
+}
+
+#[test]
+fn a_subquery_of_the_right_or_an_unknown_width_is_not_refused() {
+    for (width, sql) in [
+        (1, "id IN (SELECT q)"),
+        (2, "(id, id) IN (SELECT q)"),
+        (2, "(id, id) = (SELECT q)"),
+        (2, "ROW(id, id) <= (SELECT q)"),
+        (2, "((id, id)) = ((SELECT q))"),
+        (1, "x LIKE ANY (SELECT q)"),
+        (1, "ARRAY(SELECT q) = ARRAY[1]"),
+        (2, "EXISTS (SELECT q)"),
+        (3, "ROW(t.*) IN (SELECT q)"),
+        (3, "(t.*, id) IN (SELECT q)"),
+        (2, "(t.*, id) IN (SELECT q)"),
+        (3, "(t.*, id) = (SELECT q)"),
+    ] {
+        let evaluation = read(querying(width), sql);
+        assert_eq!(evaluation.parse_refusal(), None, "{sql}");
+        assert!(evaluation.may_be_true(), "{sql}");
+    }
+    // PostgreSQL may refuse the operator of a row it compares with a subquery.
+    let open = read(querying(2), "(id, x) = (SELECT q) OR x = id");
+    assert_eq!(open.parse_refusal(), Some(Raises::Any));
+    // What PostgreSQL refuses inside a row that is not compared stays unread.
+    let distinct = read(querying(2), "(id, id) IS DISTINCT FROM (SELECT q)");
+    assert_eq!(distinct.parse_refusal(), Some(Raises::Any));
+}
+
+/// PostgreSQL parses the subquery, then the operand, and only then counts
+/// the columns.
+#[test]
+fn a_refusal_inside_either_operand_precedes_the_width() {
+    let operator = "operator does not exist: text = integer";
+    for sql in [
+        "(x = id) IN (SELECT q)",
+        "(x = id) = ANY (SELECT q)",
+        "(id, x = id, id) IN (SELECT q)",
+        "(id, x = id, id) = (SELECT q)",
+        "(x = id) IS DISTINCT FROM (SELECT q)",
+        "x = id OR id IN (SELECT q)",
+    ] {
+        let refused = read(querying(2), sql);
+        assert_eq!(refused.parse_refusal_message(), Some(operator), "{sql}");
+    }
+    let misread = read(context(), "x = id");
+    let columns = vec![column(Type::Builtin(BuiltinType::Bigint), true); 2];
+    let query = QueryEvaluation::new(Rows::ANY, Some(columns), false)
+        .with_parsing(misread.parsing().clone());
+    for sql in ["id IN (SELECT q)", "(id, x, x) = (SELECT q)", "id = (SELECT q)"] {
+        let refused = read(context().with_query(query.clone()), sql);
+        assert_eq!(refused.parse_refusal_message(), Some(operator), "{sql}");
+    }
+}
+
+/// SQLite reads a subquery of several columns as a row on either side.
+#[test]
+fn sqlite_raises_only_where_the_two_rows_differ_in_width() {
+    let read = |sql| {
+        evaluate(&parse(sql), &SQLiteDialect {}, &mut querying(2), &Guarantees::new())
+            .expect("the context resolves")
+    };
+    for sql in ["id IN (SELECT q)", "(id, id, id) = (SELECT q)"] {
+        assert_eq!(read(sql).raises(), Raises::Only(pg::SYNTAX_ERROR), "{sql}");
+        assert!(read(sql).always_raises(), "{sql}");
+    }
+    for sql in ["(id, id) = (SELECT q)", "(SELECT q) = (id, id)"] {
+        assert!(!read(sql).always_raises(), "{sql}");
+    }
+}
+
+#[test]
+fn a_row_equal_to_a_subquery_of_its_width_stays_possible() {
+    for outcomes in [Outcomes::TRUE, Outcomes::FALSE, Outcomes::NULL] {
+        let implied = restrict(querying(2), "(id, id) = (SELECT q)", outcomes);
+        assert!(!implied.is_impossible(), "{outcomes:?}");
     }
 }
 

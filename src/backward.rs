@@ -685,6 +685,10 @@ fn binary_input<C: Context>(
     {
         return row_comparison(state, &left_fields, &right_fields, operator, outcomes);
     }
+    // The subquery is no value of its own beside a row.
+    if support::row_against_subquery(state.dialect, left, right).is_some() {
+        return Ok(());
+    }
     let Some(op) = CmpOp::of(operator) else {
         return Ok(());
     };

@@ -1613,7 +1613,9 @@ fn left_deep<C: Context>(
         let Expr::BinaryOp { left: l, op: o, right: r } = node else {
             break;
         };
-        if chain_class(o) != Some(class) {
+        if chain_class(o) != Some(class)
+            || support::row_against_subquery(state.dialect, l, r).is_some()
+        {
             break;
         }
         spine = l;

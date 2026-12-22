@@ -498,6 +498,55 @@ pub(crate) fn row_call<'a>(
     if dialect.row_keyword_constructs_rows() { row_call_fields(call) } else { None }
 }
 
+/// Whether `expression` is a row constructor of an unknown number of fields,
+/// one expanding a `*` or a `ROW(...)` call the dialect does not read.
+pub(crate) fn is_uncounted_row(dialect: &dyn ContextFreeDialect, expression: &Expr) -> bool {
+    match unnest(expression) {
+        Expr::Tuple(fields) => {
+            fields
+                .iter()
+                .any(|field| matches!(field, Expr::Wildcard(_) | Expr::QualifiedWildcard(..)))
+        }
+        Expr::Function(call) => is_named_row(call) && row_call(dialect, call).is_none(),
+        _ => false,
+    }
+}
+
+/// The subquery `right` is, where `left` is a row constructor PostgreSQL
+/// compares with its columns.
+pub(crate) fn row_against_subquery<'a>(
+    dialect: &dyn ContextFreeDialect,
+    left: &Expr,
+    right: &'a Expr,
+) -> Option<&'a Query> {
+    let Expr::Subquery(subquery) = unnest(right) else {
+        return None;
+    };
+    (row_fields(dialect, left).is_some() || is_uncounted_row(dialect, left)).then_some(subquery)
+}
+
+/// The operand and the subquery of `(field, ...) op (subquery)` or
+/// `x LIKE ANY (subquery)`, comparisons read no further than their operands.
+pub(crate) fn unread_subquery<'a>(
+    dialect: &dyn ContextFreeDialect,
+    expression: &'a Expr,
+) -> Option<(&'a Expr, &'a Query)> {
+    match expression {
+        Expr::BinaryOp { op: BinaryOperator::And | BinaryOperator::Or, .. } => None,
+        Expr::BinaryOp { left, right, .. } => {
+            Some((left, row_against_subquery(dialect, left, right)?))
+        }
+        Expr::Like { any: true, expr, pattern, .. }
+        | Expr::ILike { any: true, expr, pattern, .. } => {
+            match unnest(pattern) {
+                Expr::Subquery(subquery) => Some((expr, subquery)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// The fields of `left` and `right` when both are row constructors, as
 /// [`row_fields`] reads them.
 pub(crate) fn row_operands<'a>(
@@ -552,16 +601,19 @@ fn row_call_fields(call: &Function) -> Option<Vec<&Expr>> {
     Some(row_call_arguments(call)?.iter().filter_map(argument_expression).collect())
 }
 
+/// Whether `call` is spelled `ROW(...)`, unquoted and unqualified.
+fn is_named_row(call: &Function) -> bool {
+    let [name] = call.name.0.as_slice() else {
+        return false;
+    };
+    name.as_ident()
+        .is_some_and(|name| name.quote_style.is_none() && name.value.eq_ignore_ascii_case("row"))
+}
+
 /// The arguments of an unquoted, unqualified `ROW(...)` call passing plain
 /// expressions alone.
 pub(crate) fn row_call_arguments(call: &Function) -> Option<&[FunctionArg]> {
-    let [name] = call.name.0.as_slice() else {
-        return None;
-    };
-    let named_row = name
-        .as_ident()
-        .is_some_and(|name| name.quote_style.is_none() && name.value.eq_ignore_ascii_case("row"));
-    if !named_row
+    if !is_named_row(call)
         || call.filter.is_some()
         || call.keep.is_some()
         || call.over.is_some()

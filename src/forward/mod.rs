@@ -620,11 +620,12 @@ fn read_expression<C: Context>(
 /// Whether reading `expression` records its refusals in the order PostgreSQL
 /// meets them, so that the first one recorded is the one it reports.
 fn reads_in_parse_order(catalog: bool, expression: &Expr) -> bool {
-    let row = |expr: &Expr| matches!(syntax::unnest(expr), Expr::Tuple(_) | Expr::Subquery(_));
+    let subquery = |expr: &Expr| matches!(syntax::unnest(expr), Expr::Subquery(_));
+    let tuple = |expr: &Expr| matches!(syntax::unnest(expr), Expr::Tuple(_));
     match expression {
         Expr::BinaryOp { left, right, .. }
         | Expr::IsDistinctFrom(left, right)
-        | Expr::IsNotDistinctFrom(left, right) => !(row(left) && row(right)),
+        | Expr::IsNotDistinctFrom(left, right) => !(tuple(left) && tuple(right)),
         // PostgreSQL reads the type before the operand.
         Expr::Cast { data_type, .. } => !crate::postgres::refuses_modifier(data_type),
         // The catalog compares the members one by one, where PostgreSQL reads
@@ -632,8 +633,9 @@ fn reads_in_parse_order(catalog: bool, expression: &Expr) -> bool {
         Expr::In { target: sqlparser::ast::InTarget::List(members), .. } => {
             !catalog || members.len() < 2
         }
+        Expr::AnyOp { right, .. } | Expr::AllOp { right, .. } => !catalog || subquery(right),
         // The catalog joins the results of a `CASE` before its conditions.
-        Expr::AnyOp { .. } | Expr::AllOp { .. } | Expr::Case { .. } => !catalog,
+        Expr::Case { .. } => !catalog,
         Expr::Function(call) => syntax::plain_arguments(call).is_some(),
         _ => true,
     }
@@ -737,6 +739,11 @@ fn refused_operands<C: Context>(
     if let Some(comparison) = rows::compared(state.dialect, expression) {
         return rows::refused(state, expression, comparison, sqlstate);
     }
+    if let Some((operand, subquery)) = crate::support::unread_subquery(state.dialect, expression) {
+        // What it refuses is recorded for the node.
+        let _ = functions::subquery_operands(state, operand, subquery)?;
+        return Ok(None);
+    }
     Ok(match Refused::of(expression) {
         Some(Refused::Binary(left, operator, right)) => {
             let left = forward(state, left)?;
@@ -774,6 +781,14 @@ fn evaluate_resolvable<C: Context>(
         && syntax::signed_number(expr, false).is_some()
     {
         return fold::unary(state, sqlparser::ast::UnaryOperator::Plus, expr);
+    }
+    if let Some((operand, subquery)) = crate::support::unread_subquery(state.dialect, expression) {
+        return functions::unread_subquery(state, operand, subquery);
+    }
+    if let Expr::Function(call) = expression
+        && let Some(refused) = functions::refused_array_subquery(state, call)?
+    {
+        return Ok(refused);
     }
     if let Some(evaluation) = resolved::evaluate(state, expression)? {
         return Ok(evaluation);
