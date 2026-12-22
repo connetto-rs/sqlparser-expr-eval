@@ -212,3 +212,7 @@ pub(crate) const fn boolean_operator(op: &BinaryOperator) -> bool {
             | BinaryOperator::Xor
     )
 }
+
+pub(crate) const fn shift_operator(op: &BinaryOperator) -> bool {
+    matches!(op, BinaryOperator::PGBitwiseShiftLeft | BinaryOperator::PGBitwiseShiftRight)
+}

@@ -20,6 +20,7 @@ use crate::{
     },
     scalar::{self, ScalarType, Type},
     support::{intervals_disjoint, number_bounds},
+    syntax,
 };
 
 /// The result of `left op right` under PostgreSQL's folding and interval
@@ -142,6 +143,48 @@ pub(crate) fn arithmetic<C: Context>(
     Evaluation::new(ty, null, raises, values).with_numeric_scale(scale)
 }
 
+/// The bitwise operator `op` over integers, a shift counting by an `integer`
+/// and answering its left type. `None` where an operand's type is not
+/// modelled.
+pub(crate) fn bitwise<C: Context>(
+    left: &Evaluation<C::Type>,
+    op: &BinaryOperator,
+    right: &Evaluation<C::Type>,
+    context: &C,
+) -> Option<Evaluation<C::Type>> {
+    let shift = syntax::shift_operator(op);
+    let (left_scalar, right_scalar) = (left.scalar(context), right.scalar(context));
+    let returns = match (&left_scalar, &right_scalar) {
+        (ScalarType::Integer(_), ScalarType::Integer(count))
+            if shift && *count != IntegerType::Bigint =>
+        {
+            left.ty().map(|ty| ty.base(context).into_owned())
+        }
+        (ScalarType::Integer(_), ScalarType::Integer(_)) if !shift => {
+            arithmetic_type(left.ty(), right.ty(), context)
+        }
+        // A `smallint` count only converts to `integer`, so it leaves an
+        // untyped left operand open.
+        (_, ScalarType::Integer(IntegerType::Smallint)) if shift && left.is_untyped() => {
+            return Some(Evaluation::refused(None, pg::AMBIGUOUS_FUNCTION));
+        }
+        _ if left.is_untyped() && right.is_untyped() => {
+            return Some(Evaluation::refused(None, pg::AMBIGUOUS_FUNCTION));
+        }
+        _ => {
+            return ((left.is_untyped() || modelled(&left_scalar))
+                && (right.is_untyped() || modelled(&right_scalar)))
+            .then(|| Evaluation::refused(None, pg::UNDEFINED_FUNCTION));
+        }
+    };
+    let raises = left.raises() | right.raises();
+    if left.is_always_null() || right.is_always_null() {
+        return Some(Evaluation::null(returns).with_raises(raises));
+    }
+    let null = left.may_be_null() || right.may_be_null();
+    Some(Evaluation::new(returns, null, raises, Values::Unlisted(Unlisted::any())))
+}
+
 /// The prefix operator `op` over `inner`: `@` the absolute value, `|/` the
 /// square root, `||/` the cube root and `~` the bitwise not of an integer.
 /// `None` for another operator, and for an operand whose type the reading
@@ -172,7 +215,7 @@ pub(crate) fn prefix<C: Context>(
         return modelled(&scalar).then(|| Evaluation::refused(None, pg::UNDEFINED_FUNCTION));
     }
     let returns = if matches!(op, UnaryOperator::PGAbs | UnaryOperator::BitwiseNot) {
-        inner.ty().cloned().map(without_numeric_typmod)
+        inner.ty().map(|ty| without_numeric_typmod(ty.base(context).into_owned()))
     } else {
         Some(Type::Builtin(BuiltinType::DoublePrecision))
     };
