@@ -5,7 +5,7 @@
 
 use sql_values::postgres::{BuiltinType, CharLength, IntervalTypmod};
 use sqlparser::{
-    ast::{BinaryOperator, DataType, Expr, Function},
+    ast::{BinaryOperator, DataType, Expr, Function, Value},
     parser::ParserError,
 };
 use sqlparser_expr_eval::{
@@ -399,12 +399,17 @@ impl Relabels {
         for (name, ty) in [("ci", Ty::Cidr), ("ip", Ty::Inet), ("b", Ty::Bigint)] {
             row.columns.push((name.to_string(), column(Type::Builtin(ty), true)));
         }
-        for (name, domain, base) in
-            [("dv", "short_text", Ty::Varchar(CharLength::new(4))), ("dt", "long_text", Ty::Text)]
-        {
+        for (name, domain, base) in [
+            ("dv", "short_text", Ty::Varchar(CharLength::new(4))),
+            ("dt", "long_text", Ty::Text),
+            ("di", "whole", Ty::Integer),
+            ("dn", "exact", Ty::Numeric(None)),
+        ] {
             row.columns.push((name.into(), column(Type::Catalog(domain.into()), true)));
             row.domains.push((domain.into(), Type::Builtin(base)));
         }
+        row.columns.push(("m".into(), column(Type::Catalog("mood".into()), true)));
+        row.enums.push(("mood".into(), vec!["sad".into(), "ok".into()]));
         row.columns.push(("varr".into(), column(Type::Catalog("varchar[]".into()), true)));
         Self { row, answer, first: None }
     }
@@ -413,7 +418,15 @@ impl Relabels {
     fn operand_type(&self, operand: &Expr) -> Result<Option<Type<String>>, ParserError> {
         let ty = match operand {
             Expr::Nested(inner) => return self.operand_type(inner),
-            Expr::Value(_) => return Ok(None),
+            Expr::Value(value) => {
+                match &value.value {
+                    Value::Number(digits, _) if digits.contains('.') => {
+                        Some(Type::Builtin(BuiltinType::Numeric(None)))
+                    }
+                    Value::Number(..) => Some(Type::Builtin(BuiltinType::Integer)),
+                    _ => return Ok(None),
+                }
+            }
             Expr::Cast { data_type, .. } => self.row.data_type(data_type),
             Expr::BinaryOp { op: BinaryOperator::Plus, .. } => {
                 Some(Type::Builtin(BuiltinType::Bigint))
@@ -428,6 +441,10 @@ impl Relabels {
                 }
                 Some(match element {
                     Type::Builtin(BuiltinType::Text) => Type::Builtin(BuiltinType::TextArray),
+                    Type::Builtin(BuiltinType::Integer) => Type::Catalog("integer[]".to_string()),
+                    Type::Builtin(BuiltinType::Numeric(_)) => {
+                        Type::Catalog("numeric[]".to_string())
+                    }
                     _ => Type::Catalog("varchar[]".to_string()),
                 })
             }
@@ -471,11 +488,16 @@ impl Relabels {
             ("~" | "~~" | "=", Ty::Bpchar(_), Ty::Text | Ty::Unknown) if op != "=" => {
                 (1, [Ty::Bpchar(None), Ty::Text])
             }
+            ("=", Ty::Bpchar(_), Ty::Text) => (2, [Ty::Text; 2]),
+            ("=", Ty::Integer, Ty::Integer) => (9, [Ty::Integer; 2]),
+            ("=" | "<>", left, right) if number(left) && number(right) => {
+                (10, [Ty::Numeric(None); 2])
+            }
             ("=", Ty::Bpchar(_), _) | ("=", _, Ty::Bpchar(_)) => (1, [Ty::Bpchar(None); 2]),
             ("||", Ty::Bpchar(_), right) if string(right) => (2, [Ty::Text; 2]),
             ("||", left, Ty::Integer) if string(left) => (3, [Ty::Text, Ty::Integer]),
             ("||", Ty::Integer, right) if string(right) => (4, [Ty::Integer, Ty::Text]),
-            ("~" | "~~" | "~~*" | "!~~" | "^@" | "||" | "=" | "<", left, right)
+            ("~" | "~~" | "~~*" | "!~~" | "^@" | "||" | "=" | "<>" | "<", left, right)
                 if string(left) && string(right) =>
             {
                 (2, [Ty::Text; 2])
@@ -559,6 +581,12 @@ impl Context for Relabels {
             Some(ty) if *ty == text_array => Some(Type::Builtin(BuiltinType::Text)),
             Some(Type::Catalog(name)) if name == "varchar[]" => {
                 Some(Type::Builtin(BuiltinType::Varchar(None)))
+            }
+            Some(Type::Catalog(name)) if name == "integer[]" => {
+                Some(Type::Builtin(BuiltinType::Integer))
+            }
+            Some(Type::Catalog(name)) if name == "numeric[]" => {
+                Some(Type::Builtin(BuiltinType::Numeric(None)))
             }
             Some(_) => return Ok(None),
         };
@@ -696,4 +724,83 @@ fn a_quantified_operand_the_context_fails_to_read_fails_the_rewrite() {
     }
     let stored = parse("t ~~ ANY (ARRAY[broken, 'a'::text])");
     assert_eq!(bare_literals(stored, None, &mut Operators::new(Answer::None)), broken);
+}
+
+/// PostgreSQL 18.7 prints each first spelling for the second.
+#[test]
+fn the_operand_cast_of_a_stored_list_is_dropped() {
+    for (stored, written) in [
+        ("(dt)::text = ANY (ARRAY['a'::text, 'b'::text])", "dt IN ('a', 'b')"),
+        ("(dt)::text <> ALL (ARRAY['a'::text, 'b'::text])", "dt NOT IN ('a', 'b')"),
+        ("(di)::integer = ANY (ARRAY[1, 2])", "di IN (1, 2)"),
+        ("(dn)::numeric = ANY (ARRAY[(1)::numeric, (2)::numeric])", "dn IN (1, 2)"),
+        ("(i)::numeric = ANY (ARRAY[1.5, 2.5])", "i IN (1.5, 2.5)"),
+        ("(i)::numeric <> ALL (ARRAY[1.5, 2.5])", "i NOT IN (1.5, 2.5)"),
+        (
+            "(dv)::text = ANY ((ARRAY['a'::character varying, 'b'::character varying])::text[])",
+            "dv IN ('a', 'b')",
+        ),
+    ] {
+        assert_relabelled(stored, written);
+    }
+}
+
+/// PostgreSQL 18.7 stores each first spelling as it stores the second.
+#[test]
+fn a_written_list_loses_the_operand_cast_its_stored_form_loses() {
+    for (cast, written) in [
+        ("dt::text IN ('a', 'b')", "dt IN ('a', 'b')"),
+        ("dt::text NOT IN ('a', 'b')", "dt NOT IN ('a', 'b')"),
+        ("dt::text IN ('a'::text, 'b')", "dt IN ('a'::text, 'b')"),
+        ("di::integer IN (1, 2)", "di IN (1, 2)"),
+        ("dn::numeric IN (1, 2)", "dn IN (1, 2)"),
+        ("i::numeric IN (1.5, 2.5)", "i IN (1.5, 2.5)"),
+        ("(i + b)::numeric IN (1.5, 2.5)", "(i + b) IN (1.5, 2.5)"),
+    ] {
+        assert_relabelled(cast, written);
+    }
+}
+
+/// PostgreSQL 18.7 stores a list over the bare operand with other casts, or
+/// the context resolves no operator or type for it.
+#[test]
+fn an_operand_cast_that_types_the_list_is_kept() {
+    for kept in [
+        "v::TEXT IN ('a', 'b')",
+        "v::TEXT NOT IN ('a', 'b')",
+        "c::TEXT IN ('a', 'b')",
+        "dv::TEXT IN ('a', 'b')",
+        "i::NUMERIC IN (1, 2)",
+        "di::INTEGER IN (1.5, 2.5)",
+        "t IN ('a', 'b')",
+        "v::name IN ('a', 'b')",
+        "v::unknown_type IN ('a', 'b')",
+        "unknown_column::TEXT IN ('a', 'b')",
+        "v::TEXT IN (unknown_function(), 'b')",
+        "'a'::TEXT IN ('a', 'b')",
+        "m::mood IN ('sad', 'ok')",
+        "v::TEXT IN (SELECT t)",
+    ] {
+        assert_relabelled(kept, kept);
+    }
+}
+
+/// PostgreSQL 18.7 stores each first spelling as it stores the second.
+#[test]
+fn an_array_compared_as_another_type_reads_as_the_list_over_the_cast() {
+    for (array, list) in [
+        ("v = ANY (ARRAY['a', 'b'])", "v::TEXT IN ('a', 'b')"),
+        ("(v)::text = ANY (ARRAY['a'::text, 'b'::text])", "(v)::TEXT IN ('a', 'b')"),
+        ("v <> ALL (ARRAY['a', 'b'])", "v::TEXT NOT IN ('a', 'b')"),
+        ("c = ANY (ARRAY['a', 'b'])", "c::TEXT IN ('a', 'b')"),
+        ("dv = ANY (ARRAY['a', 'b'])", "dv::TEXT IN ('a', 'b')"),
+        ("v COLLATE \"C\" = ANY (ARRAY['a', 'b'])", "(v COLLATE \"C\")::TEXT IN ('a', 'b')"),
+        ("(v || c) = ANY (ARRAY['a', 'b'])", "(v || c) IN ('a', 'b')"),
+        ("v = ANY (ARRAY['a'])", "v = ANY (ARRAY['a'])"),
+        ("'a' = ANY (ARRAY['a', 'b'])", "'a' = ANY (ARRAY['a', 'b'])"),
+        ("v = ANY (ARRAY['a', t])", "v = ANY (ARRAY['a', t])"),
+        ("v < ANY (ARRAY['a', 'b'])", "v < ANY (ARRAY['a', 'b'])"),
+    ] {
+        assert_relabelled(array, list);
+    }
 }

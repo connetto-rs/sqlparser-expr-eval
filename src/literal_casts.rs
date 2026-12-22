@@ -56,7 +56,12 @@ use crate::{
 /// A stored `x = ANY (ARRAY['a'::text, 'b'::text])` or `x <> ALL (ARRAY[...])`
 /// over elements naming no column is written as the list `x IN ('a', 'b')` or
 /// `x NOT IN (...)` where PostgreSQL parses that list to the stored array. A
-/// cast of anything but a literal or a cast stays on its element.
+/// cast of anything but a literal or a cast stays on its element. A cast of
+/// `x` is dropped, from a written list too, where the bare `x` reads alike,
+/// as over a domain. `x` gains the cast [`Context::quantified_coercions`]
+/// answers where only the list over it parses to the array, as in
+/// `label::text IN ('a', 'b')` for `label = ANY (ARRAY['a', 'b'])` over a
+/// `varchar`.
 ///
 /// A string literal argument of a call, positional or named, loses its cast,
 /// as in `f(min_role => 'write'::text)`, and a relabel over that cast, as in
@@ -282,6 +287,7 @@ impl<C: Context> Writer<'_, C> {
             Expr::Like { any: true, pattern, .. } | Expr::ILike { any: true, pattern, .. } => {
                 operand_casts::elements(pattern, self.context)
             }
+            Expr::In { .. } => stored_arrays::uncast_operand(node, self.context),
             Expr::Function(call) => {
                 match simple_name(&call.name).as_deref() {
                     Some("coalesce" | "greatest" | "least" | "nullif") => {
