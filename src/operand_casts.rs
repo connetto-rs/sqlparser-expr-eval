@@ -37,33 +37,51 @@ pub(crate) fn operator<C: Context>(node: &mut Expr, context: &mut C) -> Result<(
     for (literal, side) in
         [(true, Side::Right), (true, Side::Left), (false, Side::Right), (false, Side::Left)]
     {
-        let Some((inner, data_type)) = operand(node, side).and_then(|slot| plain_cast(slot)) else {
-            continue;
-        };
-        if literal != is_string(inner) {
-            continue;
+        let cast = operand(node, side).and_then(|slot| plain_cast(slot));
+        if cast.is_some_and(|(inner, _)| literal == is_string(inner)) {
+            drop_cast(node, side, &mut stored, context)?;
         }
-        // Whatever else the cast holds may bind looser than the operator.
-        let bare = match inner {
-            Expr::Identifier(_)
-            | Expr::CompoundIdentifier(_)
-            | Expr::Value(_)
-            | Expr::Cast { .. }
-            | Expr::Array(_)
-            | Expr::Function(_) => inner.clone(),
-            _ => Expr::Nested(Box::new(inner.clone())),
-        };
-        let Some(passed) = context.data_type(data_type) else { continue };
-        if stored.is_none() {
-            stored = resolution(node, context)?;
-        }
-        let Some(resolved) = &stored else { return Ok(()) };
-        let Some(written) = replace(node, side, bare) else { continue };
-        match resolution(node, context)? {
-            Some(bare) if reads_alike(resolved, &bare, side, &passed) => stored = Some(bare),
-            _ => {
-                replace(node, side, written);
-            }
+    }
+    Ok(())
+}
+
+/// Drops the cast of the left operand of `node` as [`operator`] does.
+pub(crate) fn left<C: Context>(node: &mut Expr, context: &mut C) -> Result<(), C::Error> {
+    drop_cast(node, Side::Left, &mut None, context)
+}
+
+/// The type the operator `node` applies converts its left operand to, `None`
+/// where it reads the operand unconverted.
+pub(crate) fn left_conversion<C: Context>(
+    node: &Expr,
+    context: &mut C,
+) -> Result<Option<Type<C::Type>>, C::Error> {
+    let left = resolution(node, context)?.and_then(|resolved| resolved.left);
+    Ok(left.filter(|coercion| !coercion.steps.is_empty()).map(|coercion| coercion.target))
+}
+
+/// Drops the cast of the operand on `side` where `node` resolves alike
+/// without it. `stored` holds the operator `node` resolves, once asked.
+fn drop_cast<C: Context>(
+    node: &mut Expr,
+    side: Side,
+    stored: &mut Option<OperatorCoercions<C::Operator, C::Cast, C::Type>>,
+    context: &mut C,
+) -> Result<(), C::Error> {
+    let cast = operand(node, side).and_then(|slot| plain_cast(slot)).and_then(|(inner, ty)| {
+        let passed = context.data_type(ty)?;
+        Some((parenthesized(inner.clone()), passed))
+    });
+    let Some((bare, passed)) = cast else { return Ok(()) };
+    if stored.is_none() {
+        *stored = resolution(node, context)?;
+    }
+    let Some(resolved) = &*stored else { return Ok(()) };
+    let Some(written) = replace(node, side, bare) else { return Ok(()) };
+    match resolution(node, context)? {
+        Some(bare) if reads_alike(resolved, &bare, side, &passed) => *stored = Some(bare),
+        _ => {
+            replace(node, side, written);
         }
     }
     Ok(())
@@ -175,13 +193,28 @@ fn is_string(expression: &Expr) -> bool {
 }
 
 /// What `expression` casts and the type it casts it to.
-fn plain_cast(expression: &Expr) -> Option<(&Expr, &DataType)> {
+pub(crate) fn plain_cast(expression: &Expr) -> Option<(&Expr, &DataType)> {
     let Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr, data_type, format: None } =
         unnest(expression)
     else {
         return None;
     };
     Some((unnest(expr), data_type))
+}
+
+/// `expression` as the operand of a cast or an operator, in parentheses where
+/// it may bind looser.
+pub(crate) fn parenthesized(expression: Expr) -> Expr {
+    match expression {
+        Expr::Identifier(_)
+        | Expr::CompoundIdentifier(_)
+        | Expr::Value(_)
+        | Expr::Cast { .. }
+        | Expr::Array(_)
+        | Expr::Function(_)
+        | Expr::Nested(_) => expression,
+        _ => Expr::Nested(Box::new(expression)),
+    }
 }
 
 /// The operand on `side` of the operator `node` applies.

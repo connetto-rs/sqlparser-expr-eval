@@ -1,21 +1,22 @@
 //! An `IN` or `NOT IN` list PostgreSQL stored as `= ANY (ARRAY[...])` or
 //! `<> ALL (ARRAY[...])`, written back as the list.
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, vec, vec::Vec};
 use core::{mem, ops::ControlFlow};
 
 use sql_values::postgres::BuiltinType;
 use sqlparser::{
-    ast::{ArrayElemTypeDef, BinaryOperator, CastKind, DataType, Expr, InTarget, Value},
+    ast::{Array, ArrayElemTypeDef, BinaryOperator, CastKind, DataType, Expr, InTarget, Value},
     dialect::PostgreSqlDialect,
 };
 use sqlparser_walk::walk_expressions;
 
 use crate::{
-    Context, Guarantees, Type, builtin_type,
+    Context, Guarantees, Type, builtin_data_type, builtin_type,
     forward::evaluate,
     literal_casts::{Literal, literal_cast, relabel, relabels, uncast},
     literal_type,
+    operand_casts::{self, parenthesized, plain_cast},
     postgres::common_type,
     scalar::number_literal,
     syntax::{signed_number, unnest},
@@ -42,6 +43,16 @@ use crate::{
 /// beside an array of `name`, as PostgreSQL stores `v IN (current_user, 'x')`
 /// as `(v)::text = ANY (ARRAY[CURRENT_USER, 'x'::name])`.
 ///
+/// Any other cast of `x` is dropped where the list over the bare `x` parses to
+/// the same array and the operator converts `x` alike, as PostgreSQL stores
+/// `label IN ('a', 'b')` over a domain on `text` as `(label)::text = ANY
+/// (ARRAY['a'::text, 'b'::text])`.
+///
+/// Where the operator converts a bare `x` to the array's type and only the
+/// list over the converted `x` parses to the array, `x` is written with that
+/// cast. `v = ANY (ARRAY['a', 'b'])` over a `varchar` is `v::text IN ('a',
+/// 'b')`, since `v IN ('a', 'b')` reads an array of `varchar`.
+///
 /// An element naming a column, even inside a subquery, keeps the array, since
 /// the column may be an outer query's.
 ///
@@ -49,12 +60,116 @@ use crate::{
 ///
 /// Returns the context's error when `x` or an element fails to resolve.
 pub(crate) fn listed<C: Context>(expression: &mut Expr, context: &mut C) -> Result<(), C::Error> {
-    let (left, right, negated) = match expression {
-        Expr::AnyOp { left, compare_op: BinaryOperator::Eq, right, .. } => (left, right, false),
-        Expr::AllOp { left, compare_op: BinaryOperator::NotEq, right } => (left, right, true),
-        _ => return Ok(()),
+    let Some((left, elements, relabelled)) = comparison(expression) else { return Ok(()) };
+    if relabelled.is_none()
+        && let Some((bare, _)) = plain_cast(left)
+        && listable(bare, OperandCast::None, elements, context)?
+    {
+        operand_casts::left(expression, context)?;
+    }
+    let Some(operand) = list_operand(expression, context)? else { return Ok(()) };
+    let negated = matches!(expression, Expr::AllOp { .. });
+    let Some((left, elements, _)) = comparison(expression) else { return Ok(()) };
+    let mut elements = mem::take(elements);
+    for element in &mut elements {
+        if literal_cast(element).or_else(|| relabel(element)).is_some() {
+            uncast(element);
+        }
+    }
+    let mut expr = mem::replace(left, Box::new(Expr::Value(Value::Null.into())));
+    match operand {
+        ListOperand::Written => {}
+        ListOperand::Uncast => uncast(&mut expr),
+        ListOperand::Cast(data_type) => *expr = cast(parenthesized(*expr), data_type),
+    }
+    *expression = Expr::In { expr, target: InTarget::List(elements), negated, global: false };
+    Ok(())
+}
+
+/// Drops the cast of the operand `x` of a written `x IN (e1, e2, ...)` or
+/// `x NOT IN (e1, e2, ...)` where PostgreSQL stores the list without it alike.
+///
+/// # Errors
+///
+/// Returns the context's error when `x` or an element fails to resolve.
+pub(crate) fn uncast_operand<C: Context>(
+    expression: &mut Expr,
+    context: &mut C,
+) -> Result<(), C::Error> {
+    let Expr::In { expr, target: InTarget::List(elements), negated, .. } = expression else {
+        return Ok(());
     };
-    let Some((elements, relabelled)) = array(right) else { return Ok(()) };
+    let Some((bare, data_type)) = plain_cast(expr) else { return Ok(()) };
+    if elements.len() < 2 || is_untyped(bare) || elements.iter().any(names_column) {
+        return Ok(());
+    }
+    let Some(passed) = context.data_type(data_type) else { return Ok(()) };
+    let Some(operand) = resolved(bare, context)? else { return Ok(()) };
+    let mut listed = Vec::new();
+    for element in elements.iter().filter(|element| !is_untyped(element)) {
+        let Some(ty) = resolved(element, context)? else { return Ok(()) };
+        listed.push(ty);
+    }
+    let stored = joined(passed, &listed, elements.len(), context);
+    if stored.is_none() || joined(operand, &listed, elements.len(), context) != stored {
+        return Ok(());
+    }
+    // The comparison PostgreSQL stores, over an array of the same type.
+    let data_type = match stored.and_then(|ty| ty.builtin()) {
+        Some(builtin) => builtin_data_type(builtin),
+        None => data_type.clone(),
+    };
+    let element = cast(Expr::Value(Value::Null.into()), data_type);
+    let left = mem::replace(expr, Box::new(Expr::Value(Value::Null.into())));
+    let right = Box::new(Expr::Array(Array { elem: vec![element], named: true }));
+    let mut comparison = if *negated {
+        Expr::AllOp { left, compare_op: BinaryOperator::NotEq, right }
+    } else {
+        Expr::AnyOp { left, compare_op: BinaryOperator::Eq, right, is_some: false }
+    };
+    let outcome = operand_casts::left(&mut comparison, context);
+    let Some((left, ..)) = self::comparison(&mut comparison) else { return outcome };
+    mem::swap(expr, left);
+    outcome
+}
+
+/// `expression::data_type`.
+fn cast(expression: Expr, data_type: DataType) -> Expr {
+    let expr = Box::new(expression);
+    Expr::Cast { kind: CastKind::DoubleColon, expr, data_type, format: None }
+}
+
+/// The operand, the elements and the type a cast of the whole array gives
+/// them, for `= ANY (ARRAY[...])` and `<> ALL (ARRAY[...])`.
+fn comparison(
+    expression: &mut Expr,
+) -> Option<(&mut Box<Expr>, &mut Vec<Expr>, Option<BuiltinType>)> {
+    let (Expr::AnyOp { left, compare_op: BinaryOperator::Eq, right, .. }
+    | Expr::AllOp { left, compare_op: BinaryOperator::NotEq, right }) = expression
+    else {
+        return None;
+    };
+    let (elements, relabelled) = array(right)?;
+    Some((left, elements, relabelled))
+}
+
+/// How a list writes the operand of the comparison it stands for.
+enum ListOperand {
+    /// As the comparison does.
+    Written,
+    /// Without its cast.
+    Uncast,
+    /// Cast to this type.
+    Cast(DataType),
+}
+
+/// The operand of the list PostgreSQL parses to the array `expression`
+/// compares with, `None` where no list does.
+fn list_operand<C: Context>(
+    expression: &mut Expr,
+    context: &mut C,
+) -> Result<Option<ListOperand>, C::Error> {
+    let Some((left, elements, relabelled)) = comparison(expression) else { return Ok(None) };
     let cast = match unnest(left) {
         Expr::Cast { expr, data_type, .. } => {
             builtin_type(data_type).map(|target| (expr.as_ref(), target))
@@ -65,30 +180,31 @@ pub(crate) fn listed<C: Context>(expression: &mut Expr, context: &mut C) -> Resu
         (Some(target), Some((operand, own))) if own == target => {
             Some((operand, OperandCast::WithArray(target)))
         }
-        (Some(_), _) => return Ok(()),
+        (Some(_), _) => return Ok(None),
         (None, Some((operand, BuiltinType::Text))) => Some((operand, OperandCast::BesideNames)),
         (None, _) => None,
     };
-    let uncasts = match dropped {
-        Some((operand, cast)) => listable(operand, cast, elements, context)?,
-        None => false,
-    };
-    if !uncasts && (relabelled.is_some() || !listable(left, OperandCast::None, elements, context)?)
+    if let Some((operand, cast)) = dropped
+        && listable(operand, cast, elements, context)?
     {
-        return Ok(());
+        return Ok(Some(ListOperand::Uncast));
     }
-    let mut elements = mem::take(elements);
-    for element in &mut elements {
-        if literal_cast(element).or_else(|| relabel(element)).is_some() {
-            uncast(element);
-        }
+    if relabelled.is_some() {
+        return Ok(None);
     }
-    if uncasts {
-        uncast(left);
+    if listable(left, OperandCast::None, elements, context)? {
+        return Ok(Some(ListOperand::Written));
     }
-    let expr = mem::replace(left, Box::new(Expr::Value(Value::Null.into())));
-    *expression = Expr::In { expr, target: InTarget::List(elements), negated, global: false };
-    Ok(())
+    if is_untyped(left) || elements.len() < 2 || elements.iter().any(names_column) {
+        return Ok(None);
+    }
+    let Some(converted) = operand_casts::left_conversion(expression, context)? else {
+        return Ok(None);
+    };
+    let Some((_, elements, _)) = comparison(expression) else { return Ok(None) };
+    let Some(target) = converted.builtin() else { return Ok(None) };
+    Ok(lists(converted, OperandCast::None, elements, context)?
+        .then(|| ListOperand::Cast(builtin_data_type(target))))
 }
 
 /// The cast PostgreSQL stored over the operand of a list.
@@ -134,6 +250,17 @@ fn listable<C: Context>(
     if elements.len() < 2 || elements.iter().any(names_column) {
         return Ok(false);
     }
+    let Some(operand) = resolved(left, context)? else { return Ok(false) };
+    lists(operand, cast, elements, context)
+}
+
+/// [`listable`] over an operand of the type `operand`.
+fn lists<C: Context>(
+    operand: Type<C::Type>,
+    cast: OperandCast,
+    elements: &[Expr],
+    context: &mut C,
+) -> Result<bool, C::Error> {
     let mut stored = None;
     let mut listed = Vec::new();
     for element in elements {
@@ -152,30 +279,41 @@ fn listable<C: Context>(
     }
     // An array of untyped literals alone is a `text[]`.
     let stored = stored.unwrap_or(Type::Builtin(BuiltinType::Text));
-    let Some(mut common) = resolved(left, context)? else { return Ok(false) };
+    let base = || operand.base(context).builtin().map(BuiltinType::pg_type);
     let casts = match cast {
         OperandCast::None => true,
-        OperandCast::WithArray(target) => {
-            common.builtin().is_some_and(|source| relabels(source, target))
-        }
+        OperandCast::WithArray(target) => base().is_some_and(|source| relabels(source, target)),
         OperandCast::BesideNames => {
             stored.builtin() == Some(BuiltinType::Name)
-                && matches!(
-                    common.base(context).builtin(),
-                    Some(BuiltinType::Varchar(_) | BuiltinType::Bpchar(_))
-                )
+                && matches!(base(), Some(BuiltinType::Varchar(_) | BuiltinType::Bpchar(_)))
         }
     };
-    if !casts {
-        return Ok(false);
+    Ok(casts && joined(operand, &listed, elements.len(), context) == Some(stored))
+}
+
+/// The type PostgreSQL reads the array of a list as, over an operand of the
+/// type `operand` and `count` elements, those that are typed being `listed`.
+/// A domain gives way to its base type unless every element has it.
+fn joined<C: Context>(
+    operand: Type<C::Type>,
+    listed: &[Type<C::Type>],
+    count: usize,
+    context: &C,
+) -> Option<Type<C::Type>> {
+    let common = if listed.len() == count && listed.iter().all(|ty| *ty == operand) {
+        operand
+    } else {
+        unmodified(operand.base(context).into_owned())
+    };
+    listed.iter().try_fold(common, |common, ty| common_type(&common, ty, context)?.0)
+}
+
+/// `ty` without its modifier.
+fn unmodified<Handle>(ty: Type<Handle>) -> Type<Handle> {
+    match ty {
+        Type::Builtin(builtin) => Type::Builtin(builtin.pg_type()),
+        Type::Catalog(_) => ty,
     }
-    for bare in &listed {
-        let Some((Some(joined), _)) = common_type(&common, bare, context) else {
-            return Ok(false);
-        };
-        common = joined;
-    }
-    Ok(common == stored)
 }
 
 /// The type `expression` resolves to, without its modifier.
@@ -184,12 +322,7 @@ pub(crate) fn resolved<C: Context>(
     context: &mut C,
 ) -> Result<Option<Type<C::Type>>, C::Error> {
     let evaluation = evaluate(expression, &PostgreSqlDialect {}, context, &Guarantees::new())?;
-    Ok(evaluation.ty().map(|ty| {
-        match ty {
-            Type::Builtin(builtin) => Type::Builtin(builtin.pg_type()),
-            Type::Catalog(_) => ty.clone(),
-        }
-    }))
+    Ok(evaluation.ty().cloned().map(unmodified))
 }
 
 /// The type of the stored array element `expression` and the type of what
