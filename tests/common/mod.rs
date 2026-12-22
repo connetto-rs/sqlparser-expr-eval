@@ -168,6 +168,10 @@ impl Context for Ctx {
         self.enums.iter().find(|(name, _)| name == handle).map(|(_, labels)| labels.as_slice())
     }
 
+    fn type_name(&self, handle: &String) -> Option<std::borrow::Cow<'_, str>> {
+        Some(handle.clone().into())
+    }
+
     fn domain_base(&self, handle: &String) -> Option<Type<String>> {
         self.domains.iter().find(|(name, _)| name == handle).map(|(_, base)| base.clone())
     }

@@ -15,6 +15,7 @@ use crate::{
         pair_certainties, read_unknown,
     },
     raises::Parsing,
+    refusal,
     scalar::{self, ScalarType, TextRules, ValueOrder},
 };
 
@@ -141,20 +142,41 @@ pub(super) fn comparison<C: Context>(
     let raises = left.raises() | right.raises();
     // Reading an untyped literal as the other side's type may raise, which
     // PostgreSQL does while it parses.
+    let untyped = [left.is_untyped(), right.is_untyped()];
     let (left, right, parsing) = resolve_unknown_sides(left, right, context);
-    let compared = read_sides(left, op, right, raises, context);
+    let compared = read_sides(left, op, right, untyped, raises, context);
     // PostgreSQL finds the operator before it reads the literal.
     if compared.parsing.refused { compared } else { compared.with_parsing(parsing) }
 }
 
-/// [`comparison`] of the operands with their untyped literals read.
+/// [`comparison`] of the operands with their untyped literals read, the
+/// sides that were `untyped` before it.
 fn read_sides<C: Context>(
     left: Evaluation<C::Type>,
     op: &BinaryOperator,
     right: Evaluation<C::Type>,
+    [left_untyped, right_untyped]: [bool; 2],
     raises: Raises,
     context: &C,
 ) -> Comparison {
+    let refused = |left: &Evaluation<C::Type>, right: &Evaluation<C::Type>| {
+        let name = |side: &Evaluation<C::Type>, untyped| {
+            if untyped {
+                Some(BuiltinType::Unknown.diagnostic_name().into())
+            } else {
+                refusal::operand_name(side, context)
+            }
+        };
+        let message = refusal::operator_name(op).and_then(|op| {
+            refusal::binary_operator(
+                pg::UNDEFINED_FUNCTION,
+                name(left, left_untyped),
+                &op,
+                name(right, right_untyped),
+            )
+        });
+        Comparison::refused(pg::UNDEFINED_FUNCTION, message)
+    };
     let raises = raises | left.raises() | right.raises();
     // A `date` compares with a `timestamp` through `date_cmp_timestamp`,
     // which never raises, so the date side only takes the timestamp type.
@@ -171,7 +193,7 @@ fn read_sides<C: Context>(
             || json(&left, context)
             || json(&right, context);
         if missing {
-            return Comparison::refused(pg::UNDEFINED_FUNCTION);
+            return refused(&left, &right);
         }
         let rule = PairRule::of(&left, op, &right, context);
         let unmodelled = !modelled && matches!(rule, PairRule::Open { raises: true });
@@ -180,7 +202,7 @@ fn read_sides<C: Context>(
     }
     // PostgreSQL picks the operator from the operand types while it parses.
     match PairRule::of(&left, op, &right, context) {
-        PairRule::Refused => Comparison::refused(pg::UNDEFINED_FUNCTION),
+        PairRule::Refused => refused(&left, &right),
         // Two different implicit collations leave the comparison without a
         // collation, so PostgreSQL raises on every pair of values it
         // compares, and it refuses two different explicit ones outright.

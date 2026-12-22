@@ -154,11 +154,12 @@ impl Comparison {
         Self { rows, raises, parsing: Parsing::default() }
     }
 
-    /// The comparison PostgreSQL refuses with `sqlstate` while it parses it.
+    /// The comparison PostgreSQL refuses with `sqlstate` while it parses it,
+    /// with `message` where it is known.
     #[must_use]
-    pub(crate) fn refused(sqlstate: sqlstate::SqlState) -> Self {
+    pub(crate) fn refused(sqlstate: sqlstate::SqlState, message: Option<String>) -> Self {
         let raises = Raises::Only(sqlstate);
-        Self { rows: RowKinds::NONE, raises, parsing: Parsing::refusing(raises) }
+        Self { rows: RowKinds::NONE, raises, parsing: Parsing::refusing(raises, message) }
     }
 
     /// The same reading where PostgreSQL may raise `parsing` while it parses
@@ -166,7 +167,7 @@ impl Comparison {
     /// alone.
     #[must_use]
     pub(crate) fn with_parsing(mut self, parsing: Parsing) -> Self {
-        self.parsing = self.parsing.then(parsing);
+        self.parsing = core::mem::take(&mut self.parsing).then(parsing);
         if self.parsing.refused {
             self.rows = RowKinds::NONE;
             self.raises = self.parsing.raises;
@@ -360,7 +361,12 @@ pub(crate) fn read_unknown<C: Context>(
         // A type the reading does not name leaves its input function unknown.
         let parsing = if target.is_some() {
             let refused = !null && values.is_empty();
-            if refused { Parsing::refusing(read) } else { Parsing::may(read) }
+            let message = if refused && read.may_raise() {
+                crate::refusal::literal_input(&evaluation, target, context)
+            } else {
+                None
+            };
+            if refused { Parsing::refusing(read, message) } else { Parsing::may(read) }
         } else {
             Parsing::default()
         };
@@ -1040,6 +1046,7 @@ pub(super) fn and_or<C: Context>(
     let mut prefix = Prefix::start(&base, and);
     let mut outcomes = if and { Outcomes::TRUE } else { Outcomes::FALSE };
     let mut raises = Raises::Never;
+    let construct = if and { "AND" } else { "OR" };
     // A term that decides the chain may be read first, and the engine then
     // skips a term that would raise.
     let mut deciding = false;
@@ -1062,7 +1069,7 @@ pub(super) fn and_or<C: Context>(
                     continue;
                 }
                 let evaluation = state.within(term, guarantee)?;
-                let evaluation = state.as_condition(evaluation);
+                let evaluation = state.as_condition(construct, evaluation);
                 let evaluation_outcomes = evaluation.outcomes();
                 deciding |=
                     if and { evaluation_outcomes.falsity } else { evaluation_outcomes.truth };
@@ -1078,7 +1085,7 @@ pub(super) fn and_or<C: Context>(
         } else {
             let guarantees = state.guarantees;
             let evaluation = state.within(term, guarantees)?;
-            let evaluation = state.as_condition(evaluation);
+            let evaluation = state.as_condition(construct, evaluation);
             let evaluation_outcomes = evaluation.outcomes();
             deciding |= if and { evaluation_outcomes.falsity } else { evaluation_outcomes.truth };
             outcomes = combine(outcomes, evaluation_outcomes);
@@ -1163,7 +1170,7 @@ pub(super) fn record_chain<'expression, C: Context>(
             }
             _ => {
                 state.budget.set(initial_budget);
-                let evaluation = state.condition(node)?;
+                let evaluation = state.condition(if and { "AND" } else { "OR" }, node)?;
                 evaluations.push((evaluation, state.last_volatility));
                 terms.push(node);
             }
@@ -1329,13 +1336,14 @@ pub(super) fn folded_chain<C: Context>(
             term => flat.push((term, None)),
         }
     }
+    let construct = if and { "AND" } else { "OR" };
     let mut deciding = None;
     // The constants are read first, but PostgreSQL parses the terms in
     // written order, so each keeps what it records until all are read.
     let inherited = core::mem::take(&mut state.parsing);
     for (position, (term, parsed)) in flat.iter_mut().enumerate() {
         if planner_constant(state.context, term)? {
-            let evaluation = state.condition(term)?;
+            let evaluation = state.condition(construct, term)?;
             *parsed = Some(core::mem::take(&mut state.parsing));
             if evaluation.outcomes() == decided && !evaluation.may_raise() {
                 if let Some(facts) = state.facts.as_mut() {
@@ -1364,7 +1372,7 @@ pub(super) fn folded_chain<C: Context>(
             state.parse(parsed);
         } else {
             let evaluation = state.within(term, guarantees)?;
-            state.as_condition(evaluation);
+            state.as_condition(construct, evaluation);
             skipped.push(*term);
         }
     }
@@ -1502,7 +1510,7 @@ pub(super) fn unary<C: Context>(
 ) -> Result<Evaluation<C::Type>, C::Error> {
     match op {
         UnaryOperator::Not => {
-            let inner = state.condition(expr)?;
+            let inner = state.condition("NOT", expr)?;
             if inner.is_impossible() {
                 return Ok(Evaluation::impossible(Type::Builtin(BuiltinType::Boolean)));
             }
@@ -1699,10 +1707,12 @@ fn arithmetic_combine<C: Context>(
     }
     let untyped =
         |side: &Evaluation<C::Type>| side.scalar(state.context) == ScalarType::UnknownLiteral;
+    let (left_untyped, right_untyped) = (untyped(&left), untyped(&right));
     // Two untyped operands fit the operator of every type alike.
-    if untyped(&left) && untyped(&right) && state.dialect.resolves_operators_while_parsing() {
-        let evaluation = Evaluation::refused(None, pg::AMBIGUOUS_FUNCTION);
-        state.parse(evaluation.parsing());
+    if left_untyped && right_untyped && state.dialect.resolves_operators_while_parsing() {
+        let evaluation =
+            crate::refusal::operator(pg::AMBIGUOUS_FUNCTION, &left, op, &right, state.context);
+        state.parse(evaluation.parsing().clone());
         return evaluation;
     }
     // PostgreSQL resolves the operator before it reads an untyped literal.
@@ -1713,8 +1723,21 @@ fn arithmetic_combine<C: Context>(
         state.parse(read);
         return Evaluation::impossible(None);
     }
-    let evaluation = state.dialect.arithmetic(&left, op, &right, state.context);
-    state.parse(evaluation.parsing());
+    let mut evaluation = state.dialect.arithmetic(&left, op, &right, state.context);
+    if evaluation.parsing().refused && (left_untyped || right_untyped) {
+        // The refusal names the type the literal has before it is read.
+        let written = |side: &Evaluation<C::Type>, untyped: bool| {
+            Evaluation::null(if untyped { None } else { side.ty().cloned() })
+        };
+        evaluation = crate::refusal::operator(
+            pg::UNDEFINED_FUNCTION,
+            &written(&left, left_untyped),
+            op,
+            &written(&right, right_untyped),
+            state.context,
+        );
+    }
+    state.parse(evaluation.parsing().clone());
     state.parse(read);
     evaluation
 }
@@ -1944,7 +1967,12 @@ fn negate<C: Context>(
     let category = inner.scalar(state.context);
     // An untyped operand fits the minus of a number and of an interval alike.
     if category == ScalarType::UnknownLiteral && state.dialect.resolves_operators_while_parsing() {
-        return Ok(Evaluation::refused(None, pg::AMBIGUOUS_FUNCTION));
+        let message = crate::refusal::prefix_operator(
+            pg::AMBIGUOUS_FUNCTION,
+            UnaryOperator::Minus,
+            crate::refusal::operand_name(&inner, state.context),
+        );
+        return Ok(Evaluation::refused(None, pg::AMBIGUOUS_FUNCTION, message));
     }
     let numeric_scale = inner.numeric_scale_range().clone();
     if !category.is_number() {

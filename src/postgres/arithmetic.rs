@@ -22,6 +22,34 @@ use crate::{
     support::{intervals_disjoint, number_bounds},
 };
 
+/// The result of `left op right` where one side is an untyped `NULL`, which
+/// reads as the type of a number on the other side.
+fn null_with_number<C: Context>(
+    left: &Evaluation<C::Type>,
+    op: &BinaryOperator,
+    right: &Evaluation<C::Type>,
+    context: &C,
+) -> Option<Evaluation<C::Type>> {
+    let number = |side: &Evaluation<C::Type>| {
+        side.scalar(context).is_number() || side.scalar(context) == ScalarType::Float
+    };
+    let evaluation = if left.is_untyped_null() && number(right) {
+        let typed = Evaluation::null(right.ty().cloned()).with_raises(left.raises());
+        arithmetic(&typed, op, right, context)
+    } else if right.is_untyped_null() && number(left) {
+        let typed = Evaluation::null(left.ty().cloned()).with_raises(right.raises());
+        arithmetic(left, op, &typed, context)
+    } else {
+        return None;
+    };
+    // A refusal names the `NULL` untyped.
+    Some(if evaluation.parsing().refused {
+        crate::refusal::operator(pg::UNDEFINED_FUNCTION, left, op, right, context)
+    } else {
+        evaluation
+    })
+}
+
 /// The result of `left op right` under PostgreSQL's folding and interval
 /// arithmetic.
 pub(crate) fn arithmetic<C: Context>(
@@ -48,7 +76,7 @@ pub(crate) fn arithmetic<C: Context>(
         )
     );
     if character_operand && !text_subtraction {
-        return Evaluation::refused(None, pg::UNDEFINED_FUNCTION);
+        return crate::refusal::operator(pg::UNDEFINED_FUNCTION, left, op, right, context);
     }
     if let Some(result) = date_days(left, right, op, null, raises, context) {
         return result;
@@ -56,17 +84,8 @@ pub(crate) fn arithmetic<C: Context>(
     if let Some(result) = datetime_arithmetic(left, op, right, null, raises, context) {
         return result;
     }
-    // An untyped `NULL` reads as the type of a number on the other side.
-    let number = |side: &Evaluation<C::Type>| {
-        side.scalar(context).is_number() || side.scalar(context) == ScalarType::Float
-    };
-    if left.is_untyped_null() && number(right) {
-        let typed = Evaluation::null(right.ty().cloned()).with_raises(left.raises());
-        return arithmetic(&typed, op, right, context);
-    }
-    if right.is_untyped_null() && number(left) {
-        let typed = Evaluation::null(left.ty().cloned()).with_raises(right.raises());
-        return arithmetic(left, op, &typed, context);
+    if let Some(result) = null_with_number(left, op, right, context) {
+        return result;
     }
     let ty = arithmetic_type(left.ty(), right.ty(), context);
     let category = ty.as_ref().map_or(ScalarType::Unknown, |ty| ty.scalar(context));
@@ -75,7 +94,7 @@ pub(crate) fn arithmetic<C: Context>(
         // parses, so a pair of modelled types without one raises whatever
         // its values and whatever decides the expression.
         if modelled(&left.scalar(context)) && modelled(&right.scalar(context)) {
-            return Evaluation::refused(None, pg::UNDEFINED_FUNCTION);
+            return crate::refusal::operator(pg::UNDEFINED_FUNCTION, left, op, right, context);
         }
         // For a type the reading does not model an operator may exist or not.
         return Evaluation::new(None, null, Raises::Any, Values::Unlisted(Unlisted::any()));
@@ -153,10 +172,14 @@ pub(crate) fn prefix<C: Context>(
     context: &C,
 ) -> Option<Evaluation<C::Type>> {
     let scalar = inner.scalar(context);
+    let refused = |sqlstate| {
+        let operand = crate::refusal::operand_name(inner, context);
+        Evaluation::refused(None, sqlstate, crate::refusal::prefix_operator(sqlstate, op, operand))
+    };
     // An untyped operand fits the `~` of an integer, a bit string and an
     // address alike.
     if scalar == ScalarType::UnknownLiteral && op == UnaryOperator::BitwiseNot {
-        return Some(Evaluation::refused(None, pg::AMBIGUOUS_FUNCTION));
+        return Some(refused(pg::AMBIGUOUS_FUNCTION));
     }
     let number = scalar.is_number() || scalar == ScalarType::Float;
     let (exists, builtin) = match op {
@@ -169,7 +192,7 @@ pub(crate) fn prefix<C: Context>(
     if !exists {
         // PostgreSQL picks the operator from the operand type while it
         // parses, so a modelled type without one raises whatever its value.
-        return modelled(&scalar).then(|| Evaluation::refused(None, pg::UNDEFINED_FUNCTION));
+        return modelled(&scalar).then(|| refused(pg::UNDEFINED_FUNCTION));
     }
     let returns = if matches!(op, UnaryOperator::PGAbs | UnaryOperator::BitwiseNot) {
         inner.ty().cloned().map(without_numeric_typmod)
@@ -409,7 +432,10 @@ fn date_days<C: Context>(
     context: &C,
 ) -> Option<Evaluation<C::Type>> {
     let integer_type = Type::Builtin(BuiltinType::Integer);
-    let no_operator = |ty| Some(Evaluation::refused(Type::Builtin(ty), pg::UNDEFINED_FUNCTION));
+    let no_operator = |ty| {
+        let refused = crate::refusal::operator(pg::UNDEFINED_FUNCTION, left, op, right, context);
+        Some(refused.with_type(Type::Builtin(ty)))
+    };
     match (left.scalar(context), right.scalar(context)) {
         (ScalarType::Date, ScalarType::Date) if *op == BinaryOperator::Minus => {
             return Some(match (left.values(), right.values()) {
