@@ -68,7 +68,8 @@ impl ComparisonOperator {
     }
 
     /// The operator PostgreSQL calls on two non-`NULL` values.
-    fn binary(self) -> BinaryOperator {
+    #[must_use]
+    pub fn binary(self) -> BinaryOperator {
         match self {
             Self::Eq | Self::IsDistinctFrom | Self::IsNotDistinctFrom => BinaryOperator::Eq,
             Self::NotEq => BinaryOperator::NotEq,
