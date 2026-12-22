@@ -3,7 +3,7 @@
 use sql_values::postgres::BuiltinType;
 use sqlparser::{
     ast::{Query, Statement},
-    dialect::{Dialect, PostgreSqlDialect, SQLiteDialect, SnowflakeDialect},
+    dialect::{Dialect, PostgreSqlDialect, RedshiftSqlDialect, SQLiteDialect, SnowflakeDialect},
     parser::Parser,
 };
 use sqlparser_expr_eval::{Type, Unresolved, bare_literals, minimal_parentheses, stored_forms};
@@ -195,7 +195,7 @@ fn a_nested_list_reads_as_comparisons_over_the_columns_of_its_own_select() {
     ] {
         let nested = |condition: &str| {
             format!(
-                "EXISTS (SELECT 1 FROM m, (other AS q JOIN n ON true) JOIN (SELECT 1 AS z) s \
+                "EXISTS (SELECT 1 FROM m, (other AS q JOIN n ON true) JOIN (SELECT 1 AS z) AS s \
                  ON true, LATERAL f(1), (a CROSS JOIN b) AS j, unnest(ARRAY[1]) AS u(e), \
                  XMLTABLE('/r' PASSING '<r/>' COLUMNS k INT) AS t WHERE {condition})"
             )
@@ -216,7 +216,7 @@ fn a_bare_name_reads_as_a_column_where_no_query_encloses_its_own() {
         ),
         (
             "SELECT x FROM (SELECT x FROM m WHERE x IN (y, z)) s",
-            "SELECT x FROM (SELECT x FROM m WHERE x = y OR x = z) s",
+            "SELECT x FROM (SELECT x FROM m WHERE x = y OR x = z) AS s",
         ),
         (
             "SELECT x FROM m WHERE x IN (y, z) UNION SELECT x FROM n WHERE n.x IN (n.y, z)",
@@ -224,11 +224,11 @@ fn a_bare_name_reads_as_a_column_where_no_query_encloses_its_own() {
         ),
         (
             "SELECT 1 FROM s, LATERAL (SELECT 1 FROM m WHERE x IN (y, z) OR m.x IN (m.y, m.z)) l",
-            "SELECT 1 FROM s, LATERAL (SELECT 1 FROM m WHERE x IN (y, z) OR (m.x = m.y OR m.x = m.z)) l",
+            "SELECT 1 FROM s, LATERAL (SELECT 1 FROM m WHERE x IN (y, z) OR (m.x = m.y OR m.x = m.z)) AS l",
         ),
         (
             "SELECT 1 FROM s, LATERAL (SELECT 1 FROM (SELECT 1 FROM m WHERE x IN (y, z)) t) l",
-            "SELECT 1 FROM s, LATERAL (SELECT 1 FROM (SELECT 1 FROM m WHERE x IN (y, z)) t) l",
+            "SELECT 1 FROM s, LATERAL (SELECT 1 FROM (SELECT 1 FROM m WHERE x IN (y, z)) AS t) AS l",
         ),
     ] {
         let read = |sql| minimal_parentheses(stored_forms(query(&PostgreSqlDialect {}, sql)));
@@ -390,6 +390,118 @@ fn a_negated_exists_that_is_an_operand_keeps_its_parentheses() {
     );
 }
 
+/// PostgreSQL 18.7 prints each second spelling for the first.
+#[test]
+fn the_built_in_type_of_a_cast_reads_as_postgresql_prints_it() {
+    for (written, stored) in [
+        ("'write'::VARCHAR(3)", "'write'::character varying(3)"),
+        ("CAST(k AS VARCHAR(3))", "CAST(k AS character varying(3))"),
+        ("k::VARCHAR", "(k)::character varying"),
+        ("k::CHAR VARYING(3)", "(k)::character varying(3)"),
+        ("k::VARCHAR(3)[]", "(k)::character varying(3)[]"),
+        ("k::CHAR", "(k)::character(1)"),
+        ("k::NCHAR(3)", "(k)::character(3)"),
+        ("k::BPCHAR", "(k)::bpchar"),
+        ("k::\"char\"", "(k)::\"char\""),
+        ("k::INT", "(k)::integer"),
+        ("k::pg_catalog.int4", "(k)::integer"),
+        ("a::INT8[][]", "(a)::bigint[]"),
+        ("k::BOOL", "(k)::boolean"),
+        ("n::DECIMAL(10)", "(n)::numeric(10,0)"),
+        ("n::DEC(10,2)", "(n)::numeric(10,2)"),
+        ("n::FLOAT(10)", "(n)::real"),
+        ("n::FLOAT8", "(n)::double precision"),
+        ("ts::TIMESTAMP", "(ts)::timestamp without time zone"),
+        ("ts::TIMESTAMPTZ(3)", "(ts)::timestamp(3) with time zone"),
+        ("k::TIMESTAMP(9)", "(k)::timestamp(6) without time zone"),
+        ("ts::TIMETZ", "(ts)::time with time zone"),
+        ("k::INTERVAL DAY TO SECOND(3)", "(k)::interval day to second(3)"),
+        ("k::VARBIT(3)", "(k)::bit varying(3)"),
+        ("(k::VARCHAR(5))::INT", "((k)::character varying(5))::integer"),
+        (
+            "EXISTS (SELECT 1 FROM e WHERE k = 'write'::VARCHAR(3))",
+            "EXISTS (SELECT 1 FROM e WHERE k = 'write'::character varying(3))",
+        ),
+    ] {
+        assert_stored(written, stored);
+        assert_eq!(
+            bare_literals(parse(written), None, &mut Unresolved).map(minimal_parentheses),
+            Ok(minimal_parentheses(parse(stored))),
+            "{written}"
+        );
+    }
+}
+
+/// PostgreSQL 18.7 refuses the last two lengths, and the others name a type of
+/// the database.
+#[test]
+fn a_cast_to_any_other_type_stays() {
+    for kept in [
+        "k::label",
+        "k::public.LABEL",
+        "k::\"INT4\"",
+        "k::public.int4",
+        "k::label[]",
+        "k::VARCHAR(0)",
+        "k::NUMERIC(2000)",
+    ] {
+        assert_forms(kept, kept);
+    }
+}
+
+/// PostgreSQL 18.7 prints each range alias without `AS`.
+#[test]
+fn a_range_alias_reads_alike_with_and_without_as() {
+    for (stored, written) in [
+        ("shares earlier", "shares AS earlier"),
+        ("shares \"Later\"", "shares AS \"Later\""),
+        ("ONLY shares o", "ONLY shares AS o"),
+        ("shares o TABLESAMPLE system (10)", "shares AS o TABLESAMPLE system (10)"),
+        ("(SELECT id FROM shares s) d", "(SELECT id FROM shares AS s) AS d"),
+        ("shares, LATERAL (SELECT 1 AS z) l", "shares, LATERAL (SELECT 1 AS z) AS l"),
+        ("srf(1) f(x)", "srf(1) AS f(x)"),
+        ("shares, LATERAL srf(1) f(x)", "shares, LATERAL srf(1) AS f(x)"),
+        ("unnest(ARRAY[1]) u(e)", "unnest(ARRAY[1]) AS u(e)"),
+        (
+            "(shares s1 JOIN shares s2 ON (true)) j(p)",
+            "(shares AS s1 JOIN shares AS s2 ON (true)) AS j(p)",
+        ),
+        (
+            "XMLTABLE('/r' PASSING '<r/>' COLUMNS k integer) t",
+            "XMLTABLE('/r' PASSING '<r/>' COLUMNS k integer) AS t",
+        ),
+        (
+            "JSON_TABLE('{}', '$' COLUMNS (jk integer PATH '$')) jt",
+            "JSON_TABLE('{}', '$' COLUMNS (jk integer PATH '$')) AS jt",
+        ),
+    ] {
+        let [stored, written] =
+            [stored, written].map(|from| format!("EXISTS (SELECT 1 FROM {from})"));
+        assert_ne!(parse(&stored), parse(&written));
+        assert_forms(&stored, &written);
+        assert_forms(&written, &written);
+    }
+}
+
+/// PostgreSQL 18.7 stores `shares AS key` as `shares key`, and `AS` lets every
+/// name it takes parse back.
+#[test]
+fn a_range_without_an_alias_and_a_keyword_alias_stay() {
+    for kept in [
+        "EXISTS (SELECT 1 FROM shares)",
+        "EXISTS (SELECT 1 FROM shares AS key, shares AS set, shares AS partition)",
+    ] {
+        assert_forms(kept, kept);
+        assert_eq!(parse(&stored_forms(parse(kept)).to_string()), parse(kept), "{kept}");
+    }
+}
+
+#[test]
+fn an_unpivoted_expression_stays() {
+    let read = || query(&RedshiftSqlDialect {}, "SELECT 1 FROM t AS c, UNPIVOT c.items AS v AT k");
+    assert_eq!(stored_forms(read()), read());
+}
+
 #[test]
 fn a_name_part_a_function_computes_stays() {
     let read = |sql| query(&SnowflakeDialect {}, sql);
@@ -407,7 +519,7 @@ fn a_stored_not_in_over_a_subquery_reads_as_the_written_one() {
         ("NOT id IN (SELECT e.id FROM e)", "id NOT IN (SELECT e.id FROM e)"),
         (
             "NOT ((org_id, kind) IN (SELECT c.org_id, c.kind FROM authz.capped_kinds() c))",
-            "(org_id, kind) NOT IN (SELECT c.org_id, c.kind FROM authz.capped_kinds() c)",
+            "(org_id, kind) NOT IN (SELECT c.org_id, c.kind FROM authz.capped_kinds() AS c)",
         ),
         ("NOT ((id + 1) IN (SELECT e.id FROM e))", "(id + 1) NOT IN (SELECT e.id FROM e)"),
         ("NOT ((NOT a) IN (SELECT true))", "(NOT a) NOT IN (SELECT true)"),

@@ -3,11 +3,12 @@
 use core::{convert::Infallible, mem, ops::ControlFlow};
 
 use sqlparser::ast::{
-    Expr, InTarget, ObjectName, ObjectNamePart, TableFactor, UnaryOperator, Value, VisitorMut,
+    Expr, InTarget, ObjectName, ObjectNamePart, TableAlias, TableFactor, UnaryOperator, Value,
+    VisitorMut,
 };
 use sqlparser_walk::{WalkMut, walk_mut};
 
-use crate::stored_predicates;
+use crate::{builtin_data_type, builtin_type, stored_predicates};
 
 /// `node` with each spelling PostgreSQL stores as another written one way, so
 /// that a written expression and the one `pg_get_expr` prints for it compare
@@ -26,6 +27,11 @@ use crate::stored_predicates;
 ///   (x = a))`, and a list of such elements alone stays as it is.
 /// - `x IS NOT DISTINCT FROM y` is written `(NOT (x IS DISTINCT FROM y))`, and
 ///   `x IS [NOT] DISTINCT FROM NULL` is written as the null test.
+/// - The type of a cast, where it is a built-in one, is written as
+///   [`builtin_data_type`] writes it, so `'a'::VARCHAR(3)` is written
+///   `'a'::CHARACTER VARYING(3)`.
+/// - The alias of an item in `FROM` is written with `AS`, before which every
+///   alias parses back.
 ///
 /// A name outside every query, or in a query no expression holds, is read as a
 /// column of its own `SELECT` or table. In a subquery only a name qualified by
@@ -54,13 +60,13 @@ pub fn stored_forms<N: WalkMut>(mut node: N) -> N {
     node
 }
 
-/// Writes each `NOT (EXISTS (...))`, `NOT (x IN (SELECT ...))` and function
-/// name in `node` as [`stored_forms`] does.
+/// Writes each `NOT (EXISTS (...))`, `NOT (x IN (SELECT ...))`, function name,
+/// cast type and range alias in `node` as [`stored_forms`] does.
 pub(crate) fn respell<N: WalkMut>(node: &mut N) {
     let _ = walk_mut(node, &mut Forms);
 }
 
-/// Rewrites each expression and each function in `FROM`.
+/// Rewrites each expression and each item in `FROM`.
 struct Forms;
 
 impl VisitorMut for Forms {
@@ -72,16 +78,43 @@ impl VisitorMut for Forms {
         {
             fold(name);
         }
+        if let Some(alias) = range_alias(factor) {
+            alias.explicit = true;
+        }
         ControlFlow::Continue(())
     }
 
     fn post_visit_expr(&mut self, node: &mut Expr) -> ControlFlow<Infallible> {
-        if let Expr::Function(call) = node {
-            fold(&mut call.name);
-        } else {
-            negate_subquery(node);
+        match node {
+            Expr::Function(call) => fold(&mut call.name),
+            Expr::Cast { data_type, .. } => {
+                if let Some(builtin) = builtin_type(data_type) {
+                    *data_type = builtin_data_type(builtin);
+                }
+            }
+            _ => negate_subquery(node),
         }
         ControlFlow::Continue(())
+    }
+}
+
+/// The alias `factor` gives its range.
+fn range_alias(factor: &mut TableFactor) -> Option<&mut TableAlias> {
+    match factor {
+        TableFactor::Table { alias, .. }
+        | TableFactor::Derived { alias, .. }
+        | TableFactor::TableFunction { alias, .. }
+        | TableFactor::Function { alias, .. }
+        | TableFactor::UNNEST { alias, .. }
+        | TableFactor::JsonTable { alias, .. }
+        | TableFactor::OpenJsonTable { alias, .. }
+        | TableFactor::NestedJoin { alias, .. }
+        | TableFactor::Pivot { alias, .. }
+        | TableFactor::Unpivot { alias, .. }
+        | TableFactor::MatchRecognize { alias, .. }
+        | TableFactor::XmlTable { alias, .. }
+        | TableFactor::SemanticView { alias, .. } => alias.as_mut(),
+        TableFactor::UnpivotExpr { .. } => None,
     }
 }
 
