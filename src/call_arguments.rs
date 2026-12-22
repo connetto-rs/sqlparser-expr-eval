@@ -128,5 +128,7 @@ fn reads_alike<F: Eq, K, H: Eq>(
     converted
         && coercion.target == *passed
         && bare.function == stored.function
-        && matches!(stored.arguments.get(position), Some(None))
+        && stored.arguments.get(position).is_some_and(|argument| {
+            argument.as_ref().is_none_or(|coercion| coercion.steps.is_empty())
+        })
 }

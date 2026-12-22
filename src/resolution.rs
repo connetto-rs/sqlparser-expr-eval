@@ -255,7 +255,9 @@ pub enum CallResolution<Function, Cast, Handle> {
 pub struct CallCoercions<Function, Cast, Handle> {
     /// The selected function.
     pub function: Function,
-    /// One conversion per written argument.
+    /// One entry per written argument. `None` and a coercion with no steps
+    /// both pass the argument unconverted, and the coercion's target names
+    /// the type it passes. A wildcard is `None`.
     pub arguments: Vec<Option<Coercion<Cast, Handle>>>,
     /// Parameter-order bindings, required for named or mixed notation.
     pub parameters: Option<Vec<CallArgument<Handle>>>,
