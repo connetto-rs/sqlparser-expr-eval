@@ -456,7 +456,7 @@ pub(super) fn evaluate<C: Context>(
     }
 }
 
-fn operand<C: Context>(
+pub(super) fn operand<C: Context>(
     state: &mut State<'_, C>,
     value: Evaluation<C::Type>,
     conversion: Option<&Coercion<C::Cast, C::Type>>,

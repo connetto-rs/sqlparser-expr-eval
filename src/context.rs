@@ -651,6 +651,9 @@ pub trait Context {
     /// names, such as `42725` for an operator it cannot choose among
     /// candidates.
     ///
+    /// Where it refuses a comparison of two rows, the first field
+    /// [`Self::row_coercions`] leaves unproved is the refused one.
+    ///
     /// Only a dialect that resolves operators while it parses asks.
     ///
     /// # Errors

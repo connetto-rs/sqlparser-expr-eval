@@ -696,29 +696,43 @@ fn evaluate_node<C: Context>(
     if !state.dialect.resolves_operators_while_parsing() {
         return evaluate_resolvable(state, expression);
     }
-    let refusal = state.context.parse_refusal(expression)?;
-    // The operands are still read, so that their refusals precede the node's.
-    let evaluation = evaluate_resolvable(state, expression)?;
-    let Some(sqlstate) = refusal else { return Ok(evaluation) };
-    let message =
-        if state.parsing.refused { None } else { refusal_message(state, expression, sqlstate)? };
+    match state.context.parse_refusal(expression)? {
+        Some(sqlstate) => evaluate_refused(state, expression, sqlstate),
+        None => evaluate_resolvable(state, expression),
+    }
+}
+
+/// The forward evaluation of a node the context refuses with `sqlstate`. Its
+/// operands are still read, so that their refusals precede the node's.
+#[inline(never)]
+fn evaluate_refused<C: Context>(
+    state: &mut State<'_, C>,
+    expression: &Expr,
+    sqlstate: sqlstate::SqlState,
+) -> Result<Evaluation<C::Type>, C::Error> {
+    let worded = refused_operands(state, expression, sqlstate)?;
+    let message = if state.parsing.refused {
+        None
+    } else {
+        state.context.parse_refusal_message(expression)?.or(worded)
+    };
     let refused = Evaluation::refused(None, sqlstate, message);
     state.parse(refused.parsing().clone());
     Ok(refused)
 }
 
-/// The message of the refusal of `expression` the context reports with
-/// `sqlstate`, worded from the types of its operands where the context gives
-/// none.
-fn refusal_message<C: Context>(
+/// Reads the operands of `expression`, which the context refuses with
+/// `sqlstate`, and words the refusal from their types where one operator is
+/// refused. The operator itself is not read, since what it may raise is the
+/// refusal.
+fn refused_operands<C: Context>(
     state: &mut State<'_, C>,
     expression: &Expr,
     sqlstate: sqlstate::SqlState,
 ) -> Result<Option<alloc::string::String>, C::Error> {
     use crate::refusal::{Refused, binary_operator, operand_name, prefix_operator};
-    let message = state.context.parse_refusal_message(expression)?;
-    if message.is_some() {
-        return Ok(message);
+    if let Some(comparison) = rows::compared(state.dialect, expression) {
+        return rows::refused(state, expression, comparison, sqlstate);
     }
     Ok(match Refused::of(expression) {
         Some(Refused::Binary(left, operator, right)) => {
@@ -736,7 +750,10 @@ fn refusal_message<C: Context>(
             let operand = forward(state, operand)?;
             prefix_operator(sqlstate, operator, operand_name(&operand, state.context))
         }
-        None => None,
+        None => {
+            evaluate_resolvable(state, expression)?;
+            None
+        }
     })
 }
 
