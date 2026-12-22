@@ -32,6 +32,7 @@ mod resolution_effects;
 mod scalar;
 mod site;
 mod stored_forms;
+mod stored_predicates;
 mod support;
 pub mod syntax;
 #[cfg(test)]
