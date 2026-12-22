@@ -3236,6 +3236,22 @@ fn an_operator_resolved_inside_a_construct_refuses_it() {
     assert_eq!(absent.outcomes(), Outcomes::TRUE);
 }
 
+/// An engine that takes a row after `ANY` reads its untyped side as the type
+/// of the other, where PostgreSQL refuses the row.
+#[test]
+fn a_row_after_any_types_the_untyped_side() {
+    let context =
+        || Ctx::with_columns(vec![("n".into(), column(Type::Builtin(BuiltinType::Bigint), false))]);
+    for (sql, outcomes) in [
+        ("'1' = ANY((1, 2))", Outcomes::TRUE),
+        ("'3' = ANY((1, 2))", Outcomes::FALSE),
+        ("n = ANY(('1', '2'))", Outcomes::TRUE.union(Outcomes::FALSE)),
+    ] {
+        let evaluation = read(context(), sql);
+        assert_eq!((evaluation.outcomes(), evaluation.raises()), (outcomes, Raises::Any), "{sql}");
+    }
+}
+
 /// PostgreSQL 18.7 refuses `ANY` and `ALL` over a typed operand of another
 /// type than an array, and reads an untyped one as an array.
 #[test]
