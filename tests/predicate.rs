@@ -460,6 +460,70 @@ fn membership_reads_equivalent_row_sources() {
     }
 }
 
+/// PostgreSQL 18.7 admits by `NOT (row IN (q))` no row `NOT (row IN (p))`
+/// refuses, over every pair of sets drawn from `NULL`, `1` and `2` where `q`
+/// holds each member of `p`, and admits some over the other pairs.
+#[test]
+fn a_row_kept_out_of_a_set_is_kept_out_of_every_set_within_it() {
+    let names = Names {
+        contained: vec![(expression("some()"), expression("every()"))],
+        ..Names::default()
+    };
+    for (condition, clause, expected) in [
+        ("NOT (id IN (SELECT some()))", "NOT (id IN (SELECT every()))", true),
+        ("NOT (id IN (SELECT every()))", "NOT (id IN (SELECT some()))", false),
+        ("NOT (id IN (SELECT some()))", "NOT (id IN (SELECT other()))", false),
+        (
+            "NOT (id IN (SELECT some.key FROM some() some(key)))",
+            "NOT (item.id IN (SELECT * FROM some()))",
+            true,
+        ),
+        (
+            "NOT (id IN (SELECT * FROM some()))",
+            "item.id NOT IN (SELECT some.key FROM some() some(key))",
+            true,
+        ),
+        ("NOT (id IN (SELECT some()))", "NOT (owner IN (SELECT every()))", false),
+        ("NOT (id IN (SELECT some()))", "id IN (SELECT every())", false),
+        ("NOT (id IN (SELECT some()))", "id IN (SELECT some())", false),
+        ("id IN (SELECT some())", "NOT (id IN (SELECT every()))", false),
+        ("id IN (SELECT every())", "NOT (id IN (SELECT some()))", false),
+        (
+            "NOT ((id, kind) IN (SELECT * FROM some()))",
+            "NOT ((item.id, item.kind) IN (SELECT * FROM every()))",
+            true,
+        ),
+        (
+            "NOT ((id, kind) IN (SELECT * FROM some()))",
+            "NOT ((item.kind, item.id) IN (SELECT * FROM every()))",
+            false,
+        ),
+        (
+            "NOT ((id, kind) IN (SELECT * FROM some()))",
+            "NOT (item.id IN (SELECT * FROM every()))",
+            false,
+        ),
+        (
+            "NOT ((id, kind) IN (SELECT * FROM some()))",
+            "kind = 'note' AND NOT ((id, 'note') IN (SELECT * FROM every()))",
+            true,
+        ),
+        (
+            "NOT ((id, kind) IN (SELECT * FROM some()))",
+            "kind = 'other' AND NOT ((id, 'note') IN (SELECT * FROM every()))",
+            false,
+        ),
+        ("active AND NOT (id IN (SELECT some()))", "NOT (id IN (SELECT every())) AND active", true),
+        ("NOT (id IN (SELECT some()))", "NOT (id IN (SELECT every())) OR active", false),
+    ] {
+        assert_eq!(implies_for(&names, condition, clause), Ok(expected), "{condition} / {clause}");
+    }
+    assert_eq!(
+        implies("NOT (id IN (SELECT error()))", "NOT (id IN (SELECT every()))"),
+        Err("unresolved set")
+    );
+}
+
 #[test]
 fn a_call_projected_through_its_alias_list_yields_the_unaliased_call() {
     let printed = "NOT (id IN (SELECT hidden_keys.id FROM hidden_keys() hidden_keys(id)))";

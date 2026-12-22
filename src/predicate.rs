@@ -54,6 +54,10 @@ pub enum Operand<'e, T> {
     Value(&'e Expr),
 }
 
+/// The row a condition tests against a set, value by value, and the
+/// expression yielding the members of the set.
+type TestedSet<'e, T> = (Vec<Operand<'e, T>>, Cow<'e, Expr>);
+
 /// How the columns a policy condition tests map onto those a filter tests.
 pub trait Columns {
     /// The condition columns a set membership tests.
@@ -61,8 +65,8 @@ pub trait Columns {
     /// A lookup failure.
     type Error;
 
-    /// Whether every value the set expression `narrower` yields is one
-    /// `wider` yields.
+    /// Whether every value the set expression `narrower` yields, `NULL`
+    /// included, is one `wider` yields.
     ///
     /// # Errors
     ///
@@ -175,7 +179,9 @@ pub struct Condition<'e, T> {
     relaxed: Option<Expr>,
     /// The row the condition tests against a set, value by value, and the
     /// expression yielding the members of the set.
-    pub membership: Option<(Vec<Operand<'e, T>>, Cow<'e, Expr>)>,
+    pub membership: Option<TestedSet<'e, T>>,
+    /// The row the condition keeps out of a set, as [`exclusion`] reads it.
+    exclusion: Option<TestedSet<'e, T>>,
     /// The conjuncts of an `AND`, each implied for the whole.
     pub parts: Vec<Self>,
     /// The arms of an `OR`, one implied for the whole.
@@ -194,24 +200,26 @@ impl<'e, T> Condition<'e, T> {
                 Vec::new()
             }
         };
+        let tested = |(row, members): (&'e [Expr], Cow<'e, Expr>)| {
+            let operands = row
+                .iter()
+                .map(|operand| {
+                    if is_column(operand) {
+                        columns.tested(operand).map(Operand::Tested)
+                    } else {
+                        Some(Operand::Value(operand))
+                    }
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some((operands, members))
+        };
         let renamed = stated(columns, condition);
         Self {
             original: condition,
             relaxed: renamed.as_ref().and_then(missing_ok).filter(|_| rejects_unset(condition)),
             renamed,
-            membership: membership(condition).and_then(|(row, members)| {
-                let operands = row
-                    .iter()
-                    .map(|operand| {
-                        if is_column(operand) {
-                            columns.tested(operand).map(Operand::Tested)
-                        } else {
-                            Some(Operand::Value(operand))
-                        }
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                Some((operands, members))
-            }),
+            membership: membership(condition).and_then(tested),
+            exclusion: exclusion(condition).and_then(tested),
             parts: split(conjuncts(condition)),
             arms: split(disjuncts(condition)),
         }
@@ -236,8 +244,9 @@ pub fn stated<C: Columns>(columns: &C, condition: &Expr) -> Option<Expr> {
 /// Whether every row `clause` admits meets `condition`, when the row also
 /// meets every one of `context`. That holds when the clause settles it,
 /// states it, finds rows only where the condition's subquery finds one,
-/// tests the same row against a set within the condition's, or draws its
-/// row from rows meeting it, when it implies the condition in every arm or
+/// tests the same row against a set within the condition's, keeps the same
+/// row out of a set the condition's lies within, or draws its row from rows
+/// meeting it, when it implies the condition in every arm or
 /// for every value it lists or in one of its conjuncts, or when it implies
 /// each conjunct, one arm or the equality with one value `condition` lists.
 /// A list is written `x IN (v, ...)` or `x = ANY (ARRAY[v, ...])`.
@@ -277,6 +286,14 @@ pub fn clause_implies<C: Columns>(
         && row.len() == operands.len()
         && row_meets(columns, row, operands, context)
         && is_within(columns, &members, wider)?
+    {
+        return Ok(true);
+    }
+    if let Some((operands, narrower)) = &condition.exclusion
+        && let Some((row, excluded)) = exclusion(clause)
+        && row.len() == operands.len()
+        && row_meets(columns, row, operands, context)
+        && columns.is_set_within(narrower, &excluded)?
     {
         return Ok(true);
     }
