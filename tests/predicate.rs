@@ -3,18 +3,22 @@
 extern crate alloc;
 
 use alloc::borrow::Cow;
-use core::cell::RefCell;
+use core::{cell::RefCell, convert::Infallible};
 
 use sqlparser::{
-    ast::{DataType, Expr, Function, Ident, ObjectName, Query},
+    ast::{DataType, Expr, Function, Ident, ObjectName, Query, Select},
     dialect::{PostgreSqlDialect, SnowflakeDialect},
     parser::Parser,
 };
-use sqlparser_expr_eval::predicate::{
-    Columns, Condition, KEPT, Matching, ParameterValues, Quantifier, StoredRelation, Term,
-    clause_implies, erroring_setting, every_row_of, exclusion, is_row_call, keeps_existence,
-    membership, pattern_match, quantified_pattern_match, query_members, renamed, unlisted,
-    witnessed,
+use sqlparser_expr_eval::{
+    Context, Evaluation, Resolved, Type,
+    predicate::{
+        Columns, Condition, KEPT, Matching, ParameterValues, Quantifier, StoredRelation, Term,
+        clause_implies, erroring_setting, every_row_of, exclusion, is_row_call, keeps_existence,
+        membership, pattern_match, quantified_pattern_match, query_members, renamed, unlisted,
+        witnessed,
+    },
+    sql_values::postgres::BuiltinType,
 };
 
 #[derive(Default)]
@@ -894,6 +898,8 @@ fn enum_labels_cast_to_their_type_compare_as_the_bare_label() {
         ("kind = 'note'::mood", "kind = 'note'", false),
         ("kind = $$note$$::kind", "kind = $$note$$", true),
         ("kind = 'note'::kind", "kind = 'other'", false),
+        ("kind NOT IN ('note'::kind, 'task'::kind)", "kind NOT IN ('note', 'task')", true),
+        ("kind NOT IN ('note'::kind, 'task'::kind)", "kind NOT IN ('note', 'other')", false),
         (
             "(id, 'note'::kind) IN (SELECT * FROM allowed())",
             "(id, 'note') IN (SELECT * FROM allowed())",
@@ -1568,4 +1574,192 @@ fn unreadable_parameters_and_table_sources_are_not_reinterpreted() {
     assert!(
         membership(&expression("id IN (SELECT source.field FROM ordinary_table source)")).is_none()
     );
+}
+
+/// [`Names`] over a row whose `kind` and `label` are `text` and whose `n` and
+/// `m` are `integer`, beside `memberships` and `grants` of `text` columns.
+#[derive(Default)]
+struct Typed(Names);
+
+/// The types of [`Typed`]'s columns, with whether each `SELECT` was entered.
+#[derive(Default)]
+struct Types(Vec<()>);
+
+impl Context for Types {
+    type Reference = String;
+    type Type = Infallible;
+    type Operator = Infallible;
+    type Function = Infallible;
+    type Cast = Infallible;
+    type OperatorFamily = Infallible;
+    type Error = Infallible;
+
+    fn reference(&mut self, expression: &Expr) -> Result<Option<Resolved<String>>, Infallible> {
+        let ty = match expression {
+            Expr::Identifier(name) if self.0.is_empty() => {
+                match name.value.as_str() {
+                    "kind" | "label" => BuiltinType::Text,
+                    "n" | "m" => BuiltinType::Integer,
+                    _ => return Ok(None),
+                }
+            }
+            Expr::CompoundIdentifier(_) => BuiltinType::Text,
+            _ => return Ok(None),
+        };
+        Ok(Some(Resolved {
+            reference: expression.to_string(),
+            evaluation: Evaluation::unknown(Type::Builtin(ty)),
+        }))
+    }
+
+    fn enter_select(&mut self, _select: &Select) -> Result<bool, Infallible> {
+        self.0.push(());
+        Ok(true)
+    }
+
+    fn leave_select(&mut self) {
+        self.0.pop();
+    }
+}
+
+impl Columns for Typed {
+    type Tested = String;
+    type Error = &'static str;
+
+    fn is_set_within(&self, narrower: &Expr, wider: &Expr) -> Result<bool, Self::Error> {
+        self.0.is_set_within(narrower, wider)
+    }
+
+    fn tested(&self, column: &Expr) -> Option<String> {
+        self.0.tested(column)
+    }
+
+    fn tests(&self, column: &Expr, tested: &String) -> bool {
+        self.0.tests(column, tested)
+    }
+
+    fn relation(&self, name: &ObjectName) -> Option<StoredRelation> {
+        stored(name)
+    }
+
+    fn call_context(&self) -> Option<impl Context<Error = Infallible>> {
+        Some(Types::default())
+    }
+}
+
+fn implies_typed(condition: &str, clause: &str) -> bool {
+    let columns = Typed::default();
+    let condition = expression(condition);
+    clause_implies(&columns, &expression(clause), &Condition::new(&columns, &condition), &[])
+        .unwrap()
+}
+
+/// Each pair is a condition as written and as PostgreSQL 18 stores it.
+#[test]
+fn a_condition_and_the_spelling_postgres_stores_it_in_imply_each_other() {
+    for (written, stored) in [
+        ("n NOT IN (1, 2)", "(n <> ALL (ARRAY[1, 2]))"),
+        ("NOT (n IN (1, 2))", "(NOT (n = ANY (ARRAY[1, 2])))"),
+        ("kind NOT IN ('x', 'y')", "(kind <> ALL (ARRAY['x'::text, 'y'::text]))"),
+        ("kind <> 'x'", "(kind <> 'x'::text)"),
+        ("kind LIKE 'a%'", "(kind ~~ 'a%'::text)"),
+        ("kind NOT LIKE 'a%'", "(kind !~~ 'a%'::text)"),
+        ("kind ILIKE 'a%'", "(kind ~~* 'a%'::text)"),
+        ("kind NOT ILIKE 'a%'", "(kind !~~* 'a%'::text)"),
+        ("kind LIKE 'a#%' ESCAPE '#'", "(kind ~~ like_escape('a#%', '#'))"),
+        ("kind SIMILAR TO 'a%'", "(kind ~ similar_to_escape('a%'))"),
+        ("kind NOT SIMILAR TO 'a#%' ESCAPE '#'", "(kind !~ (similar_to_escape('a#%', '#')))"),
+        ("NOT (kind LIKE 'a%')", "(NOT (kind ~~ 'a%'::text))"),
+        ("n BETWEEN 1 AND 3", "((n >= 1) AND (n <= 3))"),
+        ("n NOT BETWEEN 1 AND 3", "((n < 1) OR (n > 3))"),
+        ("n IN (m, 4)", "((n = m) OR (n = 4))"),
+        ("n NOT IN (m, 4)", "((n <> m) AND (n <> 4))"),
+        ("n IS NOT DISTINCT FROM 1", "(NOT (n IS DISTINCT FROM 1))"),
+        ("NOT (n = 1 AND flag OR hidden)", "(NOT (((n = 1) AND flag) OR hidden))"),
+        ("n BETWEEN 1 AND 3 AND flag", "(((n >= 1) AND (n <= 3)) AND flag)"),
+        ("LOWER(kind) = 'x'", "(lower(kind) = 'x')"),
+        (
+            "NOT EXISTS (SELECT 1 FROM grants g WHERE g.user_id = label)",
+            "(NOT (EXISTS ( SELECT 1 FROM grants g WHERE (g.user_id = label))))",
+        ),
+        (
+            "NOT EXISTS (SELECT 1 FROM grants g WHERE g.user_id = kind AND g.id = 'x')",
+            "(NOT (EXISTS ( SELECT 1 FROM grants g WHERE ((g.user_id = kind) AND (g.id = 'x'::text)))))",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM grants g WHERE g.user_id = kind AND g.id NOT IN ('x', 'y'))",
+            "(EXISTS ( SELECT 1 FROM grants g WHERE ((g.user_id = kind) AND (g.id <> ALL (ARRAY['x'::text, 'y'::text])))))",
+        ),
+        (
+            "kind NOT IN (SELECT g.user_id FROM grants g WHERE g.id = 'x')",
+            "(NOT (kind IN ( SELECT g.user_id FROM grants g WHERE (g.id = 'x'::text))))",
+        ),
+        (
+            "NOT (kind IN (SELECT g.user_id FROM grants g WHERE g.id = 'x' AND g.user_id > 'a'))",
+            "(NOT (kind IN ( SELECT g.user_id FROM grants g WHERE ((g.id = 'x'::text) AND (g.user_id > 'a'::text)))))",
+        ),
+        (
+            "id <> ALL (ARRAY(SELECT * FROM blocked()))",
+            "(id <> ALL (ARRAY( SELECT blocked.id FROM blocked() blocked(id))))",
+        ),
+        ("id <> ALL (ARRAY(SELECT blocked()))", "(NOT (id IN ( SELECT blocked() AS blocked)))"),
+        (
+            "ARRAY(SELECT blocked()) @> ARRAY[n]",
+            "(ARRAY( SELECT blocked() AS blocked) @> ARRAY[n])",
+        ),
+        ("n = (SELECT max(g.id) FROM grants g)", "(n = ( SELECT max(g.id) AS max FROM grants g))"),
+    ] {
+        assert!(implies_typed(stored, written), "{written} implies {stored}");
+        assert!(implies_typed(written, stored), "{stored} implies {written}");
+    }
+}
+
+#[test]
+fn a_spelling_postgres_stores_apart_implies_nothing() {
+    for (condition, clause) in [
+        ("(n <> ALL (ARRAY[1, 2, 3]))", "n NOT IN (1, 2)"),
+        ("(n = ANY (ARRAY[1, 2]))", "n NOT IN (1, 2)"),
+        ("(kind <> 'x'::bpchar)", "kind <> 'x'"),
+        ("(kind <> 'xy'::varchar(1))", "kind <> 'xy'"),
+        ("(kind !~~ 'a%'::text)", "kind LIKE 'a%'"),
+        ("(kind !~~ 'a%'::text)", "kind NOT ILIKE 'a%'"),
+        ("(kind ~~ like_escape('a#%', '#'))", "kind LIKE 'a#%'"),
+        ("((n >= 1) AND (n <= 3))", "n BETWEEN 1 AND 4"),
+        ("n BETWEEN 1 AND 3", "n >= 1"),
+        ("((n >= 1) AND (n <= 3))", "n NOT BETWEEN 1 AND 3"),
+        ("(NOT (n IS DISTINCT FROM 1))", "n IS DISTINCT FROM 1"),
+        ("(NOT ((n = 1) AND (flag OR hidden)))", "NOT (n = 1 AND flag OR hidden)"),
+        (
+            "(NOT EXISTS (SELECT 1 FROM grants g)) IS NULL",
+            "NOT EXISTS (SELECT 1 FROM grants g) IS NULL",
+        ),
+        (
+            "(NOT (EXISTS ( SELECT 1 FROM grants g WHERE (g.user_id = kind))))",
+            "NOT EXISTS (SELECT 1 FROM grants g WHERE g.user_id = kind AND g.id = 'x')",
+        ),
+        (
+            "(NOT (kind IN ( SELECT g.user_id FROM grants g)))",
+            "kind NOT IN (SELECT g.user_id FROM grants g WHERE g.user_id IS NOT NULL)",
+        ),
+        (
+            "(NOT (kind IN ( SELECT g.user_id FROM grants g)))",
+            "kind IN (SELECT g.user_id FROM grants g)",
+        ),
+        ("id <> ALL (ARRAY(SELECT blocked()))", "id = ANY (ARRAY(SELECT blocked()))"),
+        ("id <> ALL (ARRAY(SELECT blocked()))", "id <> ANY (ARRAY(SELECT blocked()))"),
+        (
+            "ARRAY(SELECT g.id AS k FROM grants g ORDER BY k) = ARRAY['a']",
+            "ARRAY(SELECT g.id AS j FROM grants g ORDER BY k) = ARRAY['a']",
+        ),
+    ] {
+        assert!(!implies_typed(condition, clause), "{clause} implies {condition}");
+    }
+}
+
+/// With no catalog the casts stay and every other spelling still reads alike.
+#[test]
+fn stored_spellings_read_alike_with_no_context() {
+    assert_eq!(implies("((n >= 1) AND (n <= 3))", "n BETWEEN 1 AND 3"), Ok(true));
+    assert_eq!(implies("(kind !~~ 'a%')", "kind NOT LIKE 'a%'"), Ok(true));
+    assert_eq!(implies("(kind <> 'x'::text)", "kind <> 'x'"), Ok(false));
 }
