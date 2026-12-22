@@ -184,6 +184,16 @@ impl<C: Context> EvalDialect<C> for PostgreSqlDialect {
         arithmetic::arithmetic(left, op, right, context)
     }
 
+    fn bitwise(
+        &self,
+        left: &Evaluation<C::Type>,
+        op: &BinaryOperator,
+        right: &Evaluation<C::Type>,
+        context: &C,
+    ) -> Option<Evaluation<C::Type>> {
+        arithmetic::bitwise(left, op, right, context)
+    }
+
     fn prefix_operator(
         &self,
         op: UnaryOperator,

@@ -219,6 +219,19 @@ pub trait EvalDialect<C: Context>: ContextFreeDialect {
         )
     }
 
+    /// The result of `left op right` for `&`, `|`, `#`, `<<` or `>>`, `None`
+    /// where the dialect does not model it for the operands.
+    fn bitwise(
+        &self,
+        left: &Evaluation<C::Type>,
+        op: &BinaryOperator,
+        right: &Evaluation<C::Type>,
+        context: &C,
+    ) -> Option<Evaluation<C::Type>> {
+        let _ = (left, op, right, context);
+        None
+    }
+
     /// The result of the prefix operator `op` other than `NOT`, `-` and `+`
     /// over `inner`, `None` where the dialect does not model it.
     fn prefix_operator(

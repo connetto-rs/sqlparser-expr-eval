@@ -128,6 +128,18 @@ fn a_relabel_over_a_kept_cast_is_dropped() {
     assert_bare("ip = ('10.0.0.0/8'::cidr)::inet", "ip = '10.0.0.0/8'::cidr");
 }
 
+/// PostgreSQL 18 stores `first & second || suffix = '05'` with the cast.
+#[test]
+fn a_cast_beside_a_concatenated_bitwise_operator_is_dropped() {
+    for operator in ["&", "|", "#", "<<", ">>"] {
+        assert_bare(
+            &format!("((i {operator} i) || t) = '05'::text"),
+            &format!("((i {operator} i) || t) = '05'"),
+        );
+    }
+    assert_bare("((~i) || t) = '05'::text", "((~i) || t) = '05'");
+}
+
 /// Bare, a `text` compared with a `char(3)` reads it as `text` through the
 /// cast that drops its trailing spaces, and a `text` cast to `varchar(2)`
 /// truncates it.

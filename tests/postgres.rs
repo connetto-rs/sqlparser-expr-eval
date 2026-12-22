@@ -2132,6 +2132,12 @@ fn real_compares_as_postgresql_widens_it() {
         assert_eq!(evaluation.constant(), Some(&PgValue::Boolean(expected)), "{sql}");
         assert!(!evaluation.may_raise(), "{sql}");
     }
+    // The name an argument is passed under is no column the member reads.
+    for (member, expected) in [("f(r => 1)", Outcomes::TRUE), ("f(k => r)", Outcomes::FALSE)] {
+        let sql = format!("CAST('0.1' AS real) IN (0.1, CASE WHEN {member} THEN 2 ELSE 3 END)");
+        let context = Ctx::with_columns(vec![("r".into(), real.clone())]);
+        assert_eq!(read(context, &sql).outcomes(), expected, "{sql}");
+    }
     // PostgreSQL 18.7 refuses `1e39` as it casts the list to `real`.
     assert!(read(context(), "CAST(1 AS real) IN (1e39, 1)").may_raise());
 }
@@ -2322,6 +2328,84 @@ fn a_prefix_operator_raises_only_what_postgresql_raises_for_its_operand_type() {
         assert!(evaluation.always_raises(), "{sql}");
         assert_eq!(evaluation.raises(), Raises::Only(pg::UNDEFINED_FUNCTION), "{sql}");
     }
+}
+
+/// Each reading is the one PostgreSQL 18 gives the operator over the types.
+#[test]
+fn a_bitwise_operator_types_and_refuses_as_postgresql_does() {
+    let context = || {
+        let mut context = Ctx::with_columns(vec![
+            ("s".into(), column(Type::Builtin(BuiltinType::Smallint), false)),
+            ("i".into(), column(Type::Builtin(BuiltinType::Integer), false)),
+            ("b".into(), column(Type::Builtin(BuiltinType::Bigint), false)),
+            ("d".into(), column(Type::Catalog("small".into()), false)),
+            ("n".into(), column(Type::Builtin(BuiltinType::Numeric(None)), false)),
+            ("x".into(), column(Type::Builtin(BuiltinType::Text), false)),
+            ("ip".into(), column(Type::Builtin(BuiltinType::Inet), false)),
+            ("j".into(), column(Type::Builtin(BuiltinType::Integer), true)),
+            ("never".into(), Evaluation::impossible(Type::Builtin(BuiltinType::Integer))),
+        ]);
+        context.domains.push(("small".into(), Type::Builtin(BuiltinType::Smallint)));
+        context
+    };
+    for (sql, ty) in [
+        ("s & s", BuiltinType::Smallint),
+        ("s | i", BuiltinType::Integer),
+        ("b # s", BuiltinType::Bigint),
+        ("d & s", BuiltinType::Smallint),
+        ("d & '5'", BuiltinType::Smallint),
+        ("s & '5'", BuiltinType::Smallint),
+        ("'5' | b", BuiltinType::Bigint),
+        ("s << i", BuiltinType::Smallint),
+        ("b >> s", BuiltinType::Bigint),
+        ("d << 1", BuiltinType::Smallint),
+        ("s << '99999'", BuiltinType::Smallint),
+        ("'5' << i", BuiltinType::Integer),
+        ("1 << 40", BuiltinType::Integer),
+        ("i & 1 | b # 2", BuiltinType::Bigint),
+        ("~d", BuiltinType::Smallint),
+    ] {
+        let evaluation = read(context(), sql);
+        assert_eq!(evaluation.ty(), Some(&Type::Builtin(ty)), "{sql}");
+        assert_eq!(evaluation.raises(), Raises::Never, "{sql}");
+        assert!(!evaluation.may_be_null(), "{sql}");
+    }
+    // The operators are strict.
+    assert!(read(context(), "i & j").may_be_null());
+    assert!(read(context(), "i & never").is_impossible());
+    for (sql, ty) in [
+        ("b & NULL", BuiltinType::Bigint),
+        ("NULL << i", BuiltinType::Integer),
+        ("CAST(NULL AS smallint) << i", BuiltinType::Smallint),
+    ] {
+        let null = read(context(), sql);
+        assert!(null.is_always_null(), "{sql}");
+        assert_eq!(null.ty(), Some(&Type::Builtin(ty)), "{sql}");
+        assert_eq!(null.raises(), Raises::Never, "{sql}");
+    }
+    let raising = read(context(), "i & (1 / 0)");
+    assert!(raising.always_raises());
+    assert_eq!(raising.raises(), Raises::Only(pg::DIVISION_BY_ZERO));
+    for (sql, sqlstate) in [
+        ("i << b", pg::UNDEFINED_FUNCTION),
+        ("(1 / 0) << b", pg::UNDEFINED_FUNCTION),
+        ("'5' << b", pg::UNDEFINED_FUNCTION),
+        ("i & n", pg::UNDEFINED_FUNCTION),
+        ("x | x", pg::UNDEFINED_FUNCTION),
+        ("NULL & x", pg::UNDEFINED_FUNCTION),
+        ("n # '5'", pg::UNDEFINED_FUNCTION),
+        ("'5' << s", pg::AMBIGUOUS_FUNCTION),
+        ("NULL & NULL", pg::AMBIGUOUS_FUNCTION),
+        ("i & 'x'", pg::INVALID_TEXT_REPRESENTATION),
+        ("s & '99999'", pg::NUMERIC_VALUE_OUT_OF_RANGE),
+    ] {
+        let refusal = read(context(), sql).parse_refusal();
+        assert_eq!(refusal, Some(Raises::Only(sqlstate)), "{sql}");
+    }
+    // An `inet` has the operators, which are not modelled.
+    let address = read(context(), "ip & ip");
+    assert_eq!((address.ty(), address.raises()), (None, Raises::Any));
+    assert_eq!(address.parse_refusal(), None);
 }
 
 #[test]
@@ -3357,6 +3441,17 @@ const PARSE_REFUSALS: &[(&str, Option<(&str, &str)>)] = &[
         "CAST(s AS varchar(0)[][]) IS NULL",
         Some(("22023", "length for type varchar must be at least 1")),
     ),
+    ("n << n IS NULL", Some(("42883", "operator does not exist: bigint << bigint"))),
+    ("(1 / 0) << n IS NULL", Some(("42883", "operator does not exist: integer << bigint"))),
+    ("'5' << n IS NULL", Some(("42883", "operator does not exist: unknown << bigint"))),
+    ("s | s IS NULL", Some(("42883", "operator does not exist: text | text"))),
+    ("NULL & s IS NULL", Some(("42883", "operator does not exist: unknown & text"))),
+    ("f # '5' IS NULL", Some(("42883", "operator does not exist: double precision # unknown"))),
+    ("'5' << si IS NULL", Some(("42725", "operator is not unique: unknown << smallint"))),
+    ("(NULL & NULL) IS NULL", Some(("42725", "operator is not unique: unknown & unknown"))),
+    ("n & 'x' IS NULL", Some(("22P02", "invalid input syntax for type bigint: \"x\""))),
+    ("si & '99999' IS NULL", Some(("22003", "value \"99999\" is out of range for type smallint"))),
+    ("n & si IS NULL", None),
 ];
 
 #[test]

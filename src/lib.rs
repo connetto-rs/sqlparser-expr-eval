@@ -16,7 +16,6 @@ mod dialect;
 mod domain;
 mod forward;
 mod guarantees;
-mod in_list;
 mod literal_casts;
 mod literal_type;
 #[cfg(feature = "std")]
@@ -32,7 +31,9 @@ mod resolution;
 mod resolution_effects;
 mod scalar;
 mod site;
+mod stored_arrays;
 mod stored_forms;
+mod stored_predicates;
 mod support;
 pub mod syntax;
 #[cfg(test)]

@@ -21,7 +21,9 @@ use crate::{
     predicate::{normalize_identifier, string_value},
     range_names::drop_invented_ranges,
     scalar::number_literal,
-    stored_forms::stored_forms,
+    stored_arrays,
+    stored_forms::respell,
+    stored_predicates,
     syntax::{signed_number, unnest},
 };
 
@@ -48,9 +50,10 @@ use crate::{
 /// `inet`, is dropped likewise over a kept cast compared with an operand of
 /// the relabelled type, as in `team = ('writer'::varchar(3))::text`.
 ///
-/// A stored `x = ANY (ARRAY['a'::text, 'b'::text])` over literals is written
-/// as the list `x IN ('a', 'b')` where PostgreSQL parses that list to the
-/// stored array.
+/// A stored `x = ANY (ARRAY['a'::text, 'b'::text])` or `x <> ALL (ARRAY[...])`
+/// over elements naming no column is written as the list `x IN ('a', 'b')` or
+/// `x NOT IN (...)` where PostgreSQL parses that list to the stored array. A
+/// cast of anything but a literal or a cast stays on its element.
 ///
 /// A string literal argument of a call, positional or named, loses its cast,
 /// as in `f(min_role => 'write'::text)`, and a relabel over that cast, as in
@@ -77,7 +80,8 @@ use crate::{
 /// `docs_1` of `FROM docs docs_1`, is dropped where the table's own name
 /// reaches the same range from every reference in its scope.
 ///
-/// The result is then read through [`stored_forms`].
+/// The result is read through [`stored_forms`](crate::stored_forms), a range
+/// or list as the comparisons it is stored as before their casts are read.
 ///
 /// # Errors
 ///
@@ -87,6 +91,7 @@ pub fn bare_literals<C: Context>(
     destination: Option<&DataType>,
     context: &mut C,
 ) -> Result<Expr, C::Error> {
+    stored_predicates::compare(&mut expression);
     let mut writer = Writer { context, scopes: Vec::new() };
     let walked = walk_mut(&mut expression, &mut writer);
     writer.leave();
@@ -100,7 +105,8 @@ pub fn bare_literals<C: Context>(
     {
         uncast(&mut expression);
     }
-    Ok(stored_forms(expression))
+    respell(&mut expression);
+    Ok(expression)
 }
 
 /// What a droppable cast casts.
@@ -237,7 +243,7 @@ impl<C: Context> Writer<'_, C> {
                 }
                 Ok(())
             }
-            Expr::AnyOp { .. } => crate::in_list::listed(node, self.context),
+            Expr::AnyOp { .. } | Expr::AllOp { .. } => stored_arrays::listed(node, self.context),
             Expr::Function(_) => call_arguments::bare(node, self.context),
             _ => Ok(()),
         }
@@ -321,7 +327,7 @@ pub(crate) fn literal_cast(expression: &Expr) -> Option<(Literal, BuiltinType)> 
 }
 
 /// The relabel `expression` writes over a cast, with the relabelled type.
-fn relabel(expression: &Expr) -> Option<(Literal, BuiltinType)> {
+pub(crate) fn relabel(expression: &Expr) -> Option<(Literal, BuiltinType)> {
     let Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr, data_type, format: None } =
         unnest(expression)
     else {
@@ -337,11 +343,16 @@ fn relabel(expression: &Expr) -> Option<(Literal, BuiltinType)> {
         return None;
     };
     let target = builtin_type(data_type)?;
+    relabels(builtin_type(source)?.pg_type(), target).then_some((Literal::Relabel, target))
+}
+
+/// Whether PostgreSQL relabels a value of the unmodified type `source` as
+/// `target` to compare it.
+pub(crate) const fn relabels(source: BuiltinType, target: BuiltinType) -> bool {
     matches!(
-        (builtin_type(source)?.pg_type(), target),
+        (source, target),
         (BuiltinType::Varchar(None), BuiltinType::Text) | (BuiltinType::Cidr, BuiltinType::Inet)
     )
-    .then_some((Literal::Relabel, target))
 }
 
 /// Replaces the cast `expression` is with what it casts.

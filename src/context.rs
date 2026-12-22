@@ -707,14 +707,20 @@ pub trait Context {
     fn reference(
         &mut self,
         expression: &Expr,
-    ) -> Result<Option<Resolved<Self::Reference, Self::Type>>, Self::Error>;
+    ) -> Result<Option<Resolved<Self::Reference, Self::Type>>, Self::Error> {
+        let _ = expression;
+        Ok(None)
+    }
 
     /// The functions `call` may reach, empty when none is known.
     ///
     /// # Errors
     ///
     /// Returns the context's error when resolution fails.
-    fn callees(&mut self, call: &Function) -> Result<Vec<Callee<Self::Type>>, Self::Error>;
+    fn callees(&mut self, call: &Function) -> Result<Vec<Callee<Self::Type>>, Self::Error> {
+        let _ = call;
+        Ok(Vec::new())
+    }
 
     /// Evaluates the body of a `LANGUAGE sql` callee with its parameters
     /// bound to `arguments`, `None` when the body is not read.
@@ -918,14 +924,6 @@ impl Context for Unresolved {
     type Cast = Infallible;
     type OperatorFamily = Infallible;
     type Error = Infallible;
-
-    fn reference(&mut self, _expression: &Expr) -> Result<Option<Resolved<()>>, Infallible> {
-        Ok(None)
-    }
-
-    fn callees(&mut self, _call: &Function) -> Result<Vec<Callee>, Infallible> {
-        Ok(Vec::new())
-    }
 }
 
 #[cfg(test)]
