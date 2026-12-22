@@ -24,9 +24,10 @@ use sqlparser::{
 use sqlparser_walk::{Walk, WalkMut, walk, walk_expressions, walk_expressions_mut, walk_mut};
 
 use crate::{
-    Context, Evaluation, Unresolved, call_arguments,
+    Context, Evaluation, Unresolved, bare_literals, call_arguments,
     forward::evaluate,
     guarantees::Guarantees,
+    minimal_parentheses, stored_forms, stored_predicates,
     support::row_call_arguments,
     syntax::{ArgumentNames, unnest},
 };
@@ -134,13 +135,16 @@ pub trait Columns {
         false
     }
 
-    /// The catalog resolving the calls a condition or a clause makes, `None`
-    /// when no call resolves. [`clause_implies`] asks its
+    /// The catalog resolving the calls and columns a condition or a clause
+    /// names, `None` when none resolves. [`clause_implies`] asks its
     /// [`Context::call_resolution`] whether a call runs the same function on
     /// the same value with a string literal argument written without its
-    /// cast. The calls name the columns of the tested row as [`renamed`]
-    /// does, or in a set expression as written. A call that does not resolve
-    /// keeps its casts.
+    /// cast, and its [`Context::reference`] for the type of the column a
+    /// literal or an array is compared with, inside a subquery through
+    /// [`Context::enter_select`]. Both name the columns of the tested row and
+    /// of a subquery's relations as [`renamed`] does, or in a set expression
+    /// as written. A call or a column that does not resolve keeps the casts
+    /// beside it.
     fn call_context(&self) -> Option<impl Context<Error = Infallible>> {
         None::<Unresolved>
     }
@@ -243,8 +247,8 @@ impl<'e, T> Condition<'e, T> {
 /// `condition` with each column it tests named as a filter naming columns
 /// as `columns` does names it, each call `columns` inlines written as its
 /// value, each enum label written bare where the other operand fixes its
-/// type and each string literal argument written bare where its call reads
-/// it alike, or `None` when the filter names some column it tests by no name.
+/// type and each spelling PostgreSQL stores as another written one way, or
+/// `None` when the filter names some column it tests by no name.
 pub fn stated<C: Columns>(columns: &C, condition: &Expr) -> Option<Expr> {
     renamed(
         condition,
@@ -253,7 +257,7 @@ pub fn stated<C: Columns>(columns: &C, condition: &Expr) -> Option<Expr> {
         |_| None,
         |call| columns.inlined(call),
     )
-    .map(|renamed| bare_arguments(columns, untyped_labels(renamed, columns)))
+    .map(|renamed| one_spelling(columns, renamed))
 }
 
 /// Whether every row `clause` admits meets `condition`, when the row also
@@ -264,10 +268,12 @@ pub fn stated<C: Columns>(columns: &C, condition: &Expr) -> Option<Expr> {
 /// meeting it, when it implies the condition in every arm or
 /// for every value it lists or in one of its conjuncts, or when it implies
 /// each conjunct, one arm or the equality with one value `condition` lists.
-/// A list is written `x IN (v, ...)` or `x = ANY (ARRAY[v, ...])`. A string
-/// literal argument reads alike with and without its cast where
-/// [`Columns::call_context`] resolves both calls to the same function on the
-/// same value.
+/// A list is written `x IN (v, ...)` or `x = ANY (ARRAY[v, ...])`.
+///
+/// Both read alike as written and as PostgreSQL stores them, a range as its
+/// two comparisons, `NOT LIKE` as `!~~` and a literal with the cast
+/// PostgreSQL gives it where [`Columns::call_context`] resolves the call or
+/// the operand it stands beside.
 ///
 /// # Errors
 ///
@@ -286,9 +292,7 @@ pub fn clause_implies<C: Columns>(
     let set_within = |narrower: &Expr, wider: &Expr| columns.is_set_within(narrower, wider);
     if let Some(stated) = &condition.renamed
         && let Some(written) = as_written(columns, clause)
-        && (written == *stated
-            || missing_ok(&written).as_ref().unwrap_or(&written)
-                == condition.relaxed.as_ref().unwrap_or(stated)
+        && (states(&written, stated, condition.relaxed.as_ref())
             || finds_within(&set_within, &written, stated)?)
     {
         return Ok(true);
@@ -326,6 +330,16 @@ pub fn clause_implies<C: Columns>(
         && every(&equalities(operand, values), |arm| {
             clause_implies(columns, arm, condition, context)
         })?
+    {
+        return Ok(true);
+    }
+    if let Some(comparisons) = comparisons(clause)
+        && clause_implies(columns, &comparisons, condition, context)?
+    {
+        return Ok(true);
+    }
+    if let Some(comparisons) = comparisons(condition.original)
+        && clause_implies(columns, clause, &Condition::new(columns, &comparisons), context)?
     {
         return Ok(true);
     }
@@ -367,8 +381,8 @@ pub fn clause_implies<C: Columns>(
 
 /// `clause` with each column of the tested row named by its stored name,
 /// each enum label written bare where the other operand fixes its type and
-/// each string literal argument written bare where its call reads it alike,
-/// as [`clause_implies`] compares it with a stated condition.
+/// each spelling PostgreSQL stores as another written one way, as
+/// [`clause_implies`] compares it with a stated condition.
 fn as_written<C: Columns>(columns: &C, clause: &Expr) -> Option<Expr> {
     renamed(
         clause,
@@ -377,7 +391,173 @@ fn as_written<C: Columns>(columns: &C, clause: &Expr) -> Option<Expr> {
         |_| None,
         |_| None,
     )
-    .map(|written| bare_arguments(columns, untyped_labels(written, columns)))
+    .map(|written| one_spelling(columns, written))
+}
+
+/// `expression`, written by [`renamed`], with each spelling PostgreSQL stores
+/// as another written one way, its parentheses aside.
+///
+/// Beside what [`bare_literals`] and [`stored_forms()`] write, `x ~~ p` and the
+/// other operators [`pattern_match`] reads are written as their keyword,
+/// `NOT (x IN ...)` as `x NOT IN ...`, and a subquery's output column loses
+/// its alias.
+fn one_spelling<C: Columns>(columns: &C, expression: Expr) -> Expr {
+    let mut expression = bare_arguments(columns, expression);
+    expression = if stores_type(&expression)
+        && let Some(mut context) = columns.call_context()
+    {
+        let Ok(bare) = bare_literals(expression, None, &mut context);
+        bare
+    } else {
+        stored_forms(expression)
+    };
+    expression = untyped_labels(expression, columns);
+    let _ = walk_expressions_mut(&mut expression, |node| {
+        match node {
+            Expr::BinaryOp { .. } => spell_pattern(node),
+            Expr::UnaryOp { op: UnaryOperator::Not, expr } => {
+                let mut operand = expr.as_mut();
+                while let Expr::Nested(inner) = operand {
+                    operand = inner;
+                }
+                if let Expr::In { negated: negated @ false, .. } = operand {
+                    *negated = true;
+                    *node = mem::replace(operand, Expr::Value(Value::Null.into()));
+                }
+            }
+            _ => {}
+        }
+        if let Expr::Subquery(query)
+        | Expr::Exists { subquery: query, .. }
+        | Expr::In { target: InTarget::Subquery(query), .. }
+        | Expr::Function(Function { args: FunctionArguments::Subquery(query), .. }) = node
+        {
+            unalias(query);
+        }
+        ControlFlow::<Infallible>::Continue(())
+    });
+    expression
+}
+
+/// Whether `expression` holds a cast of a literal or of a cast, or a
+/// quantified array, which [`bare_literals`] reads by the types beside it.
+fn stores_type(expression: &Expr) -> bool {
+    walk_expressions(expression, |node| {
+        let typed = match node {
+            Expr::Cast { expr, .. } => {
+                matches!(unnest(expr), Expr::Value(_) | Expr::UnaryOp { .. } | Expr::Cast { .. })
+            }
+            Expr::AnyOp { .. } | Expr::AllOp { .. } => true,
+            _ => false,
+        };
+        if typed { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    })
+    .is_break()
+}
+
+/// Writes the pattern match `node` states through an operator as its keyword.
+fn spell_pattern(node: &mut Expr) {
+    let Some(PatternMatch { matching, negated, escape, .. }) = pattern_match(node) else { return };
+    let called = escape.is_some() || matching == Matching::SimilarTo;
+    let Expr::BinaryOp { left, right, .. } = node else { return };
+    let take =
+        |operand: &mut Expr| Box::new(mem::replace(operand, Expr::Value(Value::Null.into())));
+    let mut operand = right.as_mut();
+    while called && let Expr::Nested(inner) = operand {
+        operand = inner;
+    }
+    let (pattern, escape_char) = match operand {
+        Expr::Function(Function { args: FunctionArguments::List(list), .. }) if called => {
+            let mut passed = list.args.iter_mut().filter_map(positional).map(take);
+            let Some(pattern) = passed.next() else { return };
+            (pattern, passed.next())
+        }
+        operand => (take(operand), None),
+    };
+    let expr = take(left);
+    *node = match matching {
+        Matching::Like => {
+            Expr::Like { negated, any: false, kind: LikeKind::Like, expr, pattern, escape_char }
+        }
+        Matching::ILike => Expr::ILike { negated, any: false, expr, pattern, escape_char },
+        Matching::SimilarTo => Expr::SimilarTo { negated, expr, pattern, escape_char },
+    };
+}
+
+/// The expression `argument` passes by position.
+fn positional(argument: &mut FunctionArg) -> Option<&mut Expr> {
+    let FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) = argument else { return None };
+    Some(value)
+}
+
+/// Drops the alias of each output column of `query`, a subquery [`renamed`]
+/// wrote, which resolves no reference to an output column.
+fn unalias(query: &mut Query) {
+    if let SetExpr::Select(select) = query.body.as_mut() {
+        for item in &mut select.projection {
+            if let SelectItem::ExprWithAlias { expr, .. } = item {
+                let expr = mem::replace(expr, Expr::Value(Value::Null.into()));
+                *item = SelectItem::UnnamedExpr(expr);
+            }
+        }
+    }
+}
+
+/// Whether `written` reads as `stated`, or, with `missing_ok` passed to every
+/// setting, as `relaxed` when the condition has that form.
+fn states(written: &Expr, stated: &Expr, relaxed: Option<&Expr>) -> bool {
+    if reads_alike(written, stated) {
+        return true;
+    }
+    let passed = missing_ok(written);
+    (passed.is_some() || relaxed.is_some())
+        && reads_alike(passed.as_ref().unwrap_or(written), relaxed.unwrap_or(stated))
+}
+
+/// Whether `left` and `right` are one expression, once each loses the
+/// parentheses PostgreSQL's grammar reads it alike without.
+fn reads_alike(left: &Expr, right: &Expr) -> bool {
+    left == right
+        || (is_parenthesised(left) || is_parenthesised(right))
+            && unparenthesised(left) == unparenthesised(right)
+            && minimal_parentheses(left.clone()) == minimal_parentheses(right.clone())
+}
+
+/// Whether `expression` holds a pair of parentheses.
+fn is_parenthesised(expression: &Expr) -> bool {
+    walk_expressions(expression, |node| {
+        if matches!(node, Expr::Nested(_)) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
+}
+
+/// `expression` with no parentheses at all, which two expressions
+/// [`minimal_parentheses`] writes alike share.
+fn unparenthesised(expression: &Expr) -> Expr {
+    let mut bare = expression.clone();
+    let _ = walk_expressions_mut(&mut bare, |node| {
+        while let Expr::Nested(inner) = node {
+            *node = mem::replace(inner.as_mut(), Expr::Value(Value::Null.into()));
+        }
+        ControlFlow::<Infallible>::Continue(())
+    });
+    bare
+}
+
+/// The comparisons PostgreSQL stores `expression` as, when it is a range or a
+/// list it stores so.
+fn comparisons(expression: &Expr) -> Option<Expr> {
+    let expression = unnest(expression);
+    if !matches!(expression, Expr::Between { .. } | Expr::In { target: InTarget::List(_), .. }) {
+        return None;
+    }
+    let mut compared = expression.clone();
+    stored_predicates::compare(&mut compared);
+    (compared != *expression).then_some(compared)
 }
 
 /// `expression` with the cast of each string literal argument dropped where
@@ -444,9 +624,9 @@ fn is_enum_label<C: Columns>(columns: &C, label: &Expr, data_type: &DataType) ->
 }
 
 /// `expression` with each string literal cast to an enum type and compared
-/// with a column or parameter, or tested in a row against a subquery,
-/// written as the bare literal. The comparison resolves only where the
-/// other operand, or the column of the subquery, is of that enum, whose
+/// with a column or parameter, listed beside one, or tested in a row against a
+/// subquery, written as the bare literal. The comparison resolves only where
+/// the other operand, or the column of the subquery, is of that enum, whose
 /// type the bare literal then takes, so both spellings compare alike.
 fn untyped_labels<C: Columns>(mut expression: Expr, columns: &C) -> Expr {
     let untyped = |operand: &mut Expr| {
@@ -486,6 +666,13 @@ fn untyped_labels<C: Columns>(mut expression: Expr, columns: &C) -> Expr {
                     for value in values {
                         untyped(value);
                     }
+                }
+            }
+            Expr::In { expr, target: InTarget::List(values), .. }
+                if is_column_reference(unnest(expr)) =>
+            {
+                for value in values {
+                    untyped(value);
                 }
             }
             _ => {}
@@ -2316,14 +2503,17 @@ pub fn membership(condition: &Expr) -> Option<(&[Expr], Cow<'_, Expr>)> {
 }
 
 /// The row `condition` keeps out of a set, written as `NOT` of a test
-/// [`membership`] reads or as `NOT IN (SELECT ...)`, and the expression
-/// yielding the members of the set.
+/// [`membership`] reads, as `NOT IN (SELECT ...)` or as `<> ALL (...)`, and
+/// the expression yielding the members of the set.
 #[must_use]
 pub fn exclusion(condition: &Expr) -> Option<(&[Expr], Cow<'_, Expr>)> {
     match unwrapped(condition) {
         Expr::UnaryOp { op: UnaryOperator::Not, expr } => membership(expr),
         Expr::In { expr, target: InTarget::Subquery(query), negated: true, .. } => {
             subquery_membership(expr, query)
+        }
+        Expr::AllOp { left, compare_op: BinaryOperator::NotEq, right } if is_column(left) => {
+            Some((slice::from_ref(left.as_ref()), array_members(right)?))
         }
         _ => None,
     }
