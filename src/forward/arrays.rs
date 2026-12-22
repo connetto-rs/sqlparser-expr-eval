@@ -81,16 +81,24 @@ pub(super) fn cast_constructor<C: Context>(
     array_data_type: &DataType,
     element: &DataType,
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    let mut elements = Vec::with_capacity(array.elem.len());
+    // PostgreSQL reads every element before it casts one.
+    let mut sources = Vec::with_capacity(array.elem.len());
     for item in &array.elem {
-        elements.push(match syntax::unnest(item) {
-            Expr::Array(inner) => cast_constructor(state, kind, inner, array_data_type, element)?,
-            item => {
-                let source = forward(state, item)?;
-                let target =
-                    if source.scalar(state.context).is_array() { array_data_type } else { element };
-                super::literals::cast_evaluation(state, kind, source, target)?
+        sources.push(match syntax::unnest(item) {
+            Expr::Array(inner) => {
+                (true, cast_constructor(state, kind, inner, array_data_type, element)?)
             }
+            item => (false, forward(state, item)?),
+        });
+    }
+    let mut elements = Vec::with_capacity(sources.len());
+    for (nested, source) in sources {
+        elements.push(if nested {
+            source
+        } else {
+            let target =
+                if source.scalar(state.context).is_array() { array_data_type } else { element };
+            super::literals::cast_evaluation(state, kind, source, target)?
         });
     }
     let array_type = state.context.data_type(array_data_type).or_else(|| {

@@ -167,13 +167,16 @@ fn read_sides<C: Context>(
     }
     let modelled = !left.scalar(context).is_unmodelled() && !right.scalar(context).is_unmodelled();
     if left.is_always_null() || right.is_always_null() {
-        let refused = (modelled && comparison_category(&left, &right, context).is_none())
+        let missing = (modelled && comparison_category(&left, &right, context).is_none())
             || json(&left, context)
             || json(&right, context);
-        if refused {
+        if missing {
             return Comparison::refused(pg::UNDEFINED_FUNCTION);
         }
-        return Comparison::new(RowKinds::NONE, raises);
+        let rule = PairRule::of(&left, op, &right, context);
+        let unmodelled = !modelled && matches!(rule, PairRule::Open { raises: true });
+        return Comparison::new(RowKinds::NONE, raises)
+            .with_parsing(Parsing { unmodelled, ..Parsing::default() });
     }
     // PostgreSQL picks the operator from the operand types while it parses.
     match PairRule::of(&left, op, &right, context) {
@@ -192,6 +195,7 @@ fn read_sides<C: Context>(
         // An unmodelled type may have the operator, with any outcome.
         PairRule::Open { raises: true } => {
             crate::forward::fold::standard_comparison(&left, op, &right, Raises::Any, context)
+                .with_parsing(Parsing::unmodelled())
         }
         PairRule::Open { raises: false } | PairRule::TimeInterval => {
             Comparison::new(RowKinds::ANY, raises)

@@ -119,6 +119,7 @@ impl<'expression, Reference: Clone + Ord, Handle: Clone + Ord + Debug>
             volatility: Volatility::Immutable,
             last_volatility: Volatility::Immutable,
             parsing: crate::raises::Parsing::default(),
+            ordered: true,
         };
         if dialect.folds_deciding_constants()
             && fold::folded_chain(&mut state, &crate::syntax::and_or_terms(left, right, and), and)?
@@ -266,6 +267,7 @@ impl<'expression, Reference: Clone + Ord, Handle: Clone + Ord + Debug>
                     volatility: Volatility::Immutable,
                     last_volatility: Volatility::Immutable,
                     parsing: crate::raises::Parsing::default(),
+                    ordered: true,
                 };
                 fold::and_or(&mut state, &expressions, [expressions[0], expressions[1]], self.and)
             }

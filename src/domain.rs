@@ -898,7 +898,7 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
     /// `None` where it may accept it.
     #[must_use]
     pub fn parse_refusal(&self) -> Option<Raises> {
-        let Parsing { raises, refused } = self.parsing;
+        let Parsing { raises, refused, .. } = self.parsing;
         (refused && raises.may_raise()).then_some(raises)
     }
 
@@ -907,7 +907,19 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
     /// refuses raises those errors alone.
     #[must_use]
     pub(crate) fn with_parsing(mut self, parsing: Parsing) -> Self {
-        self.parsing |= parsing;
+        self.parsing = self.parsing.then(parsing);
+        self.parsed()
+    }
+
+    /// [`Self::with_parsing`] of a `parsing` PostgreSQL meets before what
+    /// the facts already carry.
+    #[must_use]
+    pub(crate) fn after_parsing(mut self, parsing: Parsing) -> Self {
+        self.parsing = parsing.then(self.parsing);
+        self.parsed()
+    }
+
+    fn parsed(mut self) -> Self {
         if self.parsing.refused {
             self.null = false;
             self.values = Values::none();

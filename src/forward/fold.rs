@@ -166,7 +166,7 @@ impl Comparison {
     /// alone.
     #[must_use]
     pub(crate) fn with_parsing(mut self, parsing: Parsing) -> Self {
-        self.parsing |= parsing;
+        self.parsing = self.parsing.then(parsing);
         if self.parsing.refused {
             self.rows = RowKinds::NONE;
             self.raises = self.parsing.raises;
@@ -359,7 +359,8 @@ pub(crate) fn read_unknown<C: Context>(
         let null = evaluation.may_be_null() || fold.null;
         // A type the reading does not name leaves its input function unknown.
         let parsing = if target.is_some() {
-            Parsing { raises: read, refused: !null && values.is_empty() }
+            let refused = !null && values.is_empty();
+            if refused { Parsing::refusing(read) } else { Parsing::may(read) }
         } else {
             Parsing::default()
         };
@@ -933,8 +934,8 @@ pub(super) fn between<C: Context>(
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let x = forward(state, expr)?;
     let low_evaluation = forward(state, low)?;
-    let high_evaluation = forward(state, high)?;
     let low_cmp = related(state, (expr, x.clone()), &BinaryOperator::GtEq, (low, low_evaluation))?;
+    let high_evaluation = forward(state, high)?;
     let high_cmp = related(state, (expr, x), &BinaryOperator::LtEq, (high, high_evaluation))?;
     let outcomes = support::and_outcomes(low_cmp.outcomes(), high_cmp.outcomes());
     let outcomes = if negated { support::not_outcomes(outcomes) } else { outcomes };
@@ -1325,14 +1326,17 @@ pub(super) fn folded_chain<C: Context>(
             Expr::BinaryOp { left, op: inner, right } if *inner == op => {
                 pending.extend(syntax::and_or_terms(left, right, and).into_iter().rev());
             }
-            term => flat.push((term, false)),
+            term => flat.push((term, None)),
         }
     }
     let mut deciding = None;
-    for (position, (term, visited)) in flat.iter_mut().enumerate() {
+    // The constants are read first, but PostgreSQL parses the terms in
+    // written order, so each keeps what it records until all are read.
+    let inherited = core::mem::take(&mut state.parsing);
+    for (position, (term, parsed)) in flat.iter_mut().enumerate() {
         if planner_constant(state.context, term)? {
             let evaluation = state.condition(term)?;
-            *visited = true;
+            *parsed = Some(core::mem::take(&mut state.parsing));
             if evaluation.outcomes() == decided && !evaluation.may_raise() {
                 if let Some(facts) = state.facts.as_mut() {
                     facts.terms.push((
@@ -1348,27 +1352,30 @@ pub(super) fn folded_chain<C: Context>(
             }
         }
     }
+    state.parsing = inherited;
     let Some(deciding) = deciding else {
         return Ok(None);
     };
     // The planner never runs a term it skips, but PostgreSQL parses it.
     let guarantees = state.guarantees;
-    for (term, visited) in &flat {
-        if !visited {
+    let mut skipped = Vec::new();
+    for (term, parsed) in &mut flat {
+        if let Some(parsed) = parsed.take() {
+            state.parse(parsed);
+        } else {
             let evaluation = state.within(term, guarantees)?;
             state.as_condition(evaluation);
+            skipped.push(*term);
         }
     }
     if state.facts.is_some() {
-        for (term, visited) in &flat {
-            if !visited {
-                state.volatility = state.volatility.max(super::effects::skipped(
-                    state.dialect,
-                    state.context,
-                    term,
-                    state.depth,
-                )?);
-            }
+        for term in skipped {
+            state.volatility = state.volatility.max(super::effects::skipped(
+                state.dialect,
+                state.context,
+                term,
+                state.depth,
+            )?);
         }
     }
     for (term, _) in &flat[..deciding] {
@@ -1661,7 +1668,8 @@ fn concat_combine<C: Context>(
             null,
             Raises::Any,
             Values::Unlisted(Unlisted::any()),
-        );
+        )
+        .with_parsing(Parsing::unmodelled());
     }
     // `||` is strict: a `NULL` side nulls the result.
     if left.is_always_null() || right.is_always_null() {
@@ -1692,17 +1700,22 @@ fn arithmetic_combine<C: Context>(
     let untyped =
         |side: &Evaluation<C::Type>| side.scalar(state.context) == ScalarType::UnknownLiteral;
     // Two untyped operands fit the operator of every type alike.
-    let evaluation =
-        if state.dialect.resolves_operators_while_parsing() && untyped(&left) && untyped(&right) {
-            Evaluation::refused(None, pg::AMBIGUOUS_FUNCTION)
-        } else {
-            let (left, right) = arithmetic_sides(state, left, right);
-            if left.is_impossible() || right.is_impossible() {
-                return Evaluation::impossible(None);
-            }
-            state.dialect.arithmetic(&left, op, &right, state.context)
-        };
+    if untyped(&left) && untyped(&right) && state.dialect.resolves_operators_while_parsing() {
+        let evaluation = Evaluation::refused(None, pg::AMBIGUOUS_FUNCTION);
+        state.parse(evaluation.parsing());
+        return evaluation;
+    }
+    // PostgreSQL resolves the operator before it reads an untyped literal.
+    let recorded = core::mem::take(&mut state.parsing);
+    let (left, right) = arithmetic_sides(state, left, right);
+    let read = core::mem::replace(&mut state.parsing, recorded);
+    if left.is_impossible() || right.is_impossible() {
+        state.parse(read);
+        return Evaluation::impossible(None);
+    }
+    let evaluation = state.dialect.arithmetic(&left, op, &right, state.context);
     state.parse(evaluation.parsing());
+    state.parse(read);
     evaluation
 }
 
