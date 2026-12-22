@@ -145,7 +145,7 @@ fn listable<C: Context>(
 }
 
 /// The type `expression` resolves to, without its modifier.
-fn resolved<C: Context>(
+pub(crate) fn resolved<C: Context>(
     expression: &Expr,
     context: &mut C,
 ) -> Result<Option<Type<C::Type>>, C::Error> {
@@ -174,7 +174,7 @@ fn element_types(expression: &Expr) -> Option<(BuiltinType, Option<BuiltinType>)
 }
 
 /// Whether `expression` is a literal that takes the type of its place.
-fn is_untyped(expression: &Expr) -> bool {
+pub(crate) fn is_untyped(expression: &Expr) -> bool {
     matches!(
         unnest(expression),
         Expr::Value(value) if literal_type(&value.value) == Some(BuiltinType::Unknown)

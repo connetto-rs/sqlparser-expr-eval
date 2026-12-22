@@ -20,6 +20,7 @@ mod literal_casts;
 mod literal_type;
 #[cfg(feature = "std")]
 mod minimal;
+mod operand_casts;
 mod pattern_lengths;
 mod postgres;
 pub mod predicate;
