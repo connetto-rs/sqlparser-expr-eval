@@ -5,7 +5,7 @@ use core::{convert::Infallible, iter, ops::ControlFlow};
 
 use sqlparser::ast::{
     Expr, Ident, ObjectName, ObjectNamePart, Query, Select, SelectItem,
-    SelectItemQualifiedWildcardKind, SetExpr, TableFactor, VisitorMut,
+    SelectItemQualifiedWildcardKind, SetExpr, TableFactor, TableWithJoins, VisitorMut,
 };
 use sqlparser_walk::{WalkMut, walk_mut};
 
@@ -53,26 +53,38 @@ fn drop_in_branches(body: &mut SetExpr) {
 }
 
 /// The table name and the invented range name of each range in `select`'s
-/// `FROM` that PostgreSQL may have named.
+/// `FROM` that PostgreSQL may have named, parenthesized joins included.
 fn invented_ranges(select: &Select) -> Vec<(Ident, Ident)> {
-    select
-        .from
-        .iter()
-        .flat_map(|from| {
-            iter::once(&from.relation).chain(from.joins.iter().map(|join| &join.relation))
-        })
-        .filter_map(|factor| {
-            let TableFactor::Table { name, alias: Some(alias), .. } = factor else { return None };
-            let ObjectNamePart::Identifier(table) = name.0.last()? else { return None };
-            if !alias.columns.is_empty() {
-                return None;
-            }
-            let (table_name, range_name) = (folded(table), folded(&alias.name));
-            let digits = range_name.strip_prefix(table_name.as_ref())?.strip_prefix('_')?;
-            (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
-                .then(|| (table.clone(), alias.name.clone()))
-        })
-        .collect()
+    let mut ranges = Vec::new();
+    for from in &select.from {
+        push_invented_ranges(from, &mut ranges);
+    }
+    ranges
+}
+
+/// Pushes the invented ranges of `from` and of every join nested in it.
+fn push_invented_ranges(from: &TableWithJoins, ranges: &mut Vec<(Ident, Ident)>) {
+    for factor in iter::once(&from.relation).chain(from.joins.iter().map(|join| &join.relation)) {
+        if let TableFactor::NestedJoin { table_with_joins, .. } = factor {
+            push_invented_ranges(table_with_joins, ranges);
+        } else {
+            ranges.extend(invented_range(factor));
+        }
+    }
+}
+
+/// The table name and the range name of `factor` when PostgreSQL may have
+/// invented that name.
+fn invented_range(factor: &TableFactor) -> Option<(Ident, Ident)> {
+    let TableFactor::Table { name, alias: Some(alias), .. } = factor else { return None };
+    let ObjectNamePart::Identifier(table) = name.0.last()? else { return None };
+    if !alias.columns.is_empty() {
+        return None;
+    }
+    let (table_name, range_name) = (folded(table), folded(&alias.name));
+    let digits = range_name.strip_prefix(table_name.as_ref())?.strip_prefix('_')?;
+    (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| (table.clone(), alias.name.clone()))
 }
 
 /// Whether the scope `node` spells `table` only as the range's table and
