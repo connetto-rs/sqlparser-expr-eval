@@ -253,28 +253,71 @@ fn a_subquery_naming_no_column_reads_as_a_list_element() {
     }
 }
 
+/// PostgreSQL 18.7 stores each array alike with and without the casts.
+#[test]
+fn an_array_that_is_no_list_loses_its_literal_casts() {
+    for (stored, written) in [
+        ("k = ANY (ARRAY[current_user, 'x'::NAME])", "k = ANY (ARRAY[current_user, 'x'])"),
+        (
+            "nm = ANY (ARRAY[current_setting('a'), 'x'::TEXT])",
+            "nm = ANY (ARRAY[current_setting('a'), 'x'])",
+        ),
+        (
+            "v = ANY (ARRAY[current_setting('a'), 'x'::TEXT])",
+            "v = ANY (ARRAY[current_setting('a'), 'x'])",
+        ),
+        (
+            "c = ANY (ARRAY[current_setting('a'), 'x'::TEXT])",
+            "c = ANY (ARRAY[current_setting('a'), 'x'])",
+        ),
+        (
+            "unknown_column = ANY (ARRAY[current_setting('a'), 'x'::TEXT])",
+            "unknown_column = ANY (ARRAY[current_setting('a'), 'x'])",
+        ),
+        (
+            "k <> ANY (ARRAY[current_setting('a'), 'x'::TEXT])",
+            "k <> ANY (ARRAY[current_setting('a'), 'x'])",
+        ),
+        (
+            "k = ALL (ARRAY[current_setting('a'), 'x'::TEXT])",
+            "k = ALL (ARRAY[current_setting('a'), 'x'])",
+        ),
+        (
+            "nm::TEXT = ANY (ARRAY[current_user, 'x'::NAME])",
+            "nm::TEXT = ANY (ARRAY[current_user, 'x'])",
+        ),
+        (
+            "k::TEXT = ANY (ARRAY[current_user, 'x'::NAME])",
+            "k::TEXT = ANY (ARRAY[current_user, 'x'])",
+        ),
+        ("v::TEXT = ANY (ARRAY['a'::NAME, 'x'::NAME])", "v::TEXT = ANY (ARRAY['a'::name, 'x'])"),
+        (
+            "c::TEXT = ANY (ARRAY['a'::bpchar, 'x'::bpchar])",
+            "c::TEXT = ANY (ARRAY['a'::bpchar, 'x'])",
+        ),
+    ] {
+        for sql in [stored, written] {
+            let expected = minimal_parentheses(parse(written)).to_string();
+            assert_eq!(read_in(&mut table(), sql), expected, "{sql}");
+        }
+    }
+}
+
 /// On PostgreSQL 18.7 the list of each reads another array than the stored
 /// one, reads as comparisons, or depends on whose column a name is, or the
 /// array is one it refuses or stores with casts it does not hold.
 #[test]
 fn an_array_whose_list_reads_otherwise_stays() {
     for kept in [
-        "k = ANY (ARRAY[current_user, 'x'::name])",
-        "nm = ANY (ARRAY[current_setting('a'), 'x'::TEXT])",
-        "v = ANY (ARRAY[current_setting('a'), 'x'::TEXT])",
-        "c = ANY (ARRAY[current_setting('a'), 'x'::TEXT])",
         "b = ANY (ARRAY[1, abs(1)])",
         "first = ANY (ARRAY[random(), 1])",
         "r <> ALL (ARRAY[(0.5)::DOUBLE PRECISION, (1)::DOUBLE PRECISION])",
         "j = ANY (ARRAY[abs(1), 2])",
         "k = ANY (ARRAY[current_setting('a')])",
         "k = ANY (ARRAY[unknown_function(), 'x'::TEXT])",
-        "unknown_column = ANY (ARRAY[current_setting('a'), 'x'::TEXT])",
         "first = ANY (ARRAY[second, 1])",
         "first <> ALL (ARRAY[second, t.second])",
         "k = ANY (ARRAY[(SELECT x FROM m), 'x'::TEXT])",
-        "k <> ANY (ARRAY[current_setting('a'), 'x'::TEXT])",
-        "k = ALL (ARRAY[current_setting('a'), 'x'::TEXT])",
         "k <> ALL (current_setting('a')::TEXT[])",
         "(first, second) = ANY (ARRAY[row(1, 2), row(3, 4)])",
         "v = ANY (ARRAY['a'::CHARACTER VARYING, 'b'::CHARACTER VARYING]::TEXT[])",
@@ -283,10 +326,6 @@ fn an_array_whose_list_reads_otherwise_stays() {
         "v::TEXT = ANY (ARRAY['a'::TEXT, 'b'::TEXT]::TEXT[])",
         "v::TEXT = ANY (ARRAY['a'::CHARACTER VARYING, 'b'::CHARACTER VARYING]::TEXT[]::TEXT[])",
         "m = ANY (ARRAY['sad'::CHARACTER VARYING, 'ok'::CHARACTER VARYING]::mood[])",
-        "nm::TEXT = ANY (ARRAY[current_user, 'x'::name])",
-        "k::TEXT = ANY (ARRAY[current_user, 'x'::name])",
-        "v::TEXT = ANY (ARRAY['a'::name, 'x'::name])",
-        "c::TEXT = ANY (ARRAY['a'::bpchar, 'x'::bpchar])",
     ] {
         let written = minimal_parentheses(parse(kept)).to_string();
         assert_eq!(read_in(&mut table(), kept), written, "{kept}");

@@ -64,10 +64,15 @@ use crate::{
 /// [`Context::call_resolution`] resolves the call without it to the same
 /// function, reading the argument as the same value.
 ///
-/// A string literal operand of any other binary operator, or of one of those
-/// comparisons over another type, loses its cast, as in `name || '!'::text`,
-/// where [`Context::operator_coercions`] resolves the expression without it
-/// to the same operator, reading the bare literal as the cast's type.
+/// An operand of a binary operator, or of a comparison with `ANY` or `ALL`,
+/// loses its cast, as in `name || '!'::text` and `(label)::text ~~ ANY (...)`,
+/// where [`Context::operator_coercions`] or [`Context::quantified_coercions`]
+/// resolves the expression without it to the same operator, converting the
+/// bare operand to the cast's type.
+///
+/// A string literal element of the `ARRAY[...]` such a comparison reads loses
+/// its cast where the cast's type is the one the other elements join into,
+/// `text` for literals alone.
 ///
 /// A string literal argument of `COALESCE`, `GREATEST`, `LEAST` or `NULLIF`
 /// loses its cast, as in `COALESCE(state, ''::text)`, where the cast's type
@@ -264,7 +269,19 @@ impl<C: Context> Writer<'_, C> {
                 }
                 Ok(())
             }
-            Expr::AnyOp { .. } | Expr::AllOp { .. } => stored_arrays::listed(node, self.context),
+            Expr::AnyOp { .. } | Expr::AllOp { .. } => {
+                stored_arrays::listed(node, self.context)?;
+                operand_casts::operator(node, self.context)?;
+                match node {
+                    Expr::AnyOp { right, .. } | Expr::AllOp { right, .. } => {
+                        operand_casts::elements(right, self.context)
+                    }
+                    _ => Ok(()),
+                }
+            }
+            Expr::Like { any: true, pattern, .. } | Expr::ILike { any: true, pattern, .. } => {
+                operand_casts::elements(pattern, self.context)
+            }
             Expr::Function(call) => {
                 match simple_name(&call.name).as_deref() {
                     Some("coalesce" | "greatest" | "least" | "nullif") => {
