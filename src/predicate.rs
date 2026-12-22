@@ -468,12 +468,7 @@ fn spell_pattern(node: &mut Expr) {
     }
     let (pattern, escape_char) = match operand {
         Expr::Function(Function { args: FunctionArguments::List(list), .. }) if called => {
-            let mut passed = list.args.iter_mut().filter_map(|argument| {
-                match argument {
-                    FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) => Some(take(value)),
-                    _ => None,
-                }
-            });
+            let mut passed = list.args.iter_mut().filter_map(positional).map(take);
             let Some(pattern) = passed.next() else { return };
             (pattern, passed.next())
         }
@@ -489,16 +484,16 @@ fn spell_pattern(node: &mut Expr) {
     };
 }
 
-/// Drops the alias of each output column of `query`, a subquery of an
-/// expression, where no clause of it can name one.
+/// The expression `argument` passes by position.
+fn positional(argument: &mut FunctionArg) -> Option<&mut Expr> {
+    let FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) = argument else { return None };
+    Some(value)
+}
+
+/// Drops the alias of each output column of `query`, a subquery [`renamed`]
+/// wrote, which resolves no reference to an output column.
 fn unalias(query: &mut Query) {
-    if query.order_by.is_some() {
-        return;
-    }
-    if let SetExpr::Select(select) = query.body.as_mut()
-        && matches!(&select.group_by, GroupByExpr::Expressions(keys, _) if keys.is_empty())
-        && !matches!(select.distinct, Some(Distinct::On(_)))
-    {
+    if let SetExpr::Select(select) = query.body.as_mut() {
         for item in &mut select.projection {
             if let SelectItem::ExprWithAlias { expr, .. } = item {
                 let expr = mem::replace(expr, Expr::Value(Value::Null.into()));

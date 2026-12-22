@@ -1756,6 +1756,40 @@ fn a_spelling_postgres_stores_apart_implies_nothing() {
     }
 }
 
+#[test]
+fn a_range_is_met_by_its_bounds_stated_apart() {
+    assert!(implies_typed("n BETWEEN 1 AND 3", "n >= 1 AND flag AND n <= 3"));
+    assert!(!implies_typed("n BETWEEN 1 AND 3", "n >= 1 AND flag AND n <= 4"));
+}
+
+#[test]
+fn an_output_alias_no_clause_names_is_read_through() {
+    for (condition, clause, implied) in [
+        (
+            "(ARRAY( SELECT blocked() AS blocked ORDER BY 1) = ARRAY[n])",
+            "ARRAY(SELECT blocked() ORDER BY 1) = ARRAY[n]",
+            true,
+        ),
+        (
+            "(ARRAY( SELECT blocked() AS k ORDER BY k) = ARRAY[n])",
+            "ARRAY(SELECT blocked() AS j ORDER BY k) = ARRAY[n]",
+            false,
+        ),
+        (
+            "(ARRAY( SELECT blocked() UNION SELECT 1) = ARRAY[n])",
+            "ARRAY(SELECT blocked() UNION SELECT 1) = ARRAY[n]",
+            true,
+        ),
+        (
+            "(ARRAY( SELECT blocked() UNION SELECT 1) = ARRAY[n])",
+            "ARRAY(SELECT blocked() UNION SELECT 2) = ARRAY[n]",
+            false,
+        ),
+    ] {
+        assert_eq!(implies_typed(condition, clause), implied, "{clause} beside {condition}");
+    }
+}
+
 /// With no catalog the casts stay and every other spelling still reads alike.
 #[test]
 fn stored_spellings_read_alike_with_no_context() {
