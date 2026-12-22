@@ -109,7 +109,6 @@ fn casts_changing_the_value_or_the_operator_are_kept() {
         "n > '1.50'::numeric(5,2)",
         "luck > (0.5)::real",
         "n > (0.5)::double precision",
-        "(v)::text = 'x'::character varying",
         "unknown_column = 'x'::text",
         "string_agg(t, 5::text) = 'a'",
         "string_agg(t) = 'a'::character varying",
@@ -126,6 +125,80 @@ fn a_relabel_over_a_kept_cast_is_dropped() {
     assert_bare("t = ('writer'::character varying(3))::text", "t = 'writer'::character varying(3)");
     assert_bare("('writer'::character varying(3))::text = t", "'writer'::character varying(3) = t");
     assert_bare("ip = ('10.0.0.0/8'::cidr)::inet", "ip = '10.0.0.0/8'::cidr");
+}
+
+/// `charms` with a `name`, a `cidr` and a domain over `varchar(4)`.
+fn relabelled() -> Ctx {
+    let mut context = charms();
+    for (name, ty) in [
+        ("w", Type::Builtin(BuiltinType::Varchar(None))),
+        ("nm", Type::Builtin(BuiltinType::Name)),
+        ("ci", Type::Builtin(BuiltinType::Cidr)),
+        ("dv", Type::Catalog("short_text".to_string())),
+    ] {
+        context.columns.push((name.to_string(), column(ty, true)));
+    }
+    context
+        .domains
+        .push(("short_text".to_string(), Type::Builtin(BuiltinType::Varchar(CharLength::new(4)))));
+    context
+}
+
+fn assert_relabelled(stored: &str, written: &str) {
+    for sql in [stored, written] {
+        let read = bare_literals(parse(sql), None, &mut relabelled()).expect("the columns resolve");
+        assert_eq!(read.to_string(), parse(written).to_string(), "{sql}");
+    }
+}
+
+/// PostgreSQL 18.7 prints each first spelling for the second.
+#[test]
+fn a_relabel_of_a_compared_operand_is_dropped() {
+    for (stored, written) in [
+        ("(v)::text <> 'x'::text", "v <> 'x'"),
+        ("'x'::text = (v)::text", "'x' = v"),
+        ("(v)::text = 'x'", "v = 'x'"),
+        ("(v)::text = 'x'::character varying", "v = 'x'"),
+        ("(dv)::text < 'x'::text", "dv < 'x'"),
+        ("(v)::text IS DISTINCT FROM 'x'::text", "v IS DISTINCT FROM 'x'"),
+        ("(v)::text ~~ 'x%'::text", "v ~~ 'x%'"),
+        ("(v)::text !~~* 'x%'::text", "v !~~* 'x%'"),
+        ("(v)::text = (w)::text", "v = w"),
+        ("(dv)::text = (v)::text", "dv = v"),
+        ("(v)::text = t", "v = t"),
+        ("t = (v)::text", "t = v"),
+        ("(v)::text = nm", "v = nm"),
+        ("nm ~~ (v)::text", "nm ~~ v"),
+        ("(v)::text = (c)::text", "v = (c)::text"),
+        ("((c)::character varying)::text = 'x'::text", "(c)::character varying = 'x'"),
+        ("(v)::text = ('x'::character varying)::text", "v = 'x'"),
+        (
+            "(v)::text = ('abcdef'::character varying(3))::text",
+            "v = 'abcdef'::character varying(3)",
+        ),
+        ("(ci)::inet = '10.0.0.0/8'::inet", "ci = '10.0.0.0/8'"),
+        ("(ci)::inet = ip", "ci = ip"),
+        ("(ci)::inet = (ci)::inet", "ci = ci"),
+        ("CASE v WHEN 'a'::text THEN 1 END", "CASE v WHEN 'a' THEN 1 END"),
+        ("CASE dv WHEN 'a'::text THEN 1 END", "CASE dv WHEN 'a' THEN 1 END"),
+    ] {
+        assert_relabelled(stored, written);
+    }
+}
+
+/// PostgreSQL 18.7 stores each otherwise than without the cast.
+#[test]
+fn a_cast_that_picks_the_comparison_stays() {
+    for kept in [
+        "v::text = c",
+        "c::text = 'x'",
+        "nm::text = 'x'",
+        "t::character varying = 'x'",
+        "v::text = unknown_column",
+        "unknown_column::text = 'x'",
+    ] {
+        assert_relabelled(kept, kept);
+    }
 }
 
 /// PostgreSQL 18 stores `first & second || suffix = '05'` with the cast.
@@ -145,12 +218,9 @@ fn a_cast_beside_a_concatenated_bitwise_operator_is_dropped() {
 /// truncates it.
 #[test]
 fn a_cast_over_a_kept_cast_changing_the_operator_or_the_value_stays() {
-    for kept in [
-        "c = ('x '::text)::bpchar",
-        "v = ('writer'::text)::varchar(2)",
-        "i = ('5'::text)::integer",
-        "(v)::text = 'x'",
-    ] {
+    for kept in
+        ["c = ('x '::text)::bpchar", "v = ('writer'::text)::varchar(2)", "i = ('5'::text)::integer"]
+    {
         assert_bare(kept, kept);
     }
 }
@@ -185,6 +255,13 @@ impl Context for Unreadable {
 #[test]
 fn an_operand_the_context_fails_to_read_fails_the_rewrite() {
     assert_eq!(bare_literals(parse("t = 'x'::text"), None, &mut Unreadable), Err("unreadable"));
+}
+
+#[test]
+fn a_relabelled_operand_the_context_fails_to_read_fails_the_rewrite() {
+    for stored in ["(t)::text = 'x'", "'x' = (t)::text", "'x'::character varying(3)::text = t"] {
+        assert_eq!(bare_literals(parse(stored), None, &mut Unreadable), Err("unreadable"));
+    }
 }
 
 #[test]

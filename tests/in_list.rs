@@ -113,3 +113,9 @@ fn a_compared_operand_the_context_fails_to_read_fails_the_rewrite() {
         Err("unreadable")
     );
 }
+
+#[test]
+fn an_operand_cast_beside_names_the_context_fails_to_read_fails_the_rewrite() {
+    let stored = parse("(t)::text = ANY (ARRAY['a'::name, 'b'::name])");
+    assert_eq!(bare_literals(stored, None, &mut Unreadable), Err("unreadable"));
+}

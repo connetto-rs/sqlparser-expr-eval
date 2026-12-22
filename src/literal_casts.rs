@@ -15,7 +15,7 @@ use sqlparser::{
 use sqlparser_walk::{WalkMut, walk_expressions, walk_expressions_mut, walk_mut};
 
 use crate::{
-    Context, Guarantees, Type, builtin_type, call_arguments,
+    Context, Evaluation, Guarantees, builtin_type, call_arguments,
     forward::evaluate,
     postgres::{catalog_name, spells},
     predicate::{normalize_identifier, string_value},
@@ -46,9 +46,10 @@ use crate::{
 /// - it is the whole expression and the cast's type is `destination` without
 ///   its modifier, a number qualifying only for a numeric `destination`.
 ///
-/// A cast PostgreSQL adds to relabel a `varchar` as `text`, or a `cidr` as
-/// `inet`, is dropped likewise over a kept cast compared with an operand of
-/// the relabelled type, as in `team = ('writer'::varchar(3))::text`.
+/// A cast PostgreSQL adds to relabel a compared `varchar` as `text`, or a
+/// `cidr` as `inet`, is dropped likewise, so `(label)::text <> 'x'::text` over
+/// a `varchar` is written `label <> 'x'`. It is kept beside a `char(n)`, which
+/// PostgreSQL compares a bare `varchar` with as another `char(n)`.
 ///
 /// A stored `x = ANY (ARRAY['a'::text, 'b'::text])` or `x <> ALL (ARRAY[...])`
 /// over elements naming no column is written as the list `x IN ('a', 'b')` or
@@ -249,39 +250,86 @@ impl<C: Context> Writer<'_, C> {
         }
     }
 
-    /// Drops the cast of either literal operand, reading the left one against
-    /// the right one as its own drop leaves it.
+    /// Drops the relabel of either operand, then the cast of either literal
+    /// one, reading each against the other as its own drop leaves it.
     fn pair(&mut self, left: &mut Expr, right: &mut Expr) -> Result<(), C::Error> {
+        if self.relabelled(left, right)? {
+            uncast(left);
+        }
         self.bare(right, left, true)?;
         self.bare(left, right, true)
     }
 
-    /// Drops the cast of the literal `operand`, or the relabel over a cast,
-    /// where PostgreSQL resolves the bare operand against `other` through it.
-    /// Only a `compared` operand drops a cast of a number or a relabel.
+    /// Drops the cast of the literal `operand`, or its relabel, where
+    /// PostgreSQL resolves the bare operand against `other` through it. Only a
+    /// `compared` operand drops a cast of a number or a relabel.
     fn bare(&mut self, operand: &mut Expr, other: &Expr, compared: bool) -> Result<(), C::Error> {
-        let Some((cast, target)) = literal_cast(operand).or_else(|| relabel(operand)) else {
+        if compared && self.relabelled(operand, other)? {
+            uncast(operand);
+        }
+        let Some((literal, target)) = literal_cast(operand) else {
             return Ok(());
         };
-        if !compared && cast != Literal::Text {
+        if !compared && literal != Literal::Text {
             return Ok(());
         }
-        let other = evaluate(other, &PostgreSqlDialect {}, self.context, &Guarantees::new())?;
-        let Some(other) = other.ty().and_then(Type::builtin) else {
+        let other = self.read(other)?;
+        let Some(other) = other.ty().and_then(|ty| ty.base(self.context).builtin()) else {
             return Ok(());
         };
-        let resolved = match cast {
-            Literal::Text | Literal::Relabel => target == other.pg_type(),
+        let unmodified = other.pg_type();
+        let resolved = match literal {
             Literal::Number(own) => {
-                (own == target && target == other.pg_type())
+                (own == target && target == unmodified)
                     || (target == BuiltinType::DoublePrecision
                         && matches!(other, BuiltinType::DoublePrecision | BuiltinType::Real))
+            }
+            Literal::Text | Literal::Relabel => {
+                target == unmodified || (compared && relabels(unmodified, target))
             }
         };
         if resolved {
             uncast(operand);
         }
         Ok(())
+    }
+
+    /// Whether `operand` is a relabel PostgreSQL adds to compare what it
+    /// casts with `other`. Beside a `char(n)` it adds none, comparing a bare
+    /// `varchar` as another `char(n)`.
+    fn relabelled(&mut self, operand: &Expr, other: &Expr) -> Result<bool, C::Error> {
+        let Expr::Cast {
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            expr,
+            data_type,
+            format: None,
+        } = unnest(operand)
+        else {
+            return Ok(false);
+        };
+        let Some(target @ (BuiltinType::Text | BuiltinType::Inet)) = builtin_type(data_type) else {
+            return Ok(false);
+        };
+        let source = self.read(expr)?;
+        let source = source.ty().and_then(|ty| ty.base(self.context).builtin());
+        if !source.is_some_and(|source| relabels(source.pg_type(), target)) {
+            return Ok(false);
+        }
+        let other = self.read(other)?;
+        if other.is_untyped() {
+            return Ok(true);
+        }
+        let other = other.ty().and_then(|ty| ty.base(self.context).builtin());
+        Ok(other.map(BuiltinType::pg_type).is_some_and(|other| {
+            other == target
+                || relabels(other, target)
+                || (target == BuiltinType::Text && other == BuiltinType::Name)
+        }))
+    }
+
+    /// The facts PostgreSQL knows about `expression`.
+    fn read(&mut self, expression: &Expr) -> Result<Evaluation<C::Type>, C::Error> {
+        evaluate(expression, &PostgreSqlDialect {}, self.context, &Guarantees::new())
     }
 }
 

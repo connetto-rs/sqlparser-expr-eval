@@ -2,8 +2,9 @@
 
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser_expr_eval::{
-    Builtin, Evaluation, Guarantees, Raises, Type, Values, evaluate,
-    sql_values::postgres::{BuiltinType, CharLength, PgValue},
+    Builtin, Collation, Evaluation, Guarantees, Raises, TextRules, Type, Values, evaluate,
+    sql_values::postgres::{BuiltinType, CharLength, IntervalTypmod, PgValue},
+    sqlstate::pg,
 };
 
 mod common;
@@ -294,5 +295,103 @@ fn a_stored_form_reads_as_the_written_one() {
         ("coalesce('a', v)", "COALESCE('a'::character varying, v)"),
     ] {
         assert_eq!(read(written).ty(), read(stored).ty(), "{written}");
+    }
+}
+
+/// PostgreSQL compares a domain as the type it is over.
+#[test]
+fn a_domain_compares_as_its_base() {
+    let mut context = table();
+    for (name, base) in [
+        ("key", BuiltinType::Uuid),
+        ("clock", BuiltinType::Time(None)),
+        ("moment", BuiltinType::Timestamp(None)),
+        ("big", BuiltinType::Bigint),
+        ("body", BuiltinType::Jsonb),
+    ] {
+        context.domains.push((name.to_string(), Type::Builtin(base)));
+        context.types.push((name.to_string(), Type::Catalog(name.to_string())));
+    }
+    for name in ["short_text", "padded"] {
+        context.types.push((name.to_string(), Type::Catalog(name.to_string())));
+    }
+    for (name, ty) in [
+        ("key", Type::Catalog("key".to_string())),
+        ("other_key", Type::Builtin(BuiltinType::Uuid)),
+        ("clock", Type::Catalog("clock".to_string())),
+        ("span", Type::Builtin(BuiltinType::Interval(IntervalTypmod::default()))),
+        ("moment", Type::Catalog("moment".to_string())),
+        ("zoned", Type::Builtin(BuiltinType::TimestampTz(None))),
+        ("body", Type::Catalog("body".to_string())),
+        ("document", Type::Builtin(BuiltinType::Jsonb)),
+    ] {
+        context.columns.push((name.to_string(), column(ty, true)));
+    }
+    for (sql, expected) in [
+        ("'ab'::char(4)::padded = 'ab '::varchar", Some(true)),
+        ("'ab '::varchar = 'ab'::char(4)::padded", Some(true)),
+        ("'ab'::char(4)::padded = 'ab'::text", Some(true)),
+        ("'ab'::char(4)::padded = 'ab  '::text", Some(false)),
+        ("'ab '::varchar(4)::short_text = 'ab'::char(3)", Some(true)),
+        ("'ab'::char(4)::padded = 'ab'::name", Some(true)),
+        ("'ab'::char(4)::padded < 'b'::varchar", None),
+        ("nullif('ab'::char(4)::padded, 'ab '::varchar) IS NULL", Some(true)),
+        ("nullif('ab '::varchar, 'ab'::char(4)::padded) IS NULL", Some(true)),
+        ("dc = v", None),
+        ("dc = x", None),
+        ("dv = c5", None),
+        ("dc = n", None),
+        ("key = other_key", None),
+        ("clock = span", None),
+        ("moment <= zoned", None),
+        ("body = document", None),
+    ] {
+        let compared =
+            evaluate(&parse(sql), &PostgreSqlDialect {}, &mut context, &Guarantees::new())
+                .expect("the columns resolve");
+        if let Some(expected) = expected {
+            assert_eq!(compared.constant(), Some(&PgValue::Boolean(expected)), "{sql}");
+            continue;
+        }
+        assert_eq!(compared.raises(), Raises::Never, "{sql}");
+        assert!(compared.may_be_true() && compared.may_be_false(), "{sql}");
+    }
+}
+
+/// PostgreSQL compares the inputs of `GREATEST`, `LEAST` and `NULLIF`, which
+/// fails where their implicit collations conflict, and those of `COALESCE`
+/// never.
+#[test]
+fn only_conflicting_collations_raise() {
+    let mut context = table();
+    let posix = TextRules { collation: Collation::Named(1), ..TextRules::C };
+    context.collations.push(("C".to_string(), TextRules::C));
+    for (name, rules) in [("p", posix), ("c", TextRules::C), ("u", TextRules::UNKNOWN)] {
+        let text = column(Type::Builtin(TEXT), true).with_collation(rules);
+        context.columns.push((name.to_string(), text));
+    }
+    let indeterminate = Raises::Only(pg::INDETERMINATE_COLLATION);
+    for (inputs, raises) in [
+        ("n, x", Raises::Never),
+        ("x, n", Raises::Never),
+        ("n, c", Raises::Never),
+        ("x, p", Raises::Never),
+        ("n, p", indeterminate),
+        ("p, n", indeterminate),
+        ("n, u", indeterminate),
+        ("n, p COLLATE \"C\"", Raises::Never),
+    ] {
+        for (call, raises) in [
+            ("greatest", raises),
+            ("least", raises),
+            ("nullif", raises),
+            ("coalesce", Raises::Never),
+        ] {
+            let sql = format!("{call}({inputs})");
+            let read =
+                evaluate(&parse(&sql), &PostgreSqlDialect {}, &mut context, &Guarantees::new())
+                    .expect("the columns resolve");
+            assert_eq!(read.raises(), raises, "{sql}");
+        }
     }
 }

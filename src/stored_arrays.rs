@@ -38,6 +38,10 @@ use crate::{
 /// PostgreSQL stores `v IN ('a', 'b')` over a `varchar` as `(v)::text = ANY
 /// ((ARRAY['a'::character varying, 'b'::character varying])::text[])`.
 ///
+/// A cast of `x` alone to `text` is dropped over a `varchar` or a `char(n)`
+/// beside an array of `name`, as PostgreSQL stores `v IN (current_user, 'x')`
+/// as `(v)::text = ANY (ARRAY[CURRENT_USER, 'x'::name])`.
+///
 /// An element naming a column, even inside a subquery, keeps the array, since
 /// the column may be an outer query's.
 ///
@@ -51,18 +55,26 @@ pub(crate) fn listed<C: Context>(expression: &mut Expr, context: &mut C) -> Resu
         _ => return Ok(()),
     };
     let Some((elements, relabelled)) = array(right) else { return Ok(()) };
-    let operand = match relabelled {
-        None => left.as_ref(),
-        Some(target) => {
-            match unnest(left) {
-                Expr::Cast { expr, data_type, .. } if builtin_type(data_type) == Some(target) => {
-                    expr
-                }
-                _ => return Ok(()),
-            }
+    let cast = match unnest(left) {
+        Expr::Cast { expr, data_type, .. } => {
+            builtin_type(data_type).map(|target| (expr.as_ref(), target))
         }
+        _ => None,
     };
-    if !listable(operand, relabelled, elements, context)? {
+    let dropped = match (relabelled, cast) {
+        (Some(target), Some((operand, own))) if own == target => {
+            Some((operand, OperandCast::WithArray(target)))
+        }
+        (Some(_), _) => return Ok(()),
+        (None, Some((operand, BuiltinType::Text))) => Some((operand, OperandCast::BesideNames)),
+        (None, _) => None,
+    };
+    let uncasts = match dropped {
+        Some((operand, cast)) => listable(operand, cast, elements, context)?,
+        None => false,
+    };
+    if !uncasts && (relabelled.is_some() || !listable(left, OperandCast::None, elements, context)?)
+    {
         return Ok(());
     }
     let mut elements = mem::take(elements);
@@ -71,12 +83,23 @@ pub(crate) fn listed<C: Context>(expression: &mut Expr, context: &mut C) -> Resu
             uncast(element);
         }
     }
-    if relabelled.is_some() {
+    if uncasts {
         uncast(left);
     }
     let expr = mem::replace(left, Box::new(Expr::Value(Value::Null.into())));
     *expression = Expr::In { expr, target: InTarget::List(elements), negated, global: false };
     Ok(())
+}
+
+/// The cast PostgreSQL stored over the operand of a list.
+#[derive(Clone, Copy)]
+enum OperandCast {
+    /// No cast.
+    None,
+    /// A relabel to this type, over the whole array too.
+    WithArray(BuiltinType),
+    /// A cast to `text`, to compare with the `name` elements of the array.
+    BesideNames,
 }
 
 /// The elements of the array `expression` writes, with the type a cast of the
@@ -101,10 +124,10 @@ fn array(expression: &mut Expr) -> Option<(&mut Vec<Expr>, Option<BuiltinType>)>
 }
 
 /// Whether PostgreSQL reads the `IN` list of `left` and the `elements` of a
-/// stored array to that array, through the relabel to `relabelled` if any.
+/// stored array to that array and stores `cast` over `left`.
 fn listable<C: Context>(
     left: &Expr,
-    relabelled: Option<BuiltinType>,
+    cast: OperandCast,
     elements: &[Expr],
     context: &mut C,
 ) -> Result<bool, C::Error> {
@@ -130,9 +153,20 @@ fn listable<C: Context>(
     // An array of untyped literals alone is a `text[]`.
     let stored = stored.unwrap_or(Type::Builtin(BuiltinType::Text));
     let Some(mut common) = resolved(left, context)? else { return Ok(false) };
-    if let Some(target) = relabelled
-        && !common.builtin().is_some_and(|source| relabels(source, target))
-    {
+    let casts = match cast {
+        OperandCast::None => true,
+        OperandCast::WithArray(target) => {
+            common.builtin().is_some_and(|source| relabels(source, target))
+        }
+        OperandCast::BesideNames => {
+            stored.builtin() == Some(BuiltinType::Name)
+                && matches!(
+                    common.base(context).builtin(),
+                    Some(BuiltinType::Varchar(_) | BuiltinType::Bpchar(_))
+                )
+        }
+    };
+    if !casts {
         return Ok(false);
     }
     for bare in &listed {

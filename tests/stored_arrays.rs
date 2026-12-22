@@ -24,6 +24,7 @@ fn table() -> Ctx {
             ("k", BuiltinType::Text),
             ("nm", BuiltinType::Name),
             ("v", BuiltinType::Varchar(CharLength::new(10))),
+            ("v3", BuiltinType::Varchar(CharLength::new(3))),
             ("c", BuiltinType::Bpchar(CharLength::new(3))),
             ("dt", BuiltinType::Date),
             ("flag", BuiltinType::Boolean),
@@ -36,6 +37,13 @@ fn table() -> Ctx {
     );
     context.columns.push(("m".into(), column(Type::Catalog("mood".into()), true)));
     context.enums.push(("mood".into(), vec!["sad".into(), "ok".into()]));
+    for (name, domain, base) in [
+        ("dv", "short_text", BuiltinType::Varchar(CharLength::new(4))),
+        ("dc", "padded", BuiltinType::Bpchar(CharLength::new(4))),
+    ] {
+        context.columns.push((name.into(), column(Type::Catalog(domain.into()), true)));
+        context.domains.push((domain.into(), Type::Builtin(base)));
+    }
     for (name, returns) in [
         ("abs", BuiltinType::Integer),
         ("fb", BuiltinType::Bigint),
@@ -186,6 +194,21 @@ fn a_relabelled_array_reads_back_as_the_list_over_the_bare_operand() {
     }
 }
 
+/// PostgreSQL 18.7 compares a `varchar` or a `char(n)` with a `name` as a
+/// `text`, and prints each first spelling for the second.
+#[test]
+fn an_array_of_names_reads_back_as_the_list_over_the_bare_operand() {
+    for (stored, list) in [
+        ("((v)::text = ANY (ARRAY[CURRENT_USER, 'x'::name]))", "v IN (current_user, 'x')"),
+        ("((v3)::text <> ALL (ARRAY[CURRENT_USER, 'x'::name]))", "v3 NOT IN (current_user, 'x')"),
+        ("((c)::text = ANY (ARRAY[CURRENT_USER, 'x'::name]))", "c IN (current_user, 'x')"),
+        ("((dv)::text = ANY (ARRAY[CURRENT_USER, 'x'::name]))", "dv IN (current_user, 'x')"),
+        ("((dc)::text <> ALL (ARRAY[CURRENT_USER, 'x'::name]))", "dc NOT IN (current_user, 'x')"),
+    ] {
+        assert_list(stored, list);
+    }
+}
+
 /// PostgreSQL 18.7 gives an untyped literal of each array the type of the
 /// other elements, or `text` without one, and stores it as the list.
 #[test]
@@ -260,6 +283,10 @@ fn an_array_whose_list_reads_otherwise_stays() {
         "v::TEXT = ANY (ARRAY['a'::TEXT, 'b'::TEXT]::TEXT[])",
         "v::TEXT = ANY (ARRAY['a'::VARCHAR, 'b'::VARCHAR]::TEXT[]::TEXT[])",
         "m = ANY (ARRAY['sad'::VARCHAR, 'ok'::VARCHAR]::mood[])",
+        "nm::TEXT = ANY (ARRAY[current_user, 'x'::NAME])",
+        "k::TEXT = ANY (ARRAY[current_user, 'x'::NAME])",
+        "v::TEXT = ANY (ARRAY['a'::NAME, 'x'::NAME])",
+        "c::TEXT = ANY (ARRAY['a'::bpchar, 'x'::bpchar])",
     ] {
         let written = minimal_parentheses(parse(kept)).to_string();
         assert_eq!(read_in(&mut table(), kept), written, "{kept}");
