@@ -19,13 +19,23 @@ pub(super) fn unresolved_operands<'expression, C: Context>(
     state: &mut State<'_, C>,
     operands: impl IntoIterator<Item = &'expression Expr>,
 ) -> Result<Option<Evaluation<C::Type>>, C::Error> {
+    unresolved_with_skippable(state, operands, [])
+}
+
+/// [`unresolved_operands`] of an operation that may answer without running
+/// `skippable`, which PostgreSQL still parses after `operands`, so that only
+/// what it refuses there reaches the result.
+fn unresolved_with_skippable<'expression, C: Context>(
+    state: &mut State<'_, C>,
+    operands: impl IntoIterator<Item = &'expression Expr>,
+    skippable: impl IntoIterator<Item = &'expression Expr>,
+) -> Result<Option<Evaluation<C::Type>>, C::Error> {
     let mut values = Vec::new();
     for expression in operands {
-        let value = forward(state, expression)?;
-        if value.always_raises() {
-            return Ok(Some(Evaluation::raising(None, None)));
-        }
-        values.push(value);
+        values.push(forward(state, expression)?);
+    }
+    for expression in skippable {
+        forward(state, expression)?;
     }
     Ok(Some(unresolved_values(state, &values)))
 }
@@ -172,7 +182,7 @@ fn nullif<C: Context>(
         return Ok(Some(Evaluation::unknown(None)));
     };
     let Some(resolution) = state.context.operator_coercions(expression)? else {
-        return unresolved_operands(state, [left]);
+        return unresolved_with_skippable(state, [left], [right]);
     };
     let left_value = forward(state, left)?;
     let right_value = forward(state, right)?;
@@ -399,7 +409,13 @@ pub(super) fn evaluate<C: Context>(
         }
         Expr::Between { expr, low, high, negated } => {
             let Some(resolution) = state.context.range_coercions(expression)? else {
-                return unresolved_operands(state, [expr.as_ref(), low.as_ref()]);
+                // An upper bound PostgreSQL refuses leaves its comparison
+                // unweighed, so a refusal of the range is the lower
+                // comparison's, which PostgreSQL meets before that bound.
+                let refused = state.dialect.resolves_operators_while_parsing()
+                    && state.context.parse_refusal(expression)?.is_some();
+                let upper = (!refused).then_some(high.as_ref());
+                return unresolved_with_skippable(state, [expr.as_ref(), low.as_ref()], upper);
             };
             let value = forward(state, expr)?;
             let low_value = forward(state, low)?;
@@ -612,6 +628,28 @@ fn function_value<C: Context>(
     )
 }
 
+/// Reads the tested value and every condition of a `CASE` for what PostgreSQL
+/// refuses there, and answers the one that always runs, the tested value or
+/// else the first condition.
+fn first_condition<C: Context>(
+    state: &mut State<'_, C>,
+    tested: Option<&Expr>,
+    conditions: &[sqlparser::ast::CaseWhen],
+) -> Result<Option<Evaluation<C::Type>>, C::Error> {
+    let mut first = match tested {
+        Some(tested) => Some(forward(state, tested)?),
+        None => None,
+    };
+    for branch in conditions {
+        let mut condition = forward(state, &branch.condition)?;
+        if tested.is_none() {
+            condition = state.as_condition("CASE/WHEN", condition);
+        }
+        first.get_or_insert(condition);
+    }
+    Ok(first)
+}
+
 fn conditional<C: Context>(
     state: &mut State<'_, C>,
     occurrence: &Expr,
@@ -625,20 +663,12 @@ fn conditional<C: Context>(
         Common::Resolved(target, results) => (target, results),
         Common::Refused(refused) => {
             // PostgreSQL reads every condition before it joins the results.
-            if let Some(tested) = tested {
-                forward(state, tested)?;
-            }
-            for branch in conditions {
-                let condition = forward(state, &branch.condition)?;
-                if tested.is_none() {
-                    state.as_condition("CASE/WHEN", condition);
-                }
-            }
+            first_condition(state, tested, conditions)?;
             return Ok(Some(*refused));
         }
         Common::Unresolved(_) => {
-            let input = tested.or_else(|| conditions.first().map(|branch| &branch.condition));
-            return unresolved_operands(state, input);
+            let first = first_condition(state, tested, conditions)?;
+            return Ok(Some(unresolved_values(state, first.as_slice())));
         }
     };
     // PostgreSQL compares a placeholder carrying the tested value's
@@ -906,7 +936,8 @@ fn membership<C: Context>(
     negated: bool,
 ) -> Result<Option<Evaluation<C::Type>>, C::Error> {
     let Some(resolution) = state.context.membership_coercions(expression)? else {
-        return unresolved_operands(state, core::iter::once(tested).chain(list.first()));
+        let operands = core::iter::once(tested).chain(list.first());
+        return unresolved_with_skippable(state, operands, list.iter().skip(1));
     };
     if resolution.elements.len() != list.len() {
         return Ok(Some(Evaluation::unknown(Type::Builtin(BuiltinType::Boolean))));
