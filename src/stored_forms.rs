@@ -7,6 +7,8 @@ use sqlparser::ast::{
 };
 use sqlparser_walk::{WalkMut, walk_mut};
 
+use crate::stored_predicates;
+
 /// `node` with each spelling PostgreSQL stores as another written one way, so
 /// that a written expression and the one `pg_get_expr` prints for it compare
 /// equal.
@@ -15,6 +17,19 @@ use sqlparser_walk::{WalkMut, walk_mut};
 /// - The name of a function called in an expression or in `FROM` is written in
 ///   lower case, as PostgreSQL folds it, so `COALESCE(k, '')` is written
 ///   `coalesce(k, '')`. A quoted part of the name keeps its case and quotes.
+/// - `x BETWEEN a AND b` is written `((x >= a) AND (x <= b))`, and `x NOT
+///   BETWEEN a AND b` is written `((x < a) OR (x > b))`.
+/// - `x IN (a, b)` over columns is written `((x = a) OR (x = b))`, and `x NOT
+///   IN (a, b)` is written `((x <> a) AND (x <> b))`. Two or more elements that
+///   name no column stay one list ahead of the others, as in `((x IN (1, 2)) OR
+///   (x = a))`, and a list of such elements alone stays as it is.
+/// - `x IS NOT DISTINCT FROM y` is written `(NOT (x IS DISTINCT FROM y))`, and
+///   `x IS [NOT] DISTINCT FROM NULL` is written as the null test.
+///
+/// A name outside every query, or in a query no expression holds, is read as a
+/// column of its own `SELECT` or table. In a subquery only a name qualified by
+/// a range of its `FROM` is, and a list whose stored form depends on any other
+/// name stays as it is. So does a predicate over row constructors.
 ///
 /// ```
 /// use sqlparser::{ast::Expr, dialect::PostgreSqlDialect, parser::Parser};
@@ -26,12 +41,22 @@ use sqlparser_walk::{WalkMut, walk_mut};
 /// let stored = parse("NOT (EXISTS (SELECT 1 FROM docs WHERE LOWER(title) = 'a'))")?;
 /// let written = parse("NOT EXISTS (SELECT 1 FROM docs WHERE lower(title) = 'a')")?;
 /// assert_eq!(stored_forms(stored), written);
+///
+/// let range = stored_forms(parse("price BETWEEN low AND high")?);
+/// assert_eq!(range.to_string(), "((price >= low) AND (price <= high))");
 /// # Ok::<(), sqlparser::parser::ParserError>(())
 /// ```
 #[must_use]
 pub fn stored_forms<N: WalkMut>(mut node: N) -> N {
-    let _ = walk_mut(&mut node, &mut Forms);
+    stored_predicates::compare(&mut node);
+    respell(&mut node);
     node
+}
+
+/// Writes each `NOT (EXISTS (...))` and each function name in `node` as
+/// [`stored_forms`] does.
+pub(crate) fn respell<N: WalkMut>(node: &mut N) {
+    let _ = walk_mut(node, &mut Forms);
 }
 
 /// Rewrites each expression and each function in `FROM`.

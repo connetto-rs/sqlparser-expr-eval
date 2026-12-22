@@ -21,7 +21,8 @@ use crate::{
     predicate::{normalize_identifier, string_value},
     range_names::drop_invented_ranges,
     scalar::number_literal,
-    stored_forms::stored_forms,
+    stored_forms::respell,
+    stored_predicates,
     syntax::{signed_number, unnest},
 };
 
@@ -77,7 +78,8 @@ use crate::{
 /// `docs_1` of `FROM docs docs_1`, is dropped where the table's own name
 /// reaches the same range from every reference in its scope.
 ///
-/// The result is then read through [`stored_forms`].
+/// The result is read through [`stored_forms`](crate::stored_forms), a range
+/// or list as the comparisons it is stored as before their casts are read.
 ///
 /// # Errors
 ///
@@ -87,6 +89,7 @@ pub fn bare_literals<C: Context>(
     destination: Option<&DataType>,
     context: &mut C,
 ) -> Result<Expr, C::Error> {
+    stored_predicates::compare(&mut expression);
     let mut writer = Writer { context, scopes: Vec::new() };
     let walked = walk_mut(&mut expression, &mut writer);
     writer.leave();
@@ -100,7 +103,8 @@ pub fn bare_literals<C: Context>(
     {
         uncast(&mut expression);
     }
-    Ok(stored_forms(expression))
+    respell(&mut expression);
+    Ok(expression)
 }
 
 /// What a droppable cast casts.

@@ -1,16 +1,17 @@
 //! Spellings PostgreSQL stores alike read as one.
 
+use sql_values::postgres::BuiltinType;
 use sqlparser::{
     ast::{Query, Statement},
-    dialect::{Dialect, PostgreSqlDialect, SnowflakeDialect},
+    dialect::{Dialect, PostgreSqlDialect, SQLiteDialect, SnowflakeDialect},
     parser::Parser,
 };
-use sqlparser_expr_eval::{Unresolved, bare_literals, minimal_parentheses, stored_forms};
+use sqlparser_expr_eval::{Type, Unresolved, bare_literals, minimal_parentheses, stored_forms};
 
-#[expect(dead_code, reason = "the forms read no context")]
+#[expect(dead_code, reason = "the forms read no callee")]
 mod common;
 
-use common::parse;
+use common::{Ctx, column, parse};
 
 fn query(dialect: &dyn Dialect, sql: &str) -> Query {
     let statements = Parser::parse_sql(dialect, sql).expect("parses");
@@ -23,6 +24,272 @@ fn query(dialect: &dyn Dialect, sql: &str) -> Query {
 fn assert_forms(spelled: &str, read: &str) {
     assert_eq!(stored_forms(parse(spelled)), parse(read), "{spelled}");
     assert_eq!(bare_literals(parse(spelled), None, &mut Unresolved), Ok(parse(read)), "{spelled}");
+}
+
+/// Asserts that `written` reads as `stored`, up to the parentheses its SQL
+/// needs none of, and that the result reads as itself.
+fn assert_stored(written: &str, stored: &str) {
+    let read = minimal_parentheses(stored_forms(parse(written)));
+    assert_eq!(read, minimal_parentheses(stored_forms(parse(stored))), "{written}");
+    assert_eq!(read, minimal_parentheses(parse(stored)), "{written} reads as stored");
+    assert_eq!(parse(&read.to_string()), read, "{written} parses back");
+}
+
+/// PostgreSQL 18.7 prints each second spelling for the first.
+#[test]
+fn a_range_reads_as_the_two_comparisons_postgresql_stores() {
+    for (written, stored) in [
+        ("first BETWEEN second AND third", "((first >= second) AND (first <= third))"),
+        ("first NOT BETWEEN second AND third", "((first < second) OR (first > third))"),
+        ("NOT first BETWEEN second AND third", "(NOT ((first >= second) AND (first <= third)))"),
+        ("first BETWEEN 1 AND 10", "((first >= 1) AND (first <= 10))"),
+        (
+            "flag AND first BETWEEN 1 AND 10 AND other",
+            "(flag AND ((first >= 1) AND (first <= 10)) AND other)",
+        ),
+        (
+            "flag OR first NOT BETWEEN 1 AND 10 OR other",
+            "(flag OR ((first < 1) OR (first > 10)) OR other)",
+        ),
+        (
+            "first + 1 BETWEEN second AND third",
+            "(((first + 1) >= second) AND ((first + 1) <= third))",
+        ),
+        (
+            "flag BETWEEN (first = second) AND (first < third)",
+            "((flag >= (first = second)) AND (flag <= (first < third)))",
+        ),
+        ("(first BETWEEN 1 AND 2) IS NULL", "(((first >= 1) AND (first <= 2)) IS NULL)"),
+        (
+            "first BETWEEN second AND third AND first BETWEEN 1 AND 2",
+            "(((first >= second) AND (first <= third)) AND ((first >= 1) AND (first <= 2)))",
+        ),
+    ] {
+        assert_stored(written, stored);
+    }
+}
+
+/// PostgreSQL 18.7 prints each second spelling for the first.
+#[test]
+fn a_list_over_columns_reads_as_the_comparisons_postgresql_stores() {
+    for (written, stored) in [
+        ("first IN (second, third)", "((first = second) OR (first = third))"),
+        ("first NOT IN (second, third)", "((first <> second) AND (first <> third))"),
+        ("NOT first IN (second, third)", "(NOT ((first = second) OR (first = third)))"),
+        ("first IN (second)", "(first = second)"),
+        ("first NOT IN (second)", "(first <> second)"),
+        ("first IN (1)", "(first = 1)"),
+        ("first IN (1, second)", "((first = 1) OR (first = second))"),
+        ("first IN (second, 1)", "((first = second) OR (first = 1))"),
+        ("first IN (abs(second), 2)", "((first = abs(second)) OR (first = 2))"),
+        ("(first) IN ((second), 2)", "((first = second) OR (first = 2))"),
+        ("first IN (1+1, 2+second)", "((first = (1 + 1)) OR (first = (2 + second)))"),
+        ("flag IN (first = second, other)", "((flag = (first = second)) OR (flag = other))"),
+        (
+            "flag OR (first IN (second, third) OR other)",
+            "(flag OR (((first = second) OR (first = third)) OR other))",
+        ),
+        ("(first NOT IN (second, 2)) IS NULL", "(((first <> second) AND (first <> 2)) IS NULL)"),
+        ("a IN (b, (SELECT max(x) FROM m))", "((a = b) OR (a = (SELECT max(x) FROM m)))"),
+        ("a IN (b + (SELECT max(x) FROM m), c)", "((a = (b + (SELECT max(x) FROM m))) OR (a = c))"),
+    ] {
+        assert_stored(written, stored);
+    }
+}
+
+/// PostgreSQL 18.7 stores the elements naming no column first, as one array
+/// `x IN (1, 2)` is stored as.
+#[test]
+fn the_elements_naming_no_column_stay_one_list() {
+    for (written, read) in [
+        ("first IN (1, 2, second)", "(first IN (1, 2)) OR (first = second)"),
+        ("first IN (1, second, 2)", "(first IN (1, 2)) OR (first = second)"),
+        (
+            "first IN (second, 1, 2, third)",
+            "((first IN (1, 2)) OR (first = second)) OR (first = third)",
+        ),
+        (
+            "first NOT IN (1, 2, second, third)",
+            "((first NOT IN (1, 2)) AND (first <> second)) AND (first <> third)",
+        ),
+    ] {
+        assert_stored(written, read);
+    }
+}
+
+/// PostgreSQL 18.7 prints each second spelling for the first.
+#[test]
+fn a_null_safe_equality_reads_as_the_negation_postgresql_stores() {
+    for (written, stored) in [
+        ("first IS NOT DISTINCT FROM second", "(NOT (first IS DISTINCT FROM second))"),
+        ("NOT first IS NOT DISTINCT FROM second", "(NOT (NOT (first IS DISTINCT FROM second)))"),
+        (
+            "(first IS NOT DISTINCT FROM second) IS NULL",
+            "((NOT (first IS DISTINCT FROM second)) IS NULL)",
+        ),
+        (
+            "first IS NOT DISTINCT FROM second AND flag",
+            "((NOT (first IS DISTINCT FROM second)) AND flag)",
+        ),
+        (
+            "flag IS NOT DISTINCT FROM first BETWEEN 1 AND 2",
+            "(NOT (flag IS DISTINCT FROM ((first >= 1) AND (first <= 2))))",
+        ),
+        ("first IS NOT DISTINCT FROM NULL", "(first IS NULL)"),
+        ("(NULL) IS NOT DISTINCT FROM first", "(first IS NULL)"),
+        ("first IS DISTINCT FROM NULL", "(first IS NOT NULL)"),
+        ("first IS DISTINCT FROM second", "(first IS DISTINCT FROM second)"),
+    ] {
+        assert_stored(written, stored);
+    }
+}
+
+/// PostgreSQL 18.7 prints each second spelling for the first.
+#[test]
+fn a_predicate_beside_a_comparison_reads_as_postgresql_stores_it() {
+    for comparison in ["=", "<>", "<", ">", "<=", ">="] {
+        for (condition, stored) in [
+            ("first BETWEEN second AND third", "((first >= second) AND (first <= third))"),
+            ("first NOT BETWEEN second AND third", "((first < second) OR (first > third))"),
+            ("first IN (second, third)", "((first = second) OR (first = third))"),
+            ("first NOT IN (second, third)", "((first <> second) AND (first <> third))"),
+        ] {
+            assert_stored(
+                &format!("flag {comparison} {condition}"),
+                &format!("(flag {comparison} {stored})"),
+            );
+            assert_stored(
+                &format!("{condition} {comparison} flag"),
+                &format!("({stored} {comparison} flag)"),
+            );
+        }
+        assert_stored(
+            &format!("flag IS NOT DISTINCT FROM other {comparison} last"),
+            &format!("(NOT (flag IS DISTINCT FROM (other {comparison} last)))"),
+        );
+        assert_stored(
+            &format!("flag {comparison} other IS NOT DISTINCT FROM last"),
+            &format!("(NOT ((flag {comparison} other) IS DISTINCT FROM last))"),
+        );
+    }
+}
+
+/// PostgreSQL 18.7 stores each list of an outer column's names as an array,
+/// and each list of the `SELECT`'s own as comparisons.
+#[test]
+fn a_nested_list_reads_as_comparisons_over_the_columns_of_its_own_select() {
+    for (written, stored) in [
+        ("m.x IN (m.y, m.id)", "((m.x = m.y) OR (m.x = m.id))"),
+        ("m.x IN (public.m.y, m.id)", "((m.x = public.m.y) OR (m.x = m.id))"),
+        (
+            "m.x IN (M.y, n.id, s.z, f.v, q.w, j.k, u.e)",
+            "m.x = M.y OR m.x = n.id OR m.x = s.z OR m.x = f.v OR m.x = q.w OR m.x = j.k OR m.x = u.e",
+        ),
+        ("m.x IN (other.w, b.k)", "m.x IN (other.w, b.k)"),
+        ("m.x IN (m.y, t.k)", "m.x = m.y OR m.x = t.k"),
+        ("m.x IN (m.y, docs.a)", "((m.x = m.y) OR (m.x = docs.a))"),
+        ("x IN (y, a)", "x IN (y, a)"),
+        ("m.user_id IN (docs.owner, docs.editor)", "m.user_id IN (docs.owner, docs.editor)"),
+        ("m.x IN (m.y, docs.a, docs.b)", "m.x IN (m.y, docs.a, docs.b)"),
+        ("x IN (y)", "x = y"),
+    ] {
+        let nested = |condition: &str| {
+            format!(
+                "EXISTS (SELECT 1 FROM m, (other AS q JOIN n ON true) JOIN (SELECT 1 AS z) s \
+                 ON true, LATERAL f(1), (a CROSS JOIN b) AS j, unnest(ARRAY[1]) AS u(e), \
+                 XMLTABLE('/r' PASSING '<r/>' COLUMNS k INT) AS t WHERE {condition})"
+            )
+        };
+        assert_stored(&nested(written), &nested(stored));
+    }
+}
+
+/// PostgreSQL 18.7 stores the lists of each query so.
+#[test]
+fn a_bare_name_reads_as_a_column_where_no_query_encloses_its_own() {
+    for (written, stored) in [
+        ("SELECT x FROM m WHERE x IN (y, z)", "SELECT x FROM m WHERE x = y OR x = z"),
+        ("SELECT x FROM m ORDER BY x IN (y, z)", "SELECT x FROM m ORDER BY x = y OR x = z"),
+        (
+            "WITH c AS (SELECT x FROM m WHERE x IN (y, z)) SELECT x FROM c",
+            "WITH c AS (SELECT x FROM m WHERE x = y OR x = z) SELECT x FROM c",
+        ),
+        (
+            "SELECT x FROM (SELECT x FROM m WHERE x IN (y, z)) s",
+            "SELECT x FROM (SELECT x FROM m WHERE x = y OR x = z) s",
+        ),
+        (
+            "SELECT x FROM m WHERE x IN (y, z) UNION SELECT x FROM n WHERE n.x IN (n.y, z)",
+            "SELECT x FROM m WHERE x = y OR x = z UNION SELECT x FROM n WHERE n.x = n.y OR n.x = z",
+        ),
+        (
+            "SELECT 1 FROM s, LATERAL (SELECT 1 FROM m WHERE x IN (y, z) OR m.x IN (m.y, m.z)) l",
+            "SELECT 1 FROM s, LATERAL (SELECT 1 FROM m WHERE x IN (y, z) OR (m.x = m.y OR m.x = m.z)) l",
+        ),
+        (
+            "SELECT 1 FROM s, LATERAL (SELECT 1 FROM (SELECT 1 FROM m WHERE x IN (y, z)) t) l",
+            "SELECT 1 FROM s, LATERAL (SELECT 1 FROM (SELECT 1 FROM m WHERE x IN (y, z)) t) l",
+        ),
+    ] {
+        let read = |sql| minimal_parentheses(stored_forms(query(&PostgreSqlDialect {}, sql)));
+        assert_eq!(read(written), query(&PostgreSqlDialect {}, stored), "{written}");
+    }
+}
+
+/// PostgreSQL 18.7 stores the first four as arrays and the rows column by
+/// column.
+#[test]
+fn a_list_of_no_column_and_a_row_stay() {
+    for kept in [
+        "first IN (1, 2)",
+        "first NOT IN (1, 2)",
+        "first IN (1 + 1, 2)",
+        "k IN (current_user, current_schema)",
+        "first IN (SELECT x FROM m)",
+        "first = ANY (ARRAY[second, third])",
+        "(first, second) IN ((second, third), (3, 4))",
+        "row(first) IN (row(1), row(second))",
+        "(first, second) IS NOT DISTINCT FROM (1, 2)",
+        "(first, second) IS DISTINCT FROM (1, 2)",
+        "(first, second) BETWEEN (1, 2) AND (3, 4)",
+    ] {
+        assert_eq!(stored_forms(parse(kept)), parse(kept), "{kept}");
+    }
+}
+
+#[test]
+fn an_empty_list_stays() {
+    let read = |sql| query(&SQLiteDialect {}, sql);
+    assert_eq!(stored_forms(read("SELECT x IN () FROM m")), read("SELECT x IN () FROM m"));
+}
+
+/// PostgreSQL 18.7 prints each second spelling for the first over a `text`
+/// column `k`, a `text` column `k2` and a `date` column `dt`.
+#[test]
+fn the_literals_of_a_written_predicate_read_as_the_stored_ones() {
+    let builtin = |ty| column(Type::Builtin(ty), true);
+    let read = |sql| {
+        let mut table = Ctx::with_columns(vec![
+            ("k".to_string(), builtin(BuiltinType::Text)),
+            ("k2".to_string(), builtin(BuiltinType::Text)),
+            ("dt".to_string(), builtin(BuiltinType::Date)),
+        ]);
+        minimal_parentheses(bare_literals(parse(sql), None, &mut table).expect("resolves"))
+    };
+    for (written, stored) in [
+        ("k BETWEEN 'a' AND 'b'", "((k >= 'a'::text) AND (k <= 'b'::text))"),
+        (
+            "dt NOT BETWEEN '2020-01-01'::date AND '2020-02-01'",
+            "((dt < '2020-01-01'::date) OR (dt > '2020-02-01'::date))",
+        ),
+        ("k IN ('a')", "(k = 'a'::text)"),
+        ("k IN ('a'::text, k2)", "((k = 'a'::text) OR (k = k2))"),
+        ("k IN ('a', k2, 'b')", "((k = ANY (ARRAY['a'::text, 'b'::text])) OR (k = k2))"),
+        ("k IS NOT DISTINCT FROM 'a'", "(NOT (k IS DISTINCT FROM 'a'::text))"),
+    ] {
+        assert_eq!(read(written), read(stored), "{written}");
+        assert!(!read(stored).to_string().contains("::"), "{stored}");
+    }
 }
 
 /// PostgreSQL 18.7 prints each first spelling for the second.
