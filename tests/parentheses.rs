@@ -33,6 +33,29 @@ fn parentheses_the_grammar_does_not_need_are_dropped() {
     }
 }
 
+/// PostgreSQL 18.7 applies `NOT` last in each of these without the pair.
+#[test]
+fn a_negated_exists_under_another_operator_keeps_its_parentheses() {
+    for kept in [
+        "(NOT EXISTS (SELECT 1)) IS NULL",
+        "(NOT EXISTS (SELECT 1)) = false",
+        "(NOT EXISTS (SELECT 1)) IS DISTINCT FROM a",
+        "EXISTS (SELECT 1 WHERE (NOT EXISTS (SELECT 2)) IS NULL)",
+        "NOT EXISTS (SELECT 1 WHERE (NOT EXISTS (SELECT 2)) IS NULL)",
+    ] {
+        assert_minimal(kept, kept);
+    }
+    for (stored, written) in [
+        ("(NOT EXISTS (SELECT 1))", "NOT EXISTS (SELECT 1)"),
+        ("(NOT EXISTS (SELECT 1)) AND ((a = 1))", "NOT EXISTS (SELECT 1) AND a = 1"),
+        ("(a = 1) OR (NOT EXISTS (SELECT 1))", "a = 1 OR NOT EXISTS (SELECT 1)"),
+        ("((NOT EXISTS (SELECT 1))) IS NULL", "(NOT EXISTS (SELECT 1)) IS NULL"),
+        ("NOT (NOT EXISTS (SELECT 1))", "NOT NOT EXISTS (SELECT 1)"),
+    ] {
+        assert_minimal(stored, written);
+    }
+}
+
 fn query(sql: &str) -> Query {
     let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql).expect("parses");
     let [Statement::Query(query)] = statements.as_slice() else {

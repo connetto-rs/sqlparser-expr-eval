@@ -24,8 +24,8 @@ use sqlparser::{
 use sqlparser_walk::{Walk, WalkMut, walk, walk_expressions, walk_expressions_mut, walk_mut};
 
 use crate::{
-    Evaluation, Unresolved, forward::evaluate, guarantees::Guarantees, support::row_call_arguments,
-    syntax::unnest,
+    Context, Evaluation, Unresolved, call_arguments, forward::evaluate, guarantees::Guarantees,
+    support::row_call_arguments, syntax::unnest,
 };
 
 /// What a name a filter writes like a column's stands for.
@@ -131,6 +131,17 @@ pub trait Columns {
         false
     }
 
+    /// The catalog resolving the calls a condition or a clause makes, `None`
+    /// when no call resolves. [`clause_implies`] asks its
+    /// [`Context::call_resolution`] whether a call runs the same function on
+    /// the same value with a string literal argument written without its
+    /// cast. The calls name the columns of the tested row as [`renamed`]
+    /// does, or in a set expression as written. A call that does not resolve
+    /// keeps its casts.
+    fn call_context(&self) -> Option<impl Context<Error = Infallible>> {
+        None::<Unresolved>
+    }
+
     /// Whether every row meeting each condition `beside` gives meets
     /// `condition`, by what the constraints of the row's table hold of its
     /// columns, both naming those columns as [`renamed`] does.
@@ -228,8 +239,9 @@ impl<'e, T> Condition<'e, T> {
 
 /// `condition` with each column it tests named as a filter naming columns
 /// as `columns` does names it, each call `columns` inlines written as its
-/// value and each enum label written bare where the other operand fixes its
-/// type, or `None` when the filter names some column it tests by no name.
+/// value, each enum label written bare where the other operand fixes its
+/// type and each string literal argument written bare where its call reads
+/// it alike, or `None` when the filter names some column it tests by no name.
 pub fn stated<C: Columns>(columns: &C, condition: &Expr) -> Option<Expr> {
     renamed(
         condition,
@@ -238,7 +250,7 @@ pub fn stated<C: Columns>(columns: &C, condition: &Expr) -> Option<Expr> {
         |_| None,
         |call| columns.inlined(call),
     )
-    .map(|renamed| untyped_labels(renamed, columns))
+    .map(|renamed| bare_arguments(columns, untyped_labels(renamed, columns)))
 }
 
 /// Whether every row `clause` admits meets `condition`, when the row also
@@ -249,7 +261,10 @@ pub fn stated<C: Columns>(columns: &C, condition: &Expr) -> Option<Expr> {
 /// meeting it, when it implies the condition in every arm or
 /// for every value it lists or in one of its conjuncts, or when it implies
 /// each conjunct, one arm or the equality with one value `condition` lists.
-/// A list is written `x IN (v, ...)` or `x = ANY (ARRAY[v, ...])`.
+/// A list is written `x IN (v, ...)` or `x = ANY (ARRAY[v, ...])`. A string
+/// literal argument reads alike with and without its cast where
+/// [`Columns::call_context`] resolves both calls to the same function on the
+/// same value.
 ///
 /// # Errors
 ///
@@ -285,7 +300,7 @@ pub fn clause_implies<C: Columns>(
         && let Some((row, members)) = membership(clause)
         && row.len() == operands.len()
         && row_meets(columns, row, operands, context)
-        && is_within(columns, &members, wider)?
+        && is_within(columns, &bare_set(columns, &members), &bare_set(columns, wider))?
     {
         return Ok(true);
     }
@@ -293,7 +308,7 @@ pub fn clause_implies<C: Columns>(
         && let Some((row, excluded)) = exclusion(clause)
         && row.len() == operands.len()
         && row_meets(columns, row, operands, context)
-        && columns.is_set_within(narrower, &excluded)?
+        && columns.is_set_within(&bare_set(columns, narrower), &bare_set(columns, &excluded))?
     {
         return Ok(true);
     }
@@ -347,9 +362,10 @@ pub fn clause_implies<C: Columns>(
     Ok(false)
 }
 
-/// `clause` with each column of the tested row named by its stored name and
-/// each enum label written bare where the other operand fixes its type, as
-/// [`clause_implies`] compares it with a stated condition.
+/// `clause` with each column of the tested row named by its stored name,
+/// each enum label written bare where the other operand fixes its type and
+/// each string literal argument written bare where its call reads it alike,
+/// as [`clause_implies`] compares it with a stated condition.
 fn as_written<C: Columns>(columns: &C, clause: &Expr) -> Option<Expr> {
     renamed(
         clause,
@@ -358,7 +374,45 @@ fn as_written<C: Columns>(columns: &C, clause: &Expr) -> Option<Expr> {
         |_| None,
         |_| None,
     )
-    .map(|written| untyped_labels(written, columns))
+    .map(|written| bare_arguments(columns, untyped_labels(written, columns)))
+}
+
+/// `expression` with the cast of each string literal argument dropped where
+/// [`call_arguments::bare`] drops it under [`Columns::call_context`].
+fn bare_arguments<C: Columns>(columns: &C, mut expression: Expr) -> Expr {
+    if casts_literal(&expression)
+        && let Some(mut context) = columns.call_context()
+    {
+        let _ = walk_expressions_mut(&mut expression, |node| {
+            let Ok(()) = call_arguments::bare(node, &mut context);
+            ControlFlow::<Infallible>::Continue(())
+        });
+    }
+    expression
+}
+
+/// The set expression `set` as [`bare_arguments`] writes it.
+fn bare_set<'e, C: Columns>(columns: &C, set: &'e Expr) -> Cow<'e, Expr> {
+    if casts_literal(set) {
+        Cow::Owned(bare_arguments(columns, set.clone()))
+    } else {
+        Cow::Borrowed(set)
+    }
+}
+
+/// Whether `expression` casts a string literal anywhere.
+fn casts_literal(expression: &Expr) -> bool {
+    walk_expressions(expression, |node| {
+        if let Expr::Cast { expr, .. } = node
+            && let Expr::Value(value) = unnest(expr)
+            && string_value(&value.value).is_some()
+        {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
 }
 
 /// The conjuncts of `clause` and `context`, each naming the tested row's
@@ -1807,7 +1861,7 @@ fn row_meets<C: Columns>(
                 }
             }
             Operand::Value(stated) => {
-                unnest(value) == unnest(stated)
+                bare_set(columns, unnest(value)) == bare_set(columns, unnest(stated))
                     || is_column(value)
                         && columns.tested(value).is_some_and(|tested| {
                             pinnable(columns, stated)

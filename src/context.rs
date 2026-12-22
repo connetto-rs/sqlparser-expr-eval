@@ -529,8 +529,8 @@ pub trait Context {
     }
 
     /// Resolves a function call at its original occurrence, or as
-    /// [`crate::bare_literals`] writes its arguments, `None` when the
-    /// context does not resolve it.
+    /// [`crate::bare_literals`] or [`crate::predicate::clause_implies`]
+    /// writes its arguments, `None` when the context does not resolve it.
     ///
     /// # Errors
     /// Returns the catalog's resolution error.
