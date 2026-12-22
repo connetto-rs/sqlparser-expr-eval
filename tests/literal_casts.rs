@@ -622,7 +622,7 @@ fn a_range_name_invented_for_a_repeated_table_is_dropped() {
         ),
         (
             "EXISTS (SELECT 1 FROM ((docs docs_1 JOIN charms ON ((charms.luck = docs_1.luck))) JOIN charms c2 ON ((c2.team = docs_1.owner))))",
-            "EXISTS (SELECT 1 FROM ((docs JOIN charms ON ((charms.luck = docs.luck))) JOIN charms c2 ON ((c2.team = docs.owner))))",
+            "EXISTS (SELECT 1 FROM ((docs JOIN charms ON ((charms.luck = docs.luck))) JOIN charms AS c2 ON ((c2.team = docs.owner))))",
         ),
         (
             "EXISTS (SELECT 1 FROM docs docs_1 WHERE (docs_1.* IS NOT NULL))",
@@ -666,11 +666,11 @@ fn a_range_name_the_bare_table_name_would_rebind_is_kept() {
         ),
         (
             "EXISTS (SELECT 1 FROM (docs docs_1 JOIN charms ON ((charms.luck = docs_1.luck))) WHERE (docs_1.owner = docs.owner))",
-            "EXISTS (SELECT 1 FROM (docs docs_1 JOIN charms ON ((charms.luck = docs_1.luck))) WHERE (docs_1.owner = docs.owner))",
+            "EXISTS (SELECT 1 FROM (docs AS docs_1 JOIN charms ON ((charms.luck = docs_1.luck))) WHERE (docs_1.owner = docs.owner))",
         ),
         (
             "EXISTS (SELECT 1 FROM (docs docs_1 JOIN docs docs_2 ON ((docs_2.luck = docs_1.luck))))",
-            "EXISTS (SELECT 1 FROM (docs docs_1 JOIN docs docs_2 ON ((docs_2.luck = docs_1.luck))))",
+            "EXISTS (SELECT 1 FROM (docs AS docs_1 JOIN docs AS docs_2 ON ((docs_2.luck = docs_1.luck))))",
         ),
         (
             "EXISTS (SELECT 1 FROM docs docs_1 WHERE EXISTS (SELECT 1 FROM ledger docs_1 WHERE docs_1.owner = 'x'))",
