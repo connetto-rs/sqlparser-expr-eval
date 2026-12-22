@@ -5451,7 +5451,7 @@ mod tests {
     fn a_null_only_array_keeps_only_the_null_outcome() {
         let context = || {
             ColumnContext::new()
-                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Numeric(None)))))
+                .with_column("x", unknown_column(Some(Type::Builtin(BuiltinType::Text))))
         };
         // `ANY` over `NULL` alone is `NULL` everywhere.
         let guarantees = implied_with(context(), &parse("x = ANY (ARRAY[NULL])"), Outcomes::TRUE);

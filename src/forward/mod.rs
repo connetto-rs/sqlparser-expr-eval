@@ -79,14 +79,14 @@ fn root_conversion<C: Context>(
     evaluation: Evaluation<C::Type>,
     conversion: &crate::Coercion<C::Cast, C::Type>,
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    let parsing = evaluation.parsing();
+    let parsing = evaluation.parsing().clone();
     let (converted, read) = crate::coercion::read(context, evaluation, conversion, false)?;
     let read = if dialect.resolves_operators_while_parsing() {
         read
     } else {
         crate::raises::Parsing::default()
     };
-    Ok(converted.with_parsing(parsing | read))
+    Ok(converted.with_parsing(parsing.then(read)))
 }
 
 /// Evaluates borrowed comparison operands using the selected operator.
@@ -145,6 +145,7 @@ pub(super) fn evaluate_comparison_within<C: Context>(
         volatility: crate::Volatility::Immutable,
         last_volatility: crate::Volatility::Immutable,
         parsing: crate::raises::Parsing::default(),
+        ordered: true,
     };
     let left_value = forward(&mut state, left)?;
     let right_value = forward(&mut state, right)?;
@@ -206,6 +207,7 @@ pub fn evaluate_with_facts<'expression, C: Context>(
         volatility: crate::Volatility::Immutable,
         last_volatility: crate::Volatility::Immutable,
         parsing: crate::raises::Parsing::default(),
+        ordered: true,
     };
     let mut evaluation = forward(&mut state, expression)?;
     if let Some(conversion) = state.context.root_conversion(expression)? {
@@ -241,6 +243,7 @@ pub(super) fn pushed_cast_volatility<C: Context>(
         volatility: crate::Volatility::Immutable,
         last_volatility: crate::Volatility::Immutable,
         parsing: crate::raises::Parsing::default(),
+        ordered: true,
     };
     Ok(arrays::pushed_cast(&mut state, occurrence, operand, data_type)?.map(|_| state.volatility))
 }
@@ -266,6 +269,7 @@ pub(super) fn evaluate_within<C: Context>(
         volatility: crate::Volatility::Immutable,
         last_volatility: crate::Volatility::Immutable,
         parsing: crate::raises::Parsing::default(),
+        ordered: true,
     };
     forward(&mut state, expression)
 }
@@ -286,6 +290,9 @@ pub(super) struct State<'a, C: Context> {
     last_volatility: crate::Volatility,
     /// What PostgreSQL may raise while it parses the node being read.
     parsing: crate::raises::Parsing,
+    /// Whether the node being read records what PostgreSQL may raise in the
+    /// order PostgreSQL parses it.
+    ordered: bool,
 }
 
 impl<C: Context> State<'_, C> {
@@ -300,7 +307,7 @@ impl<C: Context> State<'_, C> {
         C::Type: 'o,
     {
         let derived = self.row_collation(operands);
-        self.parsing |= derived.mismatch.parsing();
+        self.parse(derived.mismatch.parsing());
         derived
     }
 
@@ -320,7 +327,16 @@ impl<C: Context> State<'_, C> {
     /// Records what PostgreSQL may raise while it parses the node being
     /// read.
     pub(super) fn parse(&mut self, parsing: crate::raises::Parsing) {
-        self.parsing |= parsing;
+        let recorded = core::mem::take(&mut self.parsing);
+        self.parsing = if self.ordered { recorded.then(parsing) } else { recorded | parsing };
+    }
+
+    /// Records that PostgreSQL may refuse a subquery that may raise an
+    /// `error`, which its reading does not tell apart.
+    pub(super) fn unmodelled_query(&mut self, error: bool) {
+        if error {
+            self.parse(crate::raises::Parsing::unmodelled());
+        }
     }
 
     /// An untyped literal read as `target`, what the reading raises recorded
@@ -332,7 +348,7 @@ impl<C: Context> State<'_, C> {
     ) -> Evaluation<C::Type> {
         let (reading, parsing) = fold::read_unknown(evaluation, target, self.context);
         if self.dialect.resolves_operators_while_parsing() {
-            self.parsing |= parsing;
+            self.parse(parsing);
         }
         reading
     }
@@ -348,7 +364,7 @@ impl<C: Context> State<'_, C> {
     ) -> Result<Evaluation<C::Type>, C::Error> {
         let (converted, parsing) = crate::coercion::read(self.context, value, coercion, explicit)?;
         if self.dialect.resolves_operators_while_parsing() {
-            self.parsing |= parsing;
+            self.parse(parsing);
         }
         Ok(converted)
     }
@@ -357,9 +373,11 @@ impl<C: Context> State<'_, C> {
     /// common type, where the dialect resolves the common type while it
     /// parses, recorded for the node being read. Without a catalog the
     /// inputs join as `COALESCE`'s do, and over a catalog that declines the
-    /// common type, inputs in different type categories never join.
+    /// common type, inputs in different type categories never join. The
+    /// inputs are given in the order PostgreSQL joins them for `construct`.
     pub(super) fn no_common_type<'i>(
         &mut self,
+        construct: &str,
         inputs: impl IntoIterator<Item = &'i Evaluation<C::Type>> + Clone,
     ) -> Option<Evaluation<C::Type>>
     where
@@ -369,13 +387,14 @@ impl<C: Context> State<'_, C> {
             return None;
         }
         let sqlstate = if self.context.has_catalog() {
-            crate::postgres::mismatched_categories(inputs, self.context)
+            crate::postgres::mismatched_categories(inputs.clone(), self.context)
                 .then_some(pg::DATATYPE_MISMATCH)?
         } else {
-            crate::postgres::join_refusal(inputs, self.context)?
+            crate::postgres::join_refusal(inputs.clone(), self.context)?
         };
-        let refused = Evaluation::refused(None, sqlstate);
-        self.parse(refused.parsing());
+        let message = crate::refusal::common_type(construct, inputs, sqlstate, self.context);
+        let refused = Evaluation::refused(None, sqlstate, message);
+        self.parse(refused.parsing().clone());
         Some(refused)
     }
 
@@ -383,8 +402,13 @@ impl<C: Context> State<'_, C> {
     /// recorded for the node being read as [`Self::reinterpret_unknown`]
     /// records it, and a value of another built-in type or a domain over one
     /// refused where the dialect reads conditions while it parses, since no
-    /// cast a user may create converts it to `boolean`.
-    pub(super) fn as_condition(&mut self, evaluation: Evaluation<C::Type>) -> Evaluation<C::Type> {
+    /// cast a user may create converts it to `boolean`. `construct` is what
+    /// PostgreSQL calls the reader of the condition.
+    pub(super) fn as_condition(
+        &mut self,
+        construct: &str,
+        evaluation: Evaluation<C::Type>,
+    ) -> Evaluation<C::Type> {
         let boolean = crate::Type::Builtin(sql_values::postgres::BuiltinType::Boolean);
         match evaluation.scalar(self.context) {
             ScalarType::UnknownLiteral => self.reinterpret_unknown(evaluation, Some(&boolean)),
@@ -392,8 +416,9 @@ impl<C: Context> State<'_, C> {
             _ if crate::scalar::cast_target(evaluation.ty(), self.context).is_some()
                 && self.dialect.resolves_operators_while_parsing() =>
             {
-                let refused = Evaluation::refused(boolean, pg::DATATYPE_MISMATCH);
-                self.parse(refused.parsing());
+                let message = crate::refusal::condition(construct, evaluation.ty(), self.context);
+                let refused = Evaluation::refused(boolean, pg::DATATYPE_MISMATCH, message);
+                self.parse(refused.parsing().clone());
                 refused
             }
             _ => crate::support::as_condition(evaluation, self.context),
@@ -423,15 +448,20 @@ impl<C: Context> State<'_, C> {
             return None;
         }
         let boolean = crate::Type::Builtin(sql_values::postgres::BuiltinType::Boolean);
-        let refused = Evaluation::refused(boolean, pg::WRONG_OBJECT_TYPE);
-        self.parse(refused.parsing());
+        let message = "op ANY/ALL (array) requires array on right side".into();
+        let refused = Evaluation::refused(boolean, pg::WRONG_OBJECT_TYPE, Some(message));
+        self.parse(refused.parsing().clone());
         Some(refused)
     }
 
     /// `expression` read as a condition, as [`Self::as_condition`] reads it.
-    pub(super) fn condition(&mut self, expression: &Expr) -> Result<Evaluation<C::Type>, C::Error> {
+    pub(super) fn condition(
+        &mut self,
+        construct: &str,
+        expression: &Expr,
+    ) -> Result<Evaluation<C::Type>, C::Error> {
         let evaluation = forward(self, expression)?;
-        Ok(self.as_condition(evaluation))
+        Ok(self.as_condition(construct, evaluation))
     }
 
     /// `term` read by a pass of its own under `guarantees`, what it raises
@@ -443,7 +473,7 @@ impl<C: Context> State<'_, C> {
     ) -> Result<Evaluation<C::Type>, C::Error> {
         let evaluation =
             evaluate_within(term, self.dialect, self.context, guarantees, self.budget, self.cache)?;
-        self.parsing |= evaluation.parsing();
+        self.parse(evaluation.parsing().clone());
         Ok(evaluation)
     }
 }
@@ -458,7 +488,7 @@ fn forward<C: Context>(
     let expression = syntax::unnest(expression);
     if !state.cache.enabled() && state.facts.is_none() {
         let (evaluation, _) = forward_read(state, expression)?;
-        state.parsing |= evaluation.parsing();
+        state.parse(evaluation.parsing().clone());
         return Ok(evaluation);
     }
     let inherited_volatility =
@@ -468,7 +498,7 @@ fn forward<C: Context>(
     } else {
         forward_read(state, expression)?
     };
-    state.parsing |= evaluation.parsing();
+    state.parse(evaluation.parsing().clone());
     state.last_volatility = state.volatility;
     state.volatility = inherited_volatility.max(state.volatility);
     if recorded && let Some(facts) = state.facts.as_mut() {
@@ -566,9 +596,44 @@ fn read_expression<C: Context>(
     expression: &Expr,
 ) -> Result<(Evaluation<C::Type>, bool), C::Error> {
     let inherited = core::mem::take(&mut state.parsing);
+    let ordered = core::mem::replace(
+        &mut state.ordered,
+        reads_in_parse_order(state.context.has_catalog(), expression),
+    );
     let (evaluation, recorded) = read_node(state, expression)?;
-    let parsing = core::mem::replace(&mut state.parsing, inherited);
-    Ok((evaluation.with_parsing(parsing), recorded))
+    state.ordered = ordered;
+    let mut parsing = core::mem::replace(&mut state.parsing, inherited);
+    // An operator, a call or a name the reading gives no type may not exist.
+    if state.dialect.resolves_operators_while_parsing()
+        && evaluation.ty().is_none()
+        && evaluation.may_raise()
+        && !evaluation.parsing().refused
+    {
+        parsing = parsing.then(crate::raises::Parsing::unmodelled());
+    }
+    Ok((evaluation.after_parsing(parsing), recorded))
+}
+
+/// Whether reading `expression` records its refusals in the order PostgreSQL
+/// meets them, so that the first one recorded is the one it reports.
+fn reads_in_parse_order(catalog: bool, expression: &Expr) -> bool {
+    let row = |expr: &Expr| matches!(syntax::unnest(expr), Expr::Tuple(_) | Expr::Subquery(_));
+    match expression {
+        Expr::BinaryOp { left, right, .. }
+        | Expr::IsDistinctFrom(left, right)
+        | Expr::IsNotDistinctFrom(left, right) => !(row(left) && row(right)),
+        // PostgreSQL reads the type before the operand.
+        Expr::Cast { data_type, .. } => !crate::postgres::refuses_modifier(data_type),
+        // The catalog compares the members one by one, where PostgreSQL reads
+        // those that are no column as one array.
+        Expr::In { target: sqlparser::ast::InTarget::List(members), .. } => {
+            !catalog || members.len() < 2
+        }
+        // The catalog joins the results of a `CASE` before its conditions.
+        Expr::AnyOp { .. } | Expr::AllOp { .. } | Expr::Case { .. } => !catalog,
+        Expr::Function(call) => syntax::plain_arguments(call).is_some(),
+        _ => true,
+    }
 }
 
 fn read_node<C: Context>(
@@ -632,12 +697,47 @@ fn evaluate_node<C: Context>(
         return evaluate_resolvable(state, expression);
     }
     let refusal = state.context.parse_refusal(expression)?;
-    // The operands are still read, so that their refusals join the node's.
+    // The operands are still read, so that their refusals precede the node's.
     let evaluation = evaluate_resolvable(state, expression)?;
     let Some(sqlstate) = refusal else { return Ok(evaluation) };
-    let refused = Evaluation::refused(None, sqlstate);
-    state.parse(refused.parsing());
+    let message =
+        if state.parsing.refused { None } else { refusal_message(state, expression, sqlstate)? };
+    let refused = Evaluation::refused(None, sqlstate, message);
+    state.parse(refused.parsing().clone());
     Ok(refused)
+}
+
+/// The message of the refusal of `expression` the context reports with
+/// `sqlstate`, worded from the types of its operands where the context gives
+/// none.
+fn refusal_message<C: Context>(
+    state: &mut State<'_, C>,
+    expression: &Expr,
+    sqlstate: sqlstate::SqlState,
+) -> Result<Option<alloc::string::String>, C::Error> {
+    use crate::refusal::{Refused, binary_operator, operand_name, prefix_operator};
+    let message = state.context.parse_refusal_message(expression)?;
+    if message.is_some() {
+        return Ok(message);
+    }
+    Ok(match Refused::of(expression) {
+        Some(Refused::Binary(left, operator, right)) => {
+            let left = forward(state, left)?;
+            let right = forward(state, right)?;
+            let context = &*state.context;
+            binary_operator(
+                sqlstate,
+                operand_name(&left, context),
+                &operator,
+                operand_name(&right, context),
+            )
+        }
+        Some(Refused::Prefix(operator, operand)) => {
+            let operand = forward(state, operand)?;
+            prefix_operator(sqlstate, operator, operand_name(&operand, state.context))
+        }
+        None => None,
+    })
 }
 
 /// The forward evaluation of a node the context resolves.
@@ -1840,6 +1940,7 @@ mod tests {
             volatility: crate::Volatility::Immutable,
             last_volatility: crate::Volatility::Immutable,
             parsing: crate::raises::Parsing::default(),
+            ordered: true,
         };
         let limited = super::forward(&mut state, &expression).expect("context resolves");
         assert_eq!(limited.constant(), None);

@@ -6,7 +6,7 @@ use sqlparser::ast::{BinaryOperator, Expr};
 use sqlstate::pg;
 
 use super::{State, fold, forward, functions, resolved};
-use crate::{Context, Evaluation, Outcomes, Raises, Type, support};
+use crate::{Context, Evaluation, Outcomes, Raises, Type, raises::Parsing, support};
 
 /// The field readings of a row comparison combined under `AND` or `OR`.
 struct Chain {
@@ -51,7 +51,8 @@ pub(super) fn comparison<C: Context>(
         return Ok(Evaluation::raising(
             Type::Builtin(BuiltinType::Boolean),
             Some(pg::SYNTAX_ERROR),
-        ));
+        )
+        .with_parsing(Parsing::unmodelled()));
     }
     let mut chain = Chain::new(*op == BinaryOperator::Eq);
     for (left, right) in left.iter().zip(right) {
@@ -70,10 +71,10 @@ pub(super) fn resolved<C: Context>(
     right: &[&Expr],
 ) -> Result<Option<Evaluation<C::Type>>, C::Error> {
     if left.len() != right.len() {
-        return Ok(Some(Evaluation::raising(
-            Type::Builtin(BuiltinType::Boolean),
-            Some(pg::SYNTAX_ERROR),
-        )));
+        return Ok(Some(
+            Evaluation::raising(Type::Builtin(BuiltinType::Boolean), Some(pg::SYNTAX_ERROR))
+                .with_parsing(Parsing::unmodelled()),
+        ));
     }
     let Some(comparisons) = state.context.row_coercions(occurrence)? else {
         return resolved::unresolved_operands(state, left.iter().chain(right).copied());
@@ -108,7 +109,8 @@ pub(super) fn distinct<C: Context>(
         return Ok(Evaluation::raising(
             Type::Builtin(BuiltinType::Boolean),
             Some(pg::SYNTAX_ERROR),
-        ));
+        )
+        .with_parsing(Parsing::unmodelled()));
     }
     let mut chain = Chain::new(false);
     for (left, right) in left.iter().zip(right) {

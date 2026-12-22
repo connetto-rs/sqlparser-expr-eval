@@ -64,6 +64,10 @@ let read = |sql: &str| {
 assert!(!read("id NOT IN (1, NULL)")?.may_be_true());
 assert!(read("note = NULL")?.is_always_null());
 assert!(read("2147483647 + 1")?.always_raises());
+assert_eq!(
+    read("id = 'abc'")?.parse_refusal_message(),
+    Some("invalid input syntax for type integer: \"abc\""),
+);
 assert_eq!(read("7.0 / 2")?.constant().map(ToString::to_string).as_deref(), Some("3.5000000000000000"));
 
 let Ok(guarantees) = implied(

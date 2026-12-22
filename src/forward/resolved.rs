@@ -47,7 +47,7 @@ enum Common<Handle> {
     /// The common type and the inputs converted to it.
     Resolved(Type<Handle>, Vec<Evaluation<Handle>>),
     /// The construct PostgreSQL refuses while it parses it.
-    Refused(Evaluation<Handle>),
+    Refused(alloc::boxed::Box<Evaluation<Handle>>),
     /// The context does not resolve the common type, with the inputs where
     /// they were read to tell.
     Unresolved(Option<Vec<Evaluation<Handle>>>),
@@ -64,11 +64,16 @@ fn common<C: Context>(
     if resolution.inputs.len() != inputs.len() {
         return Ok(Common::Unresolved(None));
     }
+    // PostgreSQL reads every input before it converts one.
     let mut values = Vec::with_capacity(inputs.len());
-    for (expression, conversion) in inputs.iter().zip(&resolution.inputs) {
-        let value = forward(state, expression)?;
-        values.push(state.coerce(value, conversion, false)?);
+    for expression in inputs {
+        values.push(forward(state, expression)?);
     }
+    let values = values
+        .into_iter()
+        .zip(&resolution.inputs)
+        .map(|(value, conversion)| state.coerce(value, conversion, false))
+        .collect::<Result<_, _>>()?;
     Ok(Common::Resolved(resolution.target, values))
 }
 
@@ -79,18 +84,26 @@ fn mismatched_categories<C: Context>(
     kind: crate::CommonTypeKind,
     inputs: &[&Expr],
 ) -> Result<Common<C::Type>, C::Error> {
-    // An `IN` list without a common type compares each member alone.
-    if kind == crate::CommonTypeKind::Membership
-        || !state.dialect.resolves_operators_while_parsing()
-    {
+    if !state.dialect.resolves_operators_while_parsing() {
         return Ok(Common::Unresolved(None));
     }
+    let construct = match kind {
+        crate::CommonTypeKind::Array => "ARRAY",
+        crate::CommonTypeKind::Case => "CASE",
+        crate::CommonTypeKind::Coalesce => "COALESCE",
+        crate::CommonTypeKind::Greatest => "GREATEST",
+        crate::CommonTypeKind::Least => "LEAST",
+        // An `IN` list without a common type compares each member alone.
+        crate::CommonTypeKind::Membership | crate::CommonTypeKind::SetOperation => {
+            return Ok(Common::Unresolved(None));
+        }
+    };
     let mut values = Vec::with_capacity(inputs.len());
     for input in inputs {
         values.push(forward(state, input)?);
     }
-    Ok(match state.no_common_type(&values) {
-        Some(refused) => Common::Refused(refused),
+    Ok(match state.no_common_type(construct, &values) {
+        Some(refused) => Common::Refused(alloc::boxed::Box::new(refused)),
         None => Common::Unresolved(Some(values)),
     })
 }
@@ -107,7 +120,7 @@ fn common_call<C: Context>(
         arguments.iter().filter_map(crate::syntax::argument_expression).collect();
     let (target, values) = match common(state, kind, &inputs)? {
         Common::Resolved(target, values) => (target, values),
-        Common::Refused(refused) => return Ok(Some(refused)),
+        Common::Refused(refused) => return Ok(Some(*refused)),
         Common::Unresolved(values) => {
             let count = if kind == crate::CommonTypeKind::Coalesce { 1 } else { inputs.len() };
             return match values {
@@ -172,8 +185,8 @@ fn nullif<C: Context>(
         return unresolved_operands(state, [left]);
     };
     let left_value = forward(state, left)?;
-    let left_value = operand(state, left_value, resolution.left.as_ref())?;
     let right_value = forward(state, right)?;
+    let left_value = operand(state, left_value, resolution.left.as_ref())?;
     let right_value = operand(state, right_value, resolution.right.as_ref())?;
     let collation = state.derived_collation([&left_value, &right_value]);
     let comparison =
@@ -208,7 +221,7 @@ pub(super) fn evaluate<C: Context>(
             let inputs: Vec<&Expr> = array.elem.iter().collect();
             let (element, values) = match common(state, crate::CommonTypeKind::Array, &inputs)? {
                 Common::Resolved(element, values) => (element, values),
-                Common::Refused(refused) => return Ok(Some(refused)),
+                Common::Refused(refused) => return Ok(Some(*refused)),
                 Common::Unresolved(Some(values)) => {
                     return Ok(Some(unresolved_values(state, &values)));
                 }
@@ -387,9 +400,9 @@ pub(super) fn evaluate<C: Context>(
             };
             let value = forward(state, expr)?;
             let low_value = forward(state, low)?;
-            let high_value = forward(state, high)?;
             let low =
                 operator(state, &resolution.low, value.clone(), low_value, Some((expr, low)))?;
+            let high_value = forward(state, high)?;
             let high = operator(state, &resolution.high, value, high_value, Some((expr, high)))?;
             let outcomes = if *negated {
                 crate::support::or_outcomes(low.outcomes(), high.outcomes())
@@ -615,10 +628,10 @@ fn conditional<C: Context>(
             for branch in conditions {
                 let condition = forward(state, &branch.condition)?;
                 if tested.is_none() {
-                    state.as_condition(condition);
+                    state.as_condition("CASE/WHEN", condition);
                 }
             }
-            return Ok(Some(refused));
+            return Ok(Some(*refused));
         }
         Common::Unresolved(_) => {
             let input = tested.or_else(|| conditions.first().map(|branch| &branch.condition));
@@ -654,7 +667,7 @@ fn conditional<C: Context>(
                     resolution.as_ref(),
                 )?
             }
-            None => state.as_condition(condition),
+            None => state.as_condition("CASE/WHEN", condition),
         };
         raises |= condition.raises() | value.raises();
         if reachable && condition.may_be_true() {

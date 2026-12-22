@@ -10,7 +10,9 @@ use crate::{
     Raises,
     context::Context,
     domain::{Evaluation, Unlisted, Values},
-    forward::fold::{datetime_common, datetime_widened, datetime_widens, reinterpret_unknown},
+    forward::fold::{
+        datetime_common, datetime_widened, datetime_widens, literal_input_type, reinterpret_unknown,
+    },
     raises::Parsing,
     scalar::{ScalarType, TextRules, Type, ValueOrder},
     support,
@@ -72,18 +74,32 @@ pub(super) fn name_recognised<C: Context>(
         return None;
     }
     let first = argument_evaluations.first()?;
+    // `NULLIF` compares its arguments through `=` while PostgreSQL parses
+    // the call, where the others join theirs into a common type.
+    let mut parsing = Parsing::default();
+    if let ("nullif", [left, right]) = (name, argument_evaluations) {
+        let equals = &sqlparser::ast::BinaryOperator::Eq;
+        let compared = super::comparison::comparison(left.clone(), equals, right.clone(), context);
+        if compared.parsing.refused {
+            return Some(
+                Evaluation::raising(first.ty().cloned(), compared.raises.sqlstate())
+                    .with_parsing(compared.parsing),
+            );
+        }
+        parsing.unmodelled = compared.parsing.unmodelled;
+    }
     let Some((resolved, unsure)) = resolved_type(argument_evaluations, context) else {
-        // `NULLIF` compares through `=`, the others resolve a common type,
-        // both while PostgreSQL parses the call.
-        let refusal = if name == "nullif" {
-            pg::UNDEFINED_FUNCTION
-        } else {
-            unjoined(argument_evaluations, context)
-        };
-        return Some(Evaluation::refused(first.ty().cloned(), refusal));
+        let sqlstate = unjoined(argument_evaluations, context);
+        let construct = name.to_ascii_uppercase();
+        let message =
+            crate::refusal::common_type(&construct, argument_evaluations, sqlstate, context);
+        return Some(Evaluation::refused(first.ty().cloned(), sqlstate, message));
     };
     let ty = if name == "nullif"
-        && (first.scalar(context) == ScalarType::Date
+        && (matches!(first.scalar(context), ScalarType::Date | ScalarType::Integer(_))
+            && resolved.as_ref().is_some_and(|ty| {
+                ty.scalar(context) != ScalarType::Numeric && ty.scalar(context) != ScalarType::Float
+            })
             || matches!(
                 (first.ty(), resolved.as_ref()),
                 (
@@ -107,30 +123,34 @@ pub(super) fn name_recognised<C: Context>(
     // its input function cannot read refuses the whole call while
     // PostgreSQL parses it.
     let coerced: Vec<Evaluation<C::Type>>;
-    let arguments =
-        if argument_evaluations.iter().any(|argument| converts(argument, ty.as_ref(), context)) {
-            coerced = argument_evaluations
-                .iter()
-                .map(|argument| coerce(argument, ty.as_ref(), context))
-                .collect();
-            let unreadable = argument_evaluations
-                .iter()
-                .zip(&coerced)
-                .filter(|(argument, coerced)| {
-                    argument.scalar(context) == ScalarType::UnknownLiteral
-                        && coerced.always_raises()
-                })
-                .fold(Raises::Never, |unreadable, (_, coerced)| unreadable | coerced.raises());
-            if unreadable.may_raise() {
-                return Some(
-                    Evaluation::raising(ty, unreadable.sqlstate())
-                        .with_parsing(Parsing::refusing(unreadable)),
-                );
-            }
-            coerced.as_slice()
-        } else {
-            argument_evaluations
-        };
+    let arguments = if argument_evaluations
+        .iter()
+        .any(|argument| converts(argument, ty.as_ref(), context))
+    {
+        coerced = argument_evaluations
+            .iter()
+            .map(|argument| coerce(argument, ty.as_ref(), context))
+            .collect();
+        let unreadable = argument_evaluations
+            .iter()
+            .zip(&coerced)
+            .find(|(argument, coerced)| {
+                argument.scalar(context) == ScalarType::UnknownLiteral && coerced.always_raises()
+            })
+            .map(|(argument, coerced)| {
+                let input = ty.as_ref().map(|ty| literal_input_type(ty, context));
+                let message = crate::refusal::literal_input(argument, input.as_deref(), context);
+                Parsing::refusing(coerced.raises(), message)
+            });
+        if let Some(unreadable) = unreadable {
+            return Some(
+                Evaluation::raising(ty, unreadable.raises.sqlstate()).with_parsing(unreadable),
+            );
+        }
+        coerced.as_slice()
+    } else {
+        argument_evaluations
+    };
     // `NULLIF` compares its arguments through `=`, which PostgreSQL has
     // between no `text` and `varchar` arrays, both read as `text` here.
     let text_arrays = name == "nullif"
@@ -151,7 +171,7 @@ pub(super) fn name_recognised<C: Context>(
         "coalesce" => Some(coalesce(arguments, ty, raises)),
         _ => Some(extremum(name == "least", arguments, ty, raises, context)),
     }
-    .map(|evaluation| evaluation.with_derived_collation(collation, context))
+    .map(|evaluation| evaluation.with_parsing(parsing).with_derived_collation(collation, context))
 }
 
 /// The SQL value functions, keywords PostgreSQL reads as a value of a fixed

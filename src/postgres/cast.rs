@@ -47,7 +47,20 @@ pub(super) fn cast<C: Context>(
     let uncastable = (source.is_always_null() || source.always_raises())
         && !cast_exists(source.scalar(context), to.as_ref(), context)
         && cast_raises(source, to.as_ref(), context);
-    let mut parsing = if uncastable { Parsing::refusing(missing) } else { Parsing::default() };
+    let refuse_missing = || {
+        let message = crate::refusal::missing_cast(source.ty(), to.as_ref(), context);
+        Parsing::refusing(missing, message)
+    };
+    let mut parsing = if uncastable { refuse_missing() } else { Parsing::default() };
+    if !uncastable
+        && (to.is_none()
+            || (!source.scalar(context).is_text()
+                && !source.is_untyped()
+                && !cast_exists(source.scalar(context), to.as_ref(), context)
+                && cast_raises(source, to.as_ref(), context)))
+    {
+        parsing.unmodelled = true;
+    }
     let mut raises = source.raises();
     let mut null = source.may_be_null();
     let values = match source.values() {
@@ -67,21 +80,12 @@ pub(super) fn cast<C: Context>(
             };
             // A missing cast refuses every value of the type alike.
             if fold.raises == missing {
-                parsing |= Parsing::refusing(missing);
+                parsing.unmodelled = false;
+                parsing = parsing.then(refuse_missing());
             } else if source.scalar(context) == ScalarType::UnknownLiteral {
-                parsing |= match to.as_ref().and_then(Type::builtin) {
-                    // PostgreSQL reads the literal without the modifier and
-                    // checks it as the cast runs.
-                    Some(BuiltinType::Numeric(Some(_))) => {
-                        let unmodified = Type::Builtin(BuiltinType::Numeric(None));
-                        let input = scalar::cast_datums(listed, |datum| {
-                            scalar::cast(datum, source.ty(), Some(&unmodified), context)
-                        });
-                        let refused = !input.null && !input.undecided && input.values.is_empty();
-                        Parsing { raises: input.raises, refused }
-                    }
-                    _ => Parsing { raises: read, refused: !null && values.is_empty() },
-                };
+                let refused = !null && values.is_empty();
+                parsing =
+                    parsing.then(literal_parsing(source, to.as_ref(), read, refused, context));
             }
             values
         }
@@ -91,20 +95,7 @@ pub(super) fn cast<C: Context>(
         }
     };
     let mut evaluation = Evaluation::new(to, null, raises, values);
-    if evaluation.scalar(context) == ScalarType::Numeric
-        && evaluation.ty().and_then(Type::builtin) == Some(BuiltinType::Numeric(None))
-        && !evaluation.values().is_empty()
-    {
-        let scale = match source.scalar(context) {
-            ScalarType::Numeric | ScalarType::Integer(_) => source.numeric_scale_range().clone(),
-            ScalarType::Text(_) | ScalarType::UnknownLiteral => {
-                match source.constant_value() {
-                    Some(PgValue::Text(text)) => super::literal_numeric_scale(text),
-                    _ => crate::Interval::unbounded(),
-                }
-            }
-            _ => crate::Interval::unbounded(),
-        };
+    if let Some(scale) = cast_scale(source, &evaluation, context) {
         evaluation = evaluation.with_numeric_scale(scale);
     }
     match modifier(data_type) {
@@ -116,7 +107,11 @@ pub(super) fn cast<C: Context>(
         Modifier::Refused => {
             // PostgreSQL refuses the type itself while it parses, before it
             // reads the source.
-            return Evaluation::refused(evaluation.ty().cloned(), pg::INVALID_PARAMETER_VALUE);
+            return Evaluation::refused(
+                evaluation.ty().cloned(),
+                pg::INVALID_PARAMETER_VALUE,
+                crate::refusal::modifier(data_type),
+            );
         }
         Modifier::Numeric(typmod) => {
             let overflows = !source.is_always_null() && numeric_typmod_raises(source, typmod);
@@ -137,6 +132,60 @@ pub(super) fn cast<C: Context>(
         }
     }
     evaluation.with_parsing(parsing)
+}
+
+/// The scales `evaluation`, a cast of `source` to a `numeric` without a
+/// modifier, may hold, and `None` for any other cast.
+fn cast_scale<C: Context>(
+    source: &Evaluation<C::Type>,
+    evaluation: &Evaluation<C::Type>,
+    context: &C,
+) -> Option<crate::Interval<u32>> {
+    if evaluation.scalar(context) != ScalarType::Numeric
+        || evaluation.ty().and_then(Type::builtin) != Some(BuiltinType::Numeric(None))
+        || evaluation.values().is_empty()
+    {
+        return None;
+    }
+    Some(match source.scalar(context) {
+        ScalarType::Numeric | ScalarType::Integer(_) => source.numeric_scale_range().clone(),
+        ScalarType::Text(_) | ScalarType::UnknownLiteral => {
+            match source.constant_value() {
+                Some(PgValue::Text(text)) => super::literal_numeric_scale(text),
+                _ => crate::Interval::unbounded(),
+            }
+        }
+        _ => crate::Interval::unbounded(),
+    })
+}
+
+/// What PostgreSQL raises reading the untyped literal `source` as `to` while
+/// it parses, where the cast raises `read` and always does when `refused`.
+fn literal_parsing<C: Context>(
+    source: &Evaluation<C::Type>,
+    to: Option<&Type<C::Type>>,
+    read: Raises,
+    refused: bool,
+    context: &C,
+) -> Parsing {
+    // PostgreSQL reads the literal without the modifier and checks it as the
+    // cast runs.
+    let unmodified = Type::Builtin(BuiltinType::Numeric(None));
+    let (raises, refused, input) = match (to.and_then(Type::builtin), source.values()) {
+        (Some(BuiltinType::Numeric(Some(_))), Values::Listed(listed)) => {
+            let input = scalar::cast_datums(listed, |datum| {
+                scalar::cast(datum, source.ty(), Some(&unmodified), context)
+            });
+            let refused = !input.null && !input.undecided && input.values.is_empty();
+            (input.raises, refused, Some(&unmodified))
+        }
+        _ => (read, refused, to),
+    };
+    if refused && raises.may_raise() {
+        Parsing::refusing(raises, crate::refusal::literal_input(source, input, context))
+    } else {
+        Parsing::may(raises)
+    }
 }
 
 /// The values a cast of `source` to `to` takes when they are not listed. A
@@ -172,11 +221,16 @@ fn cast_array<C: Context>(
             | ScalarType::Other
     );
     if !readable {
-        return Evaluation::refused(array, pg::CANNOT_COERCE);
+        let message = crate::refusal::missing_cast(source.ty(), array.as_ref(), context);
+        return Evaluation::refused(array, pg::CANNOT_COERCE, message);
     }
     let target = match element_target(element, ty, context) {
         ElementTarget::Refused => {
-            return Evaluation::refused(array, pg::INVALID_PARAMETER_VALUE);
+            return Evaluation::refused(
+                array,
+                pg::INVALID_PARAMETER_VALUE,
+                crate::refusal::modifier(element),
+            );
         }
         ElementTarget::Unmodelled => None,
         ElementTarget::Cast(target) => Some(target),
@@ -185,14 +239,18 @@ fn cast_array<C: Context>(
         return Evaluation::null(array).with_raises(source.raises());
     }
     // A type the evaluator does not model may have no cast to the array.
-    let unmodelled = source.scalar(context).is_unmodelled();
+    let unmodelled = source.scalar(context).is_unmodelled() && !source.is_untyped();
     let (Some(target), Values::Listed(listed)) = (target, source.values()) else {
         return Evaluation::new(
             array,
             source.may_be_null(),
             Raises::Any,
             Values::Unlisted(Unlisted::any()),
-        );
+        )
+        .with_parsing(Parsing {
+            unmodelled: unmodelled || target.is_none(),
+            ..Parsing::default()
+        });
     };
     let fold = scalar::cast_datums(listed, |datum| scalar::array_cast(datum, target));
     let read = fold.raises | Raises::Any.when(unmodelled || fold.undecided_raise);
@@ -202,10 +260,12 @@ fn cast_array<C: Context>(
         Values::Listed(fold.values)
     };
     let null = source.may_be_null() || fold.null;
-    let parsing = if source.scalar(context) == ScalarType::UnknownLiteral {
-        Parsing { raises: read, refused: !null && values.is_empty() }
+    let untyped = source.scalar(context) == ScalarType::UnknownLiteral;
+    let parsing = if untyped && !null && values.is_empty() && read.may_raise() {
+        let message = crate::refusal::literal_input(source, array.as_ref(), context);
+        Parsing::refusing(read, message)
     } else {
-        Parsing::default()
+        Parsing { unmodelled, ..Parsing::may(read.when(untyped)) }
     };
     Evaluation::new(array, null, source.raises() | read, values).with_parsing(parsing)
 }
@@ -264,7 +324,12 @@ enum Modifier {
 
 /// Whether PostgreSQL refuses the modifier `data_type` states.
 pub(crate) fn refuses_modifier(data_type: &DataType) -> bool {
-    matches!(modifier(data_type), Modifier::Refused)
+    match data_type {
+        DataType::Array(definition) => {
+            scalar::array_element(definition).is_some_and(refuses_modifier)
+        }
+        _ => matches!(modifier(data_type), Modifier::Refused),
+    }
 }
 
 /// The modifier `data_type` states.

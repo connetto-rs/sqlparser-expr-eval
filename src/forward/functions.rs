@@ -26,7 +26,7 @@ use super::{
     fold::{self, Compared, RowKinds, comparison_evals},
     forward,
 };
-use crate::Raises;
+use crate::{Raises, raises::Parsing};
 
 /// The forward evaluation of a function call.
 #[inline(never)]
@@ -1589,7 +1589,7 @@ pub(super) fn case<C: Context>(
             raises |= condition.raises;
             condition.outcomes()
         } else {
-            let evaluation = state.condition(&when.condition)?;
+            let evaluation = state.condition("CASE/WHEN", &when.condition)?;
             raises |= evaluation.raises();
             evaluation.outcomes()
         };
@@ -1611,11 +1611,12 @@ pub(super) fn case<C: Context>(
         let (joined, refused) = joined_type(ty.as_ref(), result.ty(), state.context);
         ty = joined;
         raises |= Raises::Only(pg::DATATYPE_MISMATCH).when(refused);
-        results.push((result, end_reachable));
+        // PostgreSQL joins and converts the `ELSE` result before the others.
+        results.insert(0, (result, end_reachable));
     } else if end_reachable {
         null = true;
     }
-    if let Some(refused) = state.no_common_type(results.iter().map(|(result, _)| result)) {
+    if let Some(refused) = state.no_common_type("CASE", results.iter().map(|(result, _)| result)) {
         return Ok(refused);
     }
     // Untyped literals and `NULL`s alone resolve to `text`, as PostgreSQL
@@ -1692,20 +1693,26 @@ pub(super) fn in_target<C: Context>(
                     .map(|kind| *kind == Member::Constant || (nested && *kind == Member::Nested))
                     .collect()
             };
-            let mut read =
-                |constant: &[bool]| list_reading(state, &value, &members, constant, ty.as_ref());
+            let read = |state: &mut State<'_, C>, constant: &[bool]| {
+                list_reading(state, &value, &members, constant, ty.as_ref(), negated)
+            };
             // A nested query may or may not read a column of the outer row,
             // so one such member is read both ways and several leave the
             // list open.
             let (o, read_raises) =
                 match kinds.iter().filter(|kind| **kind == Member::Nested).count() {
-                    0 => read(&constant(false)),
+                    0 => read(state, &constant(false)),
                     1 => {
-                        let (outer, outer_raises) = read(&constant(false));
-                        let (own, own_raises) = read(&constant(true));
+                        // The two readings compare the members in two orders.
+                        state.ordered = false;
+                        let (outer, outer_raises) = read(state, &constant(false));
+                        let (own, own_raises) = read(state, &constant(true));
                         (outer.union(own), outer_raises | own_raises)
                     }
-                    _ => (Outcomes::ANY, Raises::Any),
+                    _ => {
+                        state.parse(Parsing::unmodelled());
+                        (Outcomes::ANY, Raises::Any)
+                    }
                 };
             (o, raises | read_raises)
         }
@@ -1790,18 +1797,21 @@ impl sqlparser::ast::Visitor for MemberWalk {
 /// The outcomes of `value IN (members)` and whether it may raise, read as
 /// PostgreSQL's `transformAExprIn` does. Two or more `constant` members are
 /// cast to the type common to them and the value, and the other members
-/// compare one by one with the untyped literals read as `joined`, the type
-/// of the whole list.
+/// compare one by one, an untyped literal read as the other side's type in
+/// PostgreSQL and as `joined`, the type of the whole list, in another engine.
+/// `NOT IN` is `negated` and applies `<>`.
 fn list_reading<C: Context>(
     state: &mut State<'_, C>,
     value: &Evaluation<C::Type>,
     members: &[Evaluation<C::Type>],
     constant: &[bool],
     joined: Option<&Type<C::Type>>,
+    negated: bool,
 ) -> (Outcomes, Raises) {
+    let resolves = state.dialect.resolves_operators_while_parsing();
     let untyped =
         |state: &mut State<'_, C>, evaluation: &Evaluation<C::Type>, ty: Option<&Type<C::Type>>| {
-            if evaluation.scalar(state.context) == ScalarType::UnknownLiteral {
+            if !resolves && evaluation.scalar(state.context) == ScalarType::UnknownLiteral {
                 coerce_to(state, evaluation.clone(), ty)
             } else {
                 evaluation.clone()
@@ -1834,15 +1844,20 @@ fn list_reading<C: Context>(
     let cast = common.as_ref().map(|common| untyped(state, value, common.as_ref()));
     let mut outcomes = Outcomes::FALSE;
     let mut raises = pairwise.raises();
-    for (member, constant) in members.iter().zip(constant) {
-        let (value, member) = match (&common, &cast) {
-            (Some(common), Some(cast)) if *constant => {
-                (cast, coerce_to(state, member.clone(), common.as_ref()))
-            }
-            _ => (&pairwise, untyped(state, member, joined)),
-        };
+    // PostgreSQL casts and compares the array before the other members.
+    let mut pairs = Vec::with_capacity(members.len());
+    let in_array = |constant: bool| constant && common.is_some();
+    if let (Some(common), Some(cast)) = (&common, &cast) {
+        for (member, _) in members.iter().zip(constant).filter(|(_, constant)| **constant) {
+            pairs.push((cast, coerce_to(state, member.clone(), common.as_ref())));
+        }
+    }
+    for (member, _) in members.iter().zip(constant).filter(|(_, constant)| !in_array(**constant)) {
+        pairs.push((&pairwise, untyped(state, member, joined)));
+    }
+    for (value, member) in pairs {
         raises |= value.raises() | member.raises();
-        let compared = comparison_evals(state, value.clone(), &BinaryOperator::Eq, member);
+        let compared = membership_comparison(state, value, member, negated);
         raises |= compared.raises;
         outcomes = support::or_outcomes(outcomes, compared.outcomes());
     }
@@ -1850,6 +1865,27 @@ fn list_reading<C: Context>(
         outcomes = Outcomes::NONE;
     }
     (outcomes, raises | mismatch.raises())
+}
+
+/// `value = member`, whose refusal names the `<>` of a `negated` membership.
+fn membership_comparison<C: Context>(
+    state: &mut State<'_, C>,
+    value: &Evaluation<C::Type>,
+    member: Evaluation<C::Type>,
+    negated: bool,
+) -> Compared {
+    if !negated {
+        return comparison_evals(state, value.clone(), &BinaryOperator::Eq, member);
+    }
+    let recorded = core::mem::take(&mut state.parsing);
+    let mut compared = comparison_evals(state, value.clone(), &BinaryOperator::Eq, member.clone());
+    if state.parsing.refused {
+        state.parsing = Parsing::default();
+        compared = comparison_evals(state, value.clone(), &BinaryOperator::NotEq, member);
+    }
+    let read = core::mem::replace(&mut state.parsing, recorded);
+    state.parse(read);
+    compared
 }
 
 /// The forward evaluation of `LIKE`, `ILIKE` and `SIMILAR TO`; `NOT` keeps
@@ -1872,6 +1908,9 @@ pub(super) fn like<C: Context>(
     };
     let mut raises = value.raises() | pattern.raises();
     let mut error = !text(&value.scalar(state.context)) || !text(&pattern.scalar(state.context));
+    if error {
+        state.parse(Parsing::unmodelled());
+    }
     if value.is_impossible()
         || pattern.is_impossible()
         || escape.as_ref().is_some_and(Evaluation::is_impossible)
@@ -1957,6 +1996,7 @@ pub(super) fn any_all<C: Context>(
         if !matches!(syntax::unnest(right), Expr::Subquery(_)) {
             forward(state, right)?;
         }
+        state.parse(Parsing::unmodelled());
         return Ok(unknown_outcome(Raises::Any));
     }
     if let Expr::Subquery(subquery) = syntax::unnest(right)
@@ -2005,14 +2045,14 @@ fn value_any_all<C: Context>(
             let mut values = BTreeSet::new();
             let mut null = false;
             let mut raises = value.raises() | Raises::Any.when(row);
-            let mut ty = None;
-            let mut evaluations = Vec::new();
-            for element in &elements {
-                let evaluation = forward(state, element)?;
-                let (joined, refused) = joined_type(ty.as_ref(), evaluation.ty(), state.context);
-                ty = joined;
-                raises |= Raises::Any.when(refused);
-                evaluations.push(evaluation);
+            let (evaluations, ty, unjoined) = joined_elements(state, &elements)?;
+            raises |= Raises::Any.when(unjoined);
+            if row {
+                state.parse(Parsing::unmodelled());
+            } else if let Some(refused) = state.no_common_type("ARRAY", &evaluations) {
+                return Ok(refused.with_type(Type::Builtin(BuiltinType::Boolean)));
+            } else if unjoined {
+                state.parse(Parsing::unmodelled());
             }
             let derived = state.derived_collation(&evaluations);
             if derived.mismatch == CollationMismatch::Certain {
@@ -2020,12 +2060,8 @@ fn value_any_all<C: Context>(
             }
             raises |= derived.mismatch.raises();
             let collation = derived.rules.unwrap_or(TextRules::DEFAULT);
-            // The array takes its type from its elements alone, and one of
-            // untyped literals reads as the value's.
-            let ty = match ty {
-                Some(ty) if !ty.scalar(state.context).is_untyped() => Some(ty),
-                _ => value.ty().cloned(),
-            };
+            let alone = !row && state.dialect.resolves_operators_while_parsing();
+            let ty = array_type(ty, &value, &evaluations, alone, state.context);
             // Sub-arrays make a multidimensional array, whose every element
             // is a member.
             if !row
@@ -2034,11 +2070,16 @@ fn value_any_all<C: Context>(
                 let operand = super::arrays::multidimensional(&evaluations, state.context);
                 return Ok(array_operand(state, &value, op, operand, is_any));
             }
-            raises |= Raises::Any.when(untyped_array(&value, &evaluations, state.context));
-            let value = if value.scalar(state.context) == ScalarType::UnknownLiteral {
-                coerce_to(state, value, ty.as_ref())
-            } else {
+            // The comparison reads an untyped value itself in PostgreSQL.
+            let value = if alone {
                 value
+            } else {
+                raises |= Raises::Any.when(untyped_array(&value, &evaluations, state.context));
+                if value.scalar(state.context) == ScalarType::UnknownLiteral {
+                    coerce_to(state, value, ty.as_ref())
+                } else {
+                    value
+                }
             };
             raises |= value.raises();
             let evaluations: Vec<Evaluation<C::Type>> = evaluations
@@ -2080,6 +2121,45 @@ fn value_any_all<C: Context>(
         quantified_outcomes(cmp.rows, &members, value_null, value_has_values, is_any),
         raises,
     ))
+}
+
+/// The element type of an array of `elements` that join into `joined`. Untyped
+/// literals make a `text` array where the elements `alone` type it, as in
+/// PostgreSQL, and else read as the type of the `value` compared.
+fn array_type<C: Context>(
+    joined: Option<Type<C::Type>>,
+    value: &Evaluation<C::Type>,
+    elements: &[Evaluation<C::Type>],
+    alone: bool,
+    context: &C,
+) -> Option<Type<C::Type>> {
+    if joined.as_ref().is_some_and(|ty| !ty.scalar(context).is_untyped()) {
+        joined
+    } else if alone && elements.iter().all(Evaluation::is_untyped) {
+        Some(Type::Builtin(BuiltinType::Text))
+    } else {
+        value.ty().cloned()
+    }
+}
+
+/// The `elements` of an array, the type they join into, and whether they may
+/// join into none.
+#[expect(clippy::type_complexity, reason = "the one caller destructures the parts at once")]
+fn joined_elements<C: Context>(
+    state: &mut State<'_, C>,
+    elements: &[Expr],
+) -> Result<(Vec<Evaluation<C::Type>>, Option<Type<C::Type>>, bool), C::Error> {
+    let mut ty = None;
+    let mut unjoined = false;
+    let mut evaluations = Vec::with_capacity(elements.len());
+    for element in elements {
+        let evaluation = forward(state, element)?;
+        let (joined, refused) = joined_type(ty.as_ref(), evaluation.ty(), state.context);
+        ty = joined;
+        unjoined |= refused;
+        evaluations.push(evaluation);
+    }
+    Ok((evaluations, ty, unjoined))
 }
 
 /// Whether an engine may type `elements`, untyped literals all, as `text[]`
@@ -2336,6 +2416,7 @@ fn subquery_comparison<C: Context>(
     operand: &Expr,
 ) -> Result<SubqueryComparison<C::Type>, C::Error> {
     let qe = state.context.query(subquery, state.guarantees)?;
+    state.unmodelled_query(qe.error);
     // A `ROW(...)` call the dialect does not read may be a row of any width.
     let columns =
         qe.columns.filter(|columns| columns.len() == 1 || !crate::predicate::is_row_call(operand));
@@ -2382,6 +2463,7 @@ pub(super) fn row_subquery<C: Context>(
         return Ok(Evaluation::impossible(Type::Builtin(BuiltinType::Boolean)));
     }
     let qe = state.context.query(subquery, state.guarantees)?;
+    state.unmodelled_query(qe.error);
     let Some(columns) = qe.columns else {
         let raises = Raises::Any.when(qe.error) | values.iter().map(Evaluation::raises).collect();
         let unknown = Values::Unlisted(Unlisted::any());
@@ -2445,6 +2527,7 @@ pub(super) fn exists<C: Context>(
     negated: bool,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let qe = state.context.query(subquery, state.guarantees)?;
+    state.unmodelled_query(qe.error);
     let o = Outcomes { truth: qe.rows.one || qe.rows.many, falsity: qe.rows.none, null: false };
     let o = if negated { support::not_outcomes(o) } else { o };
     Ok(Evaluation::condition(o, Raises::Any.when(qe.error)))
@@ -2456,6 +2539,7 @@ pub(super) fn scalar_subquery<C: Context>(
     query: &Query,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let qe = state.context.query(query, state.guarantees)?;
+    state.unmodelled_query(qe.error);
     let Some(column) = qe.columns.as_ref().and_then(|columns| columns.first()) else {
         return Ok(
             Evaluation::unknown(None).with_raises(Raises::Any.when(qe.error || qe.rows.many))
@@ -2523,7 +2607,8 @@ pub(super) fn is_unknown<C: Context>(
     expr: &Expr,
     negated: bool,
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    let inner = state.condition(expr)?;
+    let construct = if negated { "IS NOT UNKNOWN" } else { "IS UNKNOWN" };
+    let inner = state.condition(construct, expr)?;
     Ok(null_test(&inner, negated))
 }
 
@@ -2545,7 +2630,13 @@ pub(super) fn is_true_false<C: Context>(
     is_true: bool,
     negated: bool,
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    let inner = state.condition(expr)?;
+    let construct = match (is_true, negated) {
+        (true, false) => "IS TRUE",
+        (true, true) => "IS NOT TRUE",
+        (false, false) => "IS FALSE",
+        (false, true) => "IS NOT FALSE",
+    };
+    let inner = state.condition(construct, expr)?;
     // A `NULL` operand reads false from `IS TRUE` and `IS FALSE`, so the
     // `NULL` possibility sits on the outcome the test rejects.
     let (truth, falsity) = if is_true {
@@ -2576,6 +2667,14 @@ pub(super) fn is_distinct<C: Context>(
     }
 }
 
+/// Whether `expression` is a `NULL` under any parentheses.
+fn null_literal(expression: &Expr) -> bool {
+    matches!(
+        syntax::unnest(expression),
+        Expr::Value(value) if matches!(value.value, sqlparser::ast::Value::Null)
+    )
+}
+
 /// `x IS [NOT] DISTINCT FROM y` over the values of `x` and `y`, a row
 /// constructor read whole.
 pub(super) fn value_distinct<C: Context>(
@@ -2584,6 +2683,20 @@ pub(super) fn value_distinct<C: Context>(
     right: &Expr,
     negated: bool,
 ) -> Result<Evaluation<C::Type>, C::Error> {
+    // PostgreSQL reads a `NULL` written on either side as a null test, which
+    // resolves no operator.
+    if state.dialect.resolves_operators_while_parsing() {
+        let tested = if null_literal(right) {
+            Some(left)
+        } else if null_literal(left) {
+            Some(right)
+        } else {
+            None
+        };
+        if let Some(tested) = tested {
+            return is_null(state, tested, !negated);
+        }
+    }
     let left = forward(state, left)?;
     let right = forward(state, right)?;
     if left.is_impossible() || right.is_impossible() {

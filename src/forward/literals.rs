@@ -1,7 +1,9 @@
 //! Literals, typed string literals, and the casts and collations applied
 //! to an expression, forward.
 
-use sql_values::postgres::{BuiltinType, PgBpchar, PgValue};
+use alloc::string::String;
+
+use sql_values::postgres::{BuiltinType, IntervalTypmod, PgBpchar, PgValue};
 use sqlparser::ast::{CastKind, DataType, Expr, ObjectName, TypedString, Value, ValueWithSpan};
 use sqlstate::pg;
 
@@ -102,15 +104,21 @@ fn input<C: Context>(text: &str, ty: Option<&Type<C::Type>>, context: &C) -> Cas
 
 /// What PostgreSQL raises while it parses a typed literal, which reads the
 /// text without the type's modifier and checks the modifier as it runs.
-fn parse_refusal<C: Context>(context: &C, typed: &TypedString) -> Option<sqlstate::SqlState> {
+fn parse_refusal<C: Context>(
+    context: &C,
+    typed: &TypedString,
+) -> Option<(sqlstate::SqlState, Option<String>)> {
     if crate::postgres::refuses_modifier(&typed.data_type) {
-        return Some(pg::INVALID_PARAMETER_VALUE);
+        return Some((pg::INVALID_PARAMETER_VALUE, crate::refusal::modifier(&typed.data_type)));
     }
     let Value::SingleQuotedString(text) = &typed.value.value else { return None };
     let ty = context.data_type(&typed.data_type);
     let ty = ty.as_ref().map(|ty| super::fold::literal_input_type(ty, context));
     match input(text, ty.as_deref(), context) {
-        Cast::Raises(sqlstate) => Some(sqlstate),
+        Cast::Raises(sqlstate) => {
+            let message = ty.and_then(|ty| crate::refusal::text_input(text, &ty, context));
+            Some((sqlstate, message))
+        }
         Cast::Folded(_) | Cast::Null | Cast::Unknown | Cast::Accepted => None,
     }
 }
@@ -121,10 +129,11 @@ pub(super) fn typed_literal<C: Context>(
     typed: &TypedString,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     if state.dialect.resolves_operators_while_parsing()
-        && let Some(sqlstate) = parse_refusal(state.context, typed)
+        && let Some((sqlstate, message)) = parse_refusal(state.context, typed)
     {
-        let refused = Evaluation::refused(state.context.data_type(&typed.data_type), sqlstate);
-        state.parse(refused.parsing());
+        let refused =
+            Evaluation::refused(state.context.data_type(&typed.data_type), sqlstate, message);
+        state.parse(refused.parsing().clone());
         return Ok(refused);
     }
     let converted = typed_string(state.context, typed);
@@ -139,7 +148,14 @@ pub(super) fn interval_literal<C: Context>(
     let evaluation = interval(literal);
     // The input function reads an interval literal while PostgreSQL parses it.
     if evaluation.always_raises() && state.dialect.resolves_operators_while_parsing() {
-        state.parse(Parsing::refusing(evaluation.raises()));
+        let message = match (&*literal.value, &literal.leading_field) {
+            (Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(text), .. }), None) => {
+                let interval = BuiltinType::Interval(IntervalTypmod::UNMODIFIED);
+                crate::refusal::text_input(text, &Type::Builtin(interval), state.context)
+            }
+            _ => None,
+        };
+        state.parse(Parsing::refusing(evaluation.raises(), message));
     }
     evaluation
 }
@@ -169,7 +185,12 @@ pub(super) fn cast<C: Context>(
                     match state.context.explicit_cast(occurrence, source_type)? {
                         CastResolution::Coercion(_) => source.raises().sqlstate(),
                         CastResolution::Missing => {
-                            return Ok(super::arrays::missing(state, ty));
+                            let message = crate::refusal::missing_cast(
+                                Some(source_type),
+                                ty.as_ref(),
+                                state.context,
+                            );
+                            return Ok(super::arrays::missing(state, ty, message));
                         }
                         CastResolution::Unresolved => None,
                     }
@@ -200,7 +221,8 @@ pub(super) fn cast<C: Context>(
             }
             CastResolution::Missing => {
                 let ty = state.context.data_type(data_type);
-                Ok(super::arrays::missing(state, ty))
+                let message = crate::refusal::missing_cast(source.ty(), ty.as_ref(), state.context);
+                Ok(super::arrays::missing(state, ty, message))
             }
             CastResolution::Unresolved => {
                 state.volatility = crate::Volatility::Volatile;
@@ -272,7 +294,7 @@ pub(super) fn conversion<C: Context>(
 ) -> Evaluation<C::Type> {
     let to = state.context.data_type(data_type);
     let evaluation = state.dialect.cast(source, kind, data_type, to, state.context);
-    state.parse(evaluation.parsing());
+    state.parse(evaluation.parsing().clone());
     evaluation
 }
 
@@ -353,7 +375,7 @@ pub(super) fn collate<C: Context>(
     Ok(if operand.collatable(state.context) {
         operand.with_collation(rules)
     } else {
-        operand.with_raises(Raises::Any)
+        operand.with_raises(Raises::Any).with_parsing(Parsing::unmodelled())
     })
 }
 

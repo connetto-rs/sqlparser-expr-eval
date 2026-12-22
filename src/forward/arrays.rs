@@ -1,6 +1,6 @@
 //! Arrays, forward: the `ARRAY[...]` constructor and `||` over an array.
 
-use alloc::{collections::BTreeSet, vec, vec::Vec};
+use alloc::{collections::BTreeSet, string::String, vec, vec::Vec};
 
 use sql_values::postgres::{ArrayDim, BuiltinType, PgArray, PgValue};
 use sqlparser::ast::{Array, CastKind, DataType, Expr};
@@ -40,7 +40,7 @@ pub(super) fn constructor<C: Context>(
         // PostgreSQL types an empty constructor only under a cast.
         return Ok(Evaluation::raising(None, Some(pg::INDETERMINATE_DATATYPE)));
     }
-    if let Some(refused) = state.no_common_type(&elements) {
+    if let Some(refused) = state.no_common_type("ARRAY", &elements) {
         return Ok(refused);
     }
     if elements.iter().any(|element| element.scalar(state.context).is_array()) {
@@ -81,16 +81,24 @@ pub(super) fn cast_constructor<C: Context>(
     array_data_type: &DataType,
     element: &DataType,
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    let mut elements = Vec::with_capacity(array.elem.len());
+    // PostgreSQL reads every element before it casts one.
+    let mut sources = Vec::with_capacity(array.elem.len());
     for item in &array.elem {
-        elements.push(match syntax::unnest(item) {
-            Expr::Array(inner) => cast_constructor(state, kind, inner, array_data_type, element)?,
-            item => {
-                let source = forward(state, item)?;
-                let target =
-                    if source.scalar(state.context).is_array() { array_data_type } else { element };
-                super::literals::cast_evaluation(state, kind, source, target)?
+        sources.push(match syntax::unnest(item) {
+            Expr::Array(inner) => {
+                (true, cast_constructor(state, kind, inner, array_data_type, element)?)
             }
+            item => (false, forward(state, item)?),
+        });
+    }
+    let mut elements = Vec::with_capacity(sources.len());
+    for (nested, source) in sources {
+        elements.push(if nested {
+            source
+        } else {
+            let target =
+                if source.scalar(state.context).is_array() { array_data_type } else { element };
+            super::literals::cast_evaluation(state, kind, source, target)?
         });
     }
     let array_type = state.context.data_type(array_data_type).or_else(|| {
@@ -131,7 +139,7 @@ pub(super) fn pushed_cast<C: Context>(
     let Some(element) = base.element(state.context) else { return Ok(None) };
     let evaluation = match pushed(state, operand, array, &base, &element)? {
         Pushed::Cast(evaluation) => evaluation,
-        Pushed::Missing => return Ok(Some(missing(state, Some(target)))),
+        Pushed::Missing(message) => return Ok(Some(missing(state, Some(target), message))),
         Pushed::Unresolved => return Ok(Some(unresolved(state, target))),
         Pushed::Refused(evaluation) => return Ok(Some(evaluation.with_type(target))),
     };
@@ -143,7 +151,10 @@ pub(super) fn pushed_cast<C: Context>(
     }
     let plan = match state.context.explicit_coercion(&base, &target)? {
         CastResolution::Coercion(plan) => plan,
-        CastResolution::Missing => return Ok(Some(missing(state, Some(target)))),
+        CastResolution::Missing => {
+            let message = crate::refusal::missing_cast(Some(&base), Some(&target), state.context);
+            return Ok(Some(missing(state, Some(target), message)));
+        }
         CastResolution::Unresolved => return Ok(Some(unresolved(state, target))),
     };
     if state.facts.is_some() {
@@ -153,15 +164,16 @@ pub(super) fn pushed_cast<C: Context>(
 }
 
 /// A cast to `target` the catalog has no entry for, which a dialect that
-/// picks casts while it parses refuses before anything runs.
+/// picks casts while it parses refuses with `message` before anything runs.
 pub(super) fn missing<C: Context>(
     state: &mut State<'_, C>,
     target: Option<Type<C::Type>>,
+    message: Option<String>,
 ) -> Evaluation<C::Type> {
     state.volatility = crate::Volatility::Volatile;
     if state.dialect.resolves_operators_while_parsing() {
-        let refused = Evaluation::refused(target, pg::CANNOT_COERCE);
-        state.parse(refused.parsing());
+        let refused = Evaluation::refused(target, pg::CANNOT_COERCE, message);
+        state.parse(refused.parsing().clone());
         return refused;
     }
     Evaluation::raising(target, Some(pg::CANNOT_COERCE))
@@ -177,8 +189,9 @@ fn unresolved<C: Context>(state: &mut State<'_, C>, target: Type<C::Type>) -> Ev
 enum Pushed<Handle> {
     /// The constructor with each element cast.
     Cast(Evaluation<Handle>),
-    /// An element has no cast to its target, which PostgreSQL refuses.
-    Missing,
+    /// An element has no cast to its target, which PostgreSQL refuses with
+    /// the message.
+    Missing(Option<String>),
     /// An element's type or cast is unresolved.
     Unresolved,
     /// An element PostgreSQL refuses while it parses it, before it looks up
@@ -226,7 +239,7 @@ fn pushed_elements<C: Context>(
             match pushed(state, item, inner, base, element)? {
                 Pushed::Cast(reading) => readings.push((true, reading)),
                 Pushed::Unresolved => resolved = false,
-                refusal @ (Pushed::Missing | Pushed::Refused(_)) => return Ok(refusal),
+                refusal @ (Pushed::Missing(_) | Pushed::Refused(_)) => return Ok(refusal),
             }
         } else {
             let reading = forward(state, item)?;
@@ -257,7 +270,13 @@ fn pushed_elements<C: Context>(
             None => CastResolution::Unresolved,
         };
         let plan = match resolution {
-            CastResolution::Missing => return Ok(Pushed::Missing),
+            CastResolution::Missing => {
+                return Ok(Pushed::Missing(crate::refusal::missing_cast(
+                    source,
+                    Some(target),
+                    state.context,
+                )));
+            }
             // Only a later missing cast can still decide the reading.
             _ if !resolved => continue,
             resolution if reading.always_raises() => {

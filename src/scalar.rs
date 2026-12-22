@@ -200,10 +200,11 @@ impl CollationMismatch {
     /// What PostgreSQL raises for the mismatch while it parses the
     /// expression.
     #[must_use]
-    pub(crate) const fn parsing(self) -> crate::raises::Parsing {
+    pub(crate) fn parsing(self) -> crate::raises::Parsing {
         match self {
             Self::Never | Self::Possible => crate::raises::Parsing::may(self.raises()),
-            Self::Certain => crate::raises::Parsing::refusing(self.raises()),
+            // The names of the two collations are unknown.
+            Self::Certain => crate::raises::Parsing::refusing(self.raises(), None),
         }
     }
 }

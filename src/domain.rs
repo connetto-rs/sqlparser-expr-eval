@@ -1,6 +1,6 @@
 //! The sets of outcomes an expression can evaluate to.
 
-use alloc::collections::BTreeSet;
+use alloc::{collections::BTreeSet, string::String};
 use core::{cmp::Ordering, convert::Infallible, fmt::Debug, ops::Bound};
 
 use sql_values::postgres::{
@@ -559,13 +559,15 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
     }
 
     /// Refused with `sqlstate` while PostgreSQL parses the expression,
-    /// whatever decides it.
+    /// whatever decides it, with `message` where it is known.
     #[must_use]
     pub(crate) fn refused(
         ty: impl Into<Option<Type<Handle>>>,
         sqlstate: sqlstate::SqlState,
+        message: Option<String>,
     ) -> Self {
-        Self::raising(ty, Some(sqlstate)).with_parsing(Parsing::refusing(Raises::Only(sqlstate)))
+        let raises = Raises::Only(sqlstate);
+        Self::raising(ty, Some(sqlstate)).with_parsing(Parsing::refusing(raises, message))
     }
 
     /// No outcome at all, what an expression evaluates to over no row.
@@ -889,8 +891,8 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
     }
 
     /// What PostgreSQL may raise while it parses the expression.
-    pub(crate) const fn parsing(&self) -> Parsing {
-        self.parsing
+    pub(crate) const fn parsing(&self) -> &Parsing {
+        &self.parsing
     }
 
     /// The errors the dialect raises while it parses the expression, before
@@ -898,8 +900,16 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
     /// `None` where it may accept it.
     #[must_use]
     pub fn parse_refusal(&self) -> Option<Raises> {
-        let Parsing { raises, refused } = self.parsing;
+        let Parsing { raises, refused, .. } = self.parsing;
         (refused && raises.may_raise()).then_some(raises)
+    }
+
+    /// The primary message PostgreSQL 18 reports for
+    /// [`Self::parse_refusal`], as PostgreSQL words it, and `None` where no
+    /// single message is known.
+    #[must_use]
+    pub fn parse_refusal_message(&self) -> Option<&str> {
+        self.parsing.message.as_deref()
     }
 
     /// The same facts where PostgreSQL may raise `parsing` while it parses
@@ -907,7 +917,20 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
     /// refuses raises those errors alone.
     #[must_use]
     pub(crate) fn with_parsing(mut self, parsing: Parsing) -> Self {
-        self.parsing |= parsing;
+        let recorded = core::mem::take(&mut self.parsing);
+        self.parsed(recorded.then(parsing))
+    }
+
+    /// [`Self::with_parsing`] of a `parsing` PostgreSQL meets before what
+    /// the facts already carry.
+    #[must_use]
+    pub(crate) fn after_parsing(mut self, parsing: Parsing) -> Self {
+        let recorded = core::mem::take(&mut self.parsing);
+        self.parsed(parsing.then(recorded))
+    }
+
+    fn parsed(mut self, parsing: Parsing) -> Self {
+        self.parsing = parsing;
         if self.parsing.refused {
             self.null = false;
             self.values = Values::none();
