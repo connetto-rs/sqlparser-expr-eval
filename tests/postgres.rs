@@ -9,8 +9,8 @@ use sqlparser::{
 };
 use sqlparser_expr_eval::{
     Builtin, Callee, CalleeKind, Collation, Evaluation, Guarantees, Interval, NullInput,
-    NullResult, Order, Outcomes, Planning, QueryEvaluation, Raises, Relation, Rows, Subject,
-    TextRules, Type, Values, Volatility, evaluate, implied,
+    NullResult, Order, Outcomes, Parsing, Planning, QueryEvaluation, Raises, Relation, Rows,
+    Subject, TextRules, Type, Values, Volatility, evaluate, implied,
     sql_values::postgres::{
         BuiltinType, CharLength, IntervalTypmod, PgArray, PgFloat4, PgFloat8, PgJsonb, PgNumeric,
         PgValue, TimePrecision,
@@ -3499,6 +3499,64 @@ fn a_parse_refusal_answers_the_message_postgresql_reports() {
     // Several errors possible, no message.
     let either = read(columns(), "s COLLATE \"C\" = s COLLATE \"POSIX\" OR n = 'abc'");
     assert_eq!(either.parse_refusal_message(), None);
+}
+
+/// PostgreSQL parses a subquery before the operand it is compared with, and
+/// raises what running the subquery raises only once it accepts both.
+#[test]
+fn a_subquery_error_hides_a_refusal_only_where_parsing_may_raise_it() {
+    let columns = || {
+        Ctx::with_columns(vec![
+            ("n".into(), column(Type::Builtin(BuiltinType::Bigint), true)),
+            ("s".into(), column(Type::Builtin(BuiltinType::Text), true)),
+        ])
+    };
+    let query = |width: usize| {
+        let columns = vec![column(Type::Builtin(BuiltinType::Bigint), true); width];
+        QueryEvaluation::new(Rows::ANY, Some(columns), true)
+    };
+    let misread = read(columns(), "n = 'abc'");
+    for (sql, width, message) in [
+        ("s IN (SELECT n)", 1, "operator does not exist: text = bigint"),
+        ("s = ANY (SELECT n)", 1, "operator does not exist: text = bigint"),
+        ("s < ALL (SELECT n)", 1, "operator does not exist: text < bigint"),
+        ("s = (SELECT n)", 1, "operator does not exist: text = bigint"),
+        ("(n, s) IN (SELECT n, n)", 2, "operator does not exist: text = bigint"),
+        ("EXISTS (SELECT n) OR s = n", 1, "operator does not exist: text = bigint"),
+    ] {
+        let unknown = read(columns().with_query(query(width)), sql);
+        assert_eq!(unknown.parse_refusal(), Some(Raises::Any), "{sql}");
+        let parsed = query(width).with_parsing(Parsing::default());
+        let refused = read(columns().with_query(parsed), sql);
+        assert_eq!(refused.parse_refusal(), Some(Raises::Only(pg::UNDEFINED_FUNCTION)), "{sql}");
+        assert_eq!(refused.parse_refusal_message(), Some(message), "{sql}");
+    }
+    for sql in [
+        "s IN (SELECT n)",
+        "(s + s) IN (SELECT n)",
+        "(s + s) = ANY (SELECT n)",
+        "(s + s, n) IN (SELECT n, n)",
+        "EXISTS (SELECT n) OR s = n",
+    ] {
+        let width = if sql.contains("n, n") { 2 } else { 1 };
+        let refused = query(width).with_parsing(misread.parsing().clone());
+        let evaluation = read(columns().with_query(refused), sql);
+        assert_eq!(evaluation.parse_refusal(), misread.parse_refusal(), "{sql}");
+        assert_eq!(evaluation.parse_refusal_message(), misread.parse_refusal_message(), "{sql}");
+    }
+}
+
+#[test]
+fn a_membership_of_an_operand_no_row_holds_has_no_outcome() {
+    let integer = Type::Builtin(BuiltinType::Integer);
+    for sql in ["never IN (SELECT n)", "never = ANY (SELECT n)", "never IN UNNEST(ARRAY[1])"] {
+        let query =
+            QueryEvaluation::new(Rows::ANY, Some(vec![column(integer.clone(), true)]), false);
+        let context =
+            Ctx::with_columns(vec![("never".into(), Evaluation::impossible(integer.clone()))])
+                .with_query(query);
+        assert!(read(context, sql).is_impossible(), "{sql}");
+    }
 }
 
 /// Constants PostgreSQL 18.7 raises for, each compared with the column named

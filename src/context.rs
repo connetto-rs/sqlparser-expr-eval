@@ -6,7 +6,7 @@ use core::{convert::Infallible, fmt::Debug};
 use sqlparser::ast::{DataType, Expr, Function, ObjectName, Query, Select};
 
 use super::{Evaluation, Guarantees, TextRules, Type, builtin_type};
-use crate::Raises;
+use crate::{Parsing, Raises};
 
 /// A reference the context resolved, with what it can hold.
 #[derive(Debug, Clone)]
@@ -357,19 +357,50 @@ pub struct QueryEvaluation<Handle = core::convert::Infallible> {
     pub columns: Option<Vec<Evaluation<Handle>>>,
     /// Whether running it may raise an error.
     pub error: bool,
+    /// What PostgreSQL may raise while it parses the query, `None` where the
+    /// context does not tell.
+    parsing: Option<Parsing>,
 }
 
 impl<Handle> QueryEvaluation<Handle> {
     /// The query's reading, with its row counts, output columns and error.
+    ///
+    /// Until [`Self::with_parsing`] tells otherwise, PostgreSQL may raise the
+    /// `error` while it parses the query, which leaves unknown what it reports
+    /// for an expression it refuses around the query.
     #[must_use]
     pub fn new(rows: Rows, columns: Option<Vec<Evaluation<Handle>>>, error: bool) -> Self {
-        Self { rows, columns, error }
+        Self { rows, columns, error, parsing: None }
+    }
+
+    /// The same reading where PostgreSQL may raise `parsing` while it parses
+    /// the query, every clause included, and any other error only once it
+    /// runs the query, such as a missing `SELECT` privilege.
+    ///
+    /// ```
+    /// use sqlparser_expr_eval::{Parsing, QueryEvaluation, Rows};
+    ///
+    /// // `SELECT id FROM t WHERE id / 0 > 1` parses.
+    /// let query = QueryEvaluation::<()>::new(Rows::ANY, None, true).with_parsing(Parsing::default());
+    /// assert!(query.error);
+    /// ```
+    #[must_use]
+    pub fn with_parsing(mut self, parsing: Parsing) -> Self {
+        self.parsing = Some(parsing);
+        self
+    }
+
+    /// Takes what PostgreSQL may raise while it parses the query.
+    pub(crate) fn take_parsing(&mut self) -> Parsing {
+        self.parsing
+            .take()
+            .unwrap_or_else(|| if self.error { Parsing::unmodelled() } else { Parsing::default() })
     }
 
     /// A query about which nothing is known.
     #[must_use]
     pub fn unknown() -> Self {
-        Self { rows: Rows::ANY, columns: None, error: true }
+        Self::new(Rows::ANY, None, true)
     }
 }
 

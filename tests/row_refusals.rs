@@ -6,13 +6,15 @@ use core::convert::Infallible;
 
 use sql_values::postgres::BuiltinType;
 use sqlparser::{
-    ast::{BinaryOperator, Expr, Function, UnaryOperator, Value},
+    ast::{
+        BinaryOperator, Expr, Function, InTarget, Query, SelectItem, SetExpr, UnaryOperator, Value,
+    },
     dialect::PostgreSqlDialect,
     parser::Parser,
 };
 use sqlparser_expr_eval::{
     Callee, Coercion, CoercionStep, Context, Evaluation, Guarantees, OperatorCoercions,
-    OperatorDescription, Raises, Resolved, Type, evaluate,
+    OperatorDescription, Parsing, QueryEvaluation, Raises, Resolved, Rows, Type, evaluate,
 };
 use sqlstate::{SqlState, pg};
 
@@ -75,9 +77,21 @@ fn fields(expression: &Expr) -> Option<Vec<&Expr>> {
     }
 }
 
+/// The only expression `query` projects.
+fn projected(query: &Query) -> Option<&Expr> {
+    let SetExpr::Select(select) = query.body.as_ref() else { return None };
+    match select.projection.as_slice() {
+        [SelectItem::UnnamedExpr(expression)] => Some(expression),
+        _ => None,
+    }
+}
+
 /// The comparison of each field pair, one pair for operands that are no rows.
 fn comparisons(expression: &Expr) -> Option<Vec<Option<Coercions>>> {
     let (left, greater, right) = match expression {
+        Expr::In { expr, target: InTarget::Subquery(query), .. } => {
+            return Some(vec![comparison(expr, false, projected(query)?)]);
+        }
         Expr::BinaryOp { op: BinaryOperator::And | BinaryOperator::Or, .. } => return None,
         Expr::BinaryOp { left, op, right } => (left, *op == BinaryOperator::Gt, right),
         Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => {
@@ -140,6 +154,28 @@ impl Context for Columns {
     ) -> Result<Option<OperatorDescription<bool, u32, Infallible, u32>>, Self::Error> {
         let operator = if *greater { BinaryOperator::Gt } else { BinaryOperator::Eq };
         Ok(Some(OperatorDescription::builtin(operator, Type::Builtin(BuiltinType::Boolean))))
+    }
+
+    /// Any number of rows of a table no role may read, which PostgreSQL
+    /// reports once it runs the query, after any error in its `WHERE`.
+    fn query(
+        &mut self,
+        query: &Query,
+        guarantees: &Guarantees<String, u32>,
+    ) -> Result<QueryEvaluation<u32>, Self::Error> {
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            return Ok(QueryEvaluation::unknown());
+        };
+        let dialect = PostgreSqlDialect {};
+        let mut parsing = Parsing::default();
+        let mut columns = Vec::new();
+        for expression in projected(query).into_iter().chain(&select.selection) {
+            let evaluation = evaluate(expression, &dialect, self, guarantees)?;
+            parsing = parsing.then(evaluation.parsing().clone());
+            columns.push(evaluation);
+        }
+        columns.truncate(1);
+        Ok(QueryEvaluation::new(Rows::ANY, Some(columns), true).with_parsing(parsing))
     }
 
     fn parse_refusal(&mut self, expression: &Expr) -> Result<Option<SqlState>, Self::Error> {
@@ -214,6 +250,27 @@ fn a_row_comparison_reports_the_refusal_postgresql_meets_first() {
         ("(b, by) IS DISTINCT FROM ('x', X'00')", pg::INVALID_TEXT_REPRESENTATION, input),
         ("(by, b) = (X'00', 'x')", pg::UNDEFINED_FUNCTION, "operator does not exist: bytea = bit"),
     ]);
+}
+
+/// PostgreSQL parses the subquery, then the operand, then compares it with
+/// the subquery's column, and checks privileges once it runs the query.
+#[test]
+fn a_subquery_membership_reports_the_refusal_postgresql_meets_first() {
+    let missing = "operator does not exist: text = bigint";
+    let input = "invalid input syntax for type bigint: \"x\"";
+    refuses(&[
+        ("s IN (SELECT b FROM t)", pg::UNDEFINED_FUNCTION, missing),
+        ("s NOT IN (SELECT b FROM t)", pg::UNDEFINED_FUNCTION, missing),
+        ("s IN (SELECT b FROM t WHERE b > 0)", pg::UNDEFINED_FUNCTION, missing),
+        ("b > 0 OR s IN (SELECT b FROM t)", pg::UNDEFINED_FUNCTION, missing),
+        ("s IN (SELECT b FROM t WHERE b = 'x')", pg::INVALID_TEXT_REPRESENTATION, input),
+        ("(-s) IN (SELECT b FROM t WHERE b = 'x')", pg::INVALID_TEXT_REPRESENTATION, input),
+        ("b IN (SELECT b FROM t WHERE b = 'x')", pg::INVALID_TEXT_REPRESENTATION, input),
+        ("(-s) IN (SELECT b FROM t)", pg::UNDEFINED_FUNCTION, "operator does not exist: - text"),
+    ]);
+    let resolved = read("b IN (SELECT b FROM t)");
+    assert_eq!(resolved.parse_refusal(), None);
+    assert!(resolved.may_raise());
 }
 
 #[test]

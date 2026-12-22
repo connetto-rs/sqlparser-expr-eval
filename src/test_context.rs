@@ -61,7 +61,7 @@ impl ColumnContext {
     /// The context whose nested query projects `columns` over `rows`.
     #[must_use]
     pub fn with_query_columns(mut self, rows: Rows, columns: Vec<Evaluation>) -> Self {
-        self.query = Some(QueryEvaluation { rows, columns: Some(columns), error: false });
+        self.query = Some(QueryEvaluation::new(rows, Some(columns), false));
         self
     }
 
