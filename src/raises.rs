@@ -193,10 +193,12 @@ impl FromIterator<Self> for Errors {
     }
 }
 
-/// What PostgreSQL may raise while it parses an expression, before the
-/// planner folds any of it or a row runs, so that no fold skips it.
+/// What PostgreSQL may raise while it parses an expression or a query, before
+/// the planner folds any of it or a row runs, so that no fold skips it.
+///
+/// The default raises nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(crate) struct Parsing {
+pub struct Parsing {
     /// The errors it may raise.
     pub(crate) errors: Errors,
     /// Whether it raises one of them whatever the rows.
@@ -213,7 +215,8 @@ impl Parsing {
     }
 
     /// Parsing the reading does not model, which PostgreSQL may refuse.
-    pub(crate) fn unmodelled() -> Self {
+    #[must_use]
+    pub fn unmodelled() -> Self {
         Self { unmodelled: true, ..Self::default() }
     }
 
@@ -226,7 +229,7 @@ impl Parsing {
     /// this one refuses. It derives collations over the whole expression
     /// last, so a clash gives way to any other refusal.
     #[must_use]
-    pub(crate) fn then(self, next: Self) -> Self {
+    pub fn then(self, next: Self) -> Self {
         let clash = self.errors.raises == Raises::Only(pg::COLLATION_MISMATCH);
         if self.refused && self.errors.may_raise() && !clash {
             return self;

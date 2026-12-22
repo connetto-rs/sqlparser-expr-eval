@@ -68,7 +68,7 @@ pub use postgres::{
     ComparisonError, ComparisonOperator, PreparedComparison, PreparedMembership, Quantifier, Truth,
     regex_longest_match, regex_matches_empty,
 };
-pub use raises::Raises;
+pub use raises::{Parsing, Raises};
 pub use relation::{Order, Relation};
 pub use resolution::{
     ArrayCoercions, CallArgument, CallCoercions, CallResolution, CastDescription,

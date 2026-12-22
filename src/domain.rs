@@ -933,7 +933,8 @@ impl<Handle: Clone + Ord + Debug> Evaluation<Handle> {
     }
 
     /// What PostgreSQL may raise while it parses the expression.
-    pub(crate) const fn parsing(&self) -> &Parsing {
+    #[must_use]
+    pub const fn parsing(&self) -> &Parsing {
         &self.parsing
     }
 

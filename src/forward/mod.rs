@@ -22,7 +22,7 @@ pub use chain::{ChainReadings, closed_range};
 pub use effects::function_volatility;
 pub(crate) use facts::address;
 pub use facts::{EvaluationSettings, ExpressionFacts, NodeFacts, OccurrenceFacts, TermFacts};
-use sqlparser::ast::{Expr, LikeKind};
+use sqlparser::ast::{Expr, InTarget, LikeKind};
 use sqlstate::pg;
 
 use super::{
@@ -331,12 +331,15 @@ impl<C: Context> State<'_, C> {
         self.parsing = if self.ordered { recorded.then(parsing) } else { recorded | parsing };
     }
 
-    /// Records that PostgreSQL may refuse a subquery that may raise an
-    /// `error`, which its reading does not tell apart.
-    pub(super) fn unmodelled_query(&mut self, error: bool) {
-        if error {
-            self.parse(crate::raises::Parsing::unmodelled());
-        }
+    /// What `query`, nested in the node being read, can return, what
+    /// PostgreSQL may raise while it parses the query recorded for the node.
+    pub(super) fn query(
+        &mut self,
+        query: &sqlparser::ast::Query,
+    ) -> Result<crate::QueryEvaluation<C::Type>, C::Error> {
+        let mut evaluation = self.context.query(query, self.guarantees)?;
+        self.parse(evaluation.take_parsing());
+        Ok(evaluation)
     }
 
     /// An untyped literal read as `target`, what the reading raises recorded
@@ -799,8 +802,14 @@ fn evaluate_resolvable<C: Context>(
         Expr::IsNotFalse(expr) => functions::is_true_false(state, expr, false, true),
         Expr::IsDistinctFrom(left, right) => functions::is_distinct(state, left, right, false),
         Expr::IsNotDistinctFrom(left, right) => functions::is_distinct(state, left, right, true),
-        Expr::In { expr, target, negated, .. } => {
-            functions::in_target(state, expr, target, *negated)
+        Expr::In { expr, target: InTarget::List(list), negated, .. } => {
+            functions::in_list(state, expr, list, *negated)
+        }
+        Expr::In { expr, target: InTarget::Subquery(subquery), negated, .. } => {
+            functions::in_subquery(state, expr, subquery, *negated)
+        }
+        Expr::In { expr, target: InTarget::Unnest(_) | InTarget::Table { .. }, .. } => {
+            functions::in_relation(state, expr)
         }
         Expr::Between { expr, negated, low, high } => {
             fold::between(state, expr, low, high, *negated)
