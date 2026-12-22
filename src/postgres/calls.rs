@@ -72,18 +72,27 @@ pub(super) fn name_recognised<C: Context>(
         return None;
     }
     let first = argument_evaluations.first()?;
+    // `NULLIF` compares its arguments through `=` while PostgreSQL parses
+    // the call, where the others join theirs into a common type.
+    if let ("nullif", [left, right]) = (name, argument_evaluations) {
+        let equals = &sqlparser::ast::BinaryOperator::Eq;
+        let compared = super::comparison::comparison(left.clone(), equals, right.clone(), context);
+        if compared.parsing.refused {
+            return Some(
+                Evaluation::raising(first.ty().cloned(), compared.raises.sqlstate())
+                    .with_parsing(compared.parsing),
+            );
+        }
+    }
     let Some((resolved, unsure)) = resolved_type(argument_evaluations, context) else {
-        // `NULLIF` compares through `=`, the others resolve a common type,
-        // both while PostgreSQL parses the call.
-        let refusal = if name == "nullif" {
-            pg::UNDEFINED_FUNCTION
-        } else {
-            unjoined(argument_evaluations, context)
-        };
-        return Some(Evaluation::refused(first.ty().cloned(), refusal));
+        let sqlstate = unjoined(argument_evaluations, context);
+        return Some(Evaluation::refused(first.ty().cloned(), sqlstate));
     };
     let ty = if name == "nullif"
-        && (first.scalar(context) == ScalarType::Date
+        && (matches!(first.scalar(context), ScalarType::Date | ScalarType::Integer(_))
+            && resolved.as_ref().is_some_and(|ty| {
+                ty.scalar(context) != ScalarType::Numeric && ty.scalar(context) != ScalarType::Float
+            })
             || matches!(
                 (first.ty(), resolved.as_ref()),
                 (

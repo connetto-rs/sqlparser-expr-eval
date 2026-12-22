@@ -3183,6 +3183,75 @@ fn parse_refusals_hold_whatever_the_rows() {
     assert!(!read(context(), "nu = '12345'").may_raise());
 }
 
+/// The SQLSTATE PostgreSQL 18.7 refuses each of these with over an empty
+/// table, and `None` where it runs.
+#[test]
+fn an_operator_resolved_inside_a_construct_refuses_it() {
+    let columns = || {
+        Ctx::with_columns(
+            [
+                ("n", BuiltinType::Bigint),
+                ("s", BuiltinType::Text),
+                ("b", BuiltinType::Boolean),
+                ("d", BuiltinType::Date),
+                ("f", BuiltinType::DoublePrecision),
+                ("payload", BuiltinType::Json),
+                ("bin", BuiltinType::Jsonb),
+            ]
+            .into_iter()
+            .map(|(name, ty)| (name.into(), column(Type::Builtin(ty), true)))
+            .collect(),
+        )
+    };
+    let misread = [
+        ("payload = '{}'", Some("42883")),
+        ("payload IS NOT DISTINCT FROM '{}'", Some("42883")),
+        ("payload IS DISTINCT FROM payload", Some("42883")),
+        ("payload IS NOT DISTINCT FROM NULL", None),
+        ("NULL IS DISTINCT FROM payload", None),
+        ("bin IS NOT DISTINCT FROM '{}'", None),
+        ("bin IS NOT DISTINCT FROM '{'", Some("22P02")),
+        ("payload IN ('{}')", Some("42883")),
+        ("payload NOT IN ('{}')", Some("42883")),
+        ("NULLIF(payload, '{}') IS NULL", Some("42883")),
+        ("NULLIF(n, 1) IS NULL", None),
+        ("n = ANY(ARRAY[NULL])", Some("42883")),
+        ("s = ANY(ARRAY[NULL])", None),
+        ("n = ANY(ARRAY[n, b])", Some("42804")),
+        ("n = ANY(ARRAY['1'])", Some("42883")),
+        ("f + '1' IS NULL", None),
+        ("f + 'x' IS NULL", Some("22P02")),
+        ("COALESCE(CAST(NULL AS numeric(5, 2)), 0.125) = 0.125", None),
+    ]
+    .into_iter()
+    .filter_map(|(sql, expected)| {
+        let refusal = read(columns(), sql).parse_refusal();
+        let sqlstate = refusal.map(|raises| raises.sqlstate().map(|sqlstate| sqlstate.to_string()));
+        (sqlstate != expected.map(|expected| Some(expected.to_string())))
+            .then(|| format!("{sql}: {sqlstate:?}, not {expected:?}"))
+    })
+    .collect::<Vec<_>>();
+    assert!(misread.is_empty(), "{misread:#?}");
+    let absent = read(columns(), "COALESCE(CAST(NULL AS numeric(5, 2)), 0.125) = 0.125");
+    assert_eq!(absent.outcomes(), Outcomes::TRUE);
+}
+
+/// An engine that takes a row after `ANY` reads its untyped side as the type
+/// of the other, where PostgreSQL refuses the row.
+#[test]
+fn a_row_after_any_types_the_untyped_side() {
+    let context =
+        || Ctx::with_columns(vec![("n".into(), column(Type::Builtin(BuiltinType::Bigint), false))]);
+    for (sql, outcomes) in [
+        ("'1' = ANY((1, 2))", Outcomes::TRUE),
+        ("'3' = ANY((1, 2))", Outcomes::FALSE),
+        ("n = ANY(('1', '2'))", Outcomes::TRUE.union(Outcomes::FALSE)),
+    ] {
+        let evaluation = read(context(), sql);
+        assert_eq!((evaluation.outcomes(), evaluation.raises()), (outcomes, Raises::Any), "{sql}");
+    }
+}
+
 /// PostgreSQL 18.7 refuses `ANY` and `ALL` over a typed operand of another
 /// type than an array, and reads an untyped one as an array.
 #[test]
