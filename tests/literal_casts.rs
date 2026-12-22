@@ -4,7 +4,10 @@ use core::convert::Infallible;
 
 use sql_values::postgres::{BuiltinType, CharLength};
 use sqlparser::{
-    ast::{DataType, Expr, Function, ObjectNamePart, Select, TableFactor},
+    ast::{
+        Cte, DataType, Expr, Function, ObjectName, ObjectNamePart, Query, Select, SelectItem,
+        SetExpr, TableFactor,
+    },
     dialect::PostgreSqlDialect,
     parser::{Parser, ParserError},
 };
@@ -277,13 +280,17 @@ fn a_number_spelled_as_its_own_type_is_written_as_the_number() {
 /// The columns of a table with what each holds.
 type Columns = Vec<(String, Evaluation<String>)>;
 
-/// A row of `docs` with each `SELECT` from one known table entered over it.
+/// A row of `docs` with each `SELECT` from one known table or common table
+/// expression entered over it.
 struct Scoped {
     row: Ctx,
     tables: Vec<(&'static str, Columns)>,
-    /// The tables of the entered selects with the name each exposes,
-    /// innermost last.
-    entered: Vec<(usize, String)>,
+    /// The columns the entered selects read with the name each `FROM`
+    /// exposes, innermost last.
+    entered: Vec<(Columns, String)>,
+    /// The common table expressions of each declaration, innermost last,
+    /// with no columns where the context cannot read them.
+    declared: Vec<Vec<(String, Option<Columns>)>>,
 }
 
 impl Scoped {
@@ -305,7 +312,61 @@ impl Scoped {
                 ("members", columns([("team", BuiltinType::Text), ("rank", BuiltinType::Integer)])),
             ],
             entered: Vec::new(),
+            declared: Vec::new(),
         }
+    }
+
+    /// The columns `FROM name` reads.
+    fn relation(&self, name: &ObjectName) -> Option<Columns> {
+        let last = name.0.last().and_then(ObjectNamePart::as_ident)?;
+        if name.0.len() == 1 {
+            let mut declared = self.declared.iter().rev().flatten();
+            if let Some((_, columns)) = declared.find(|(cte, _)| *cte == last.value) {
+                return columns.clone();
+            }
+        }
+        self.tables
+            .iter()
+            .find(|(table, _)| *table == last.value)
+            .map(|(_, columns)| columns.clone())
+    }
+
+    /// The columns `query` returns, each an integer or a column of its
+    /// `FROM`.
+    fn output(&mut self, query: &Query) -> Result<Option<Columns>, ParserError> {
+        let mut body = query.body.as_ref();
+        while let SetExpr::SetOperation { left, .. } = body {
+            body = left;
+        }
+        let SetExpr::Select(select) = body else { return Ok(None) };
+        let entered = !select.from.is_empty();
+        if entered && !self.enter_select(select)? {
+            return Ok(None);
+        }
+        let columns = select
+            .projection
+            .iter()
+            .map(|item| {
+                let (value, name) = match item {
+                    SelectItem::ExprWithAlias { expr, alias } => (expr, alias),
+                    SelectItem::UnnamedExpr(value @ Expr::Identifier(name)) => (value, name),
+                    SelectItem::UnnamedExpr(value @ Expr::CompoundIdentifier(parts)) => {
+                        (value, &parts[1])
+                    }
+                    _ => return Ok(None),
+                };
+                let evaluation = if matches!(value, Expr::Value(_)) {
+                    Some(column(Type::Builtin(BuiltinType::Integer), true))
+                } else {
+                    self.reference(value)?.map(|resolved| resolved.evaluation)
+                };
+                Ok(evaluation.map(|evaluation| (name.value.clone(), evaluation)))
+            })
+            .collect();
+        if entered {
+            self.leave_select();
+        }
+        columns
     }
 }
 
@@ -335,7 +396,7 @@ impl Context for Scoped {
             .iter()
             .enumerate()
             .rev()
-            .map(|(depth, (table, exposed))| (depth + 1, exposed.as_str(), &self.tables[*table].1))
+            .map(|(depth, (columns, exposed))| (depth + 1, exposed.as_str(), columns))
             .chain([(0, "docs", &self.row.columns)]);
         for (depth, exposed, columns) in scopes {
             if qualifier.is_some_and(|qualifier| qualifier.value != exposed) {
@@ -364,25 +425,45 @@ impl Context for Scoped {
         let TableFactor::Table { name, alias, .. } = &from.relation else {
             return Ok(false);
         };
-        let Some(name) = name.0.last().and_then(ObjectNamePart::as_ident) else {
+        let Some(last) = name.0.last().and_then(ObjectNamePart::as_ident) else {
             return Ok(false);
         };
-        if name.value == "broken" {
+        if last.value == "broken" {
             return Err(ParserError::ParserError("broken".to_string()));
         }
-        let Some(table) = self.tables.iter().position(|(table, _)| *table == name.value) else {
+        let Some(columns) = self.relation(name) else {
             return Ok(false);
         };
         if !from.joins.is_empty() {
             return Ok(false);
         }
-        let exposed = alias.as_ref().map_or(&name.value, |alias| &alias.name.value).clone();
-        self.entered.push((table, exposed));
+        let exposed = alias.as_ref().map_or(&last.value, |alias| &alias.name.value).clone();
+        self.entered.push((columns, exposed));
         Ok(true)
     }
 
     fn leave_select(&mut self) {
         self.entered.pop().expect("every left select was entered");
+    }
+
+    fn enter_ctes(&mut self, ctes: &[Cte], recursive: bool) -> Result<(), ParserError> {
+        let unread = |cte: &Cte| (cte.alias.name.value.clone(), None);
+        if recursive {
+            self.declared.push(ctes.iter().map(unread).collect());
+        }
+        let columns = ctes
+            .iter()
+            .map(|cte| Ok((cte.alias.name.value.clone(), self.output(&cte.query)?)))
+            .collect::<Result<_, ParserError>>();
+        if recursive {
+            self.declared.pop();
+        }
+        self.declared.push(columns?);
+        Ok(())
+    }
+
+    fn leave_ctes(&mut self) {
+        self.declared.pop().expect("every dropped declaration was made");
     }
 }
 
@@ -392,6 +473,7 @@ fn bare_scoped(stored: &str) -> Result<String, ParserError> {
     let mut context = Scoped::docs();
     let written = bare_literals(parse(stored), None, &mut context);
     assert!(context.entered.is_empty(), "{stored} leaves {:?} entered", context.entered);
+    assert!(context.declared.is_empty(), "{stored} leaves {:?} declared", context.declared);
     written.map(|written| written.to_string())
 }
 
@@ -496,12 +578,19 @@ impl Context for Flat {
 
 #[test]
 fn a_context_with_one_scope_reads_every_select() {
-    let stored = "EXISTS (SELECT 1 FROM charms WHERE luck > (0.5)::double precision)";
-    let written = bare_literals(parse(stored), None, &mut Flat(charms())).expect("luck resolves");
-    assert_eq!(
-        written.to_string(),
-        parse("EXISTS (SELECT 1 FROM charms WHERE luck > 0.5)").to_string()
-    );
+    for (stored, written) in [
+        (
+            "EXISTS (SELECT 1 FROM charms WHERE luck > (0.5)::double precision)",
+            "EXISTS (SELECT 1 FROM charms WHERE luck > 0.5)",
+        ),
+        (
+            "EXISTS (WITH a AS (SELECT 1 FROM charms WHERE luck > (0.5)::double precision) SELECT 1 FROM a WHERE luck > (1)::double precision)",
+            "EXISTS (WITH a AS (SELECT 1 FROM charms WHERE luck > 0.5) SELECT 1 FROM a WHERE luck > 1)",
+        ),
+    ] {
+        let read = bare_literals(parse(stored), None, &mut Flat(charms())).expect("luck resolves");
+        assert_eq!(read.to_string(), parse(written).to_string(), "{stored}");
+    }
 }
 
 /// `stored` as `bare_literals` writes it beside domains over `text`,
@@ -618,6 +707,98 @@ fn a_qualifier_the_bare_name_may_not_resolve_through_is_kept() {
         "EXISTS (SELECT 1 FROM members WHERE (members).team IS NULL)",
     ] {
         assert_bare_scoped(kept, kept);
+    }
+}
+
+/// Each stored spelling is the one PostgreSQL 18.7 prints for the written one,
+/// but for the schema it qualifies a table of the expression's name with.
+#[test]
+fn a_select_reads_the_common_table_expressions_visible_to_it() {
+    for (stored, written) in [
+        (
+            "luck IN (WITH a AS (SELECT 1 AS x) SELECT a.x FROM a WHERE (a.x > 0))",
+            "luck IN (WITH a AS (SELECT 1 AS x) SELECT x FROM a WHERE (x > 0))",
+        ),
+        (
+            "EXISTS (WITH a AS (SELECT members.team AS t FROM members WHERE (members.team = 'k'::text)) SELECT 1 FROM a WHERE (a.t = 'z'::text))",
+            "EXISTS (WITH a AS (SELECT team AS t FROM members WHERE (team = 'k')) SELECT 1 FROM a WHERE (t = 'z'))",
+        ),
+        (
+            "luck IN (WITH a AS (SELECT 1 AS n), b AS (SELECT a.n AS m FROM a WHERE (a.n > 0)) SELECT b.m FROM b WHERE (b.m > 0))",
+            "luck IN (WITH a AS (SELECT 1 AS n), b AS (SELECT n AS m FROM a WHERE (n > 0)) SELECT m FROM b WHERE (m > 0))",
+        ),
+        (
+            "luck IN (WITH RECURSIVE a AS (SELECT 1 AS n UNION ALL SELECT (a_1.n + 1) FROM a a_1 WHERE (a_1.n < 5)) SELECT a.n FROM a WHERE (a.n > 2))",
+            "luck IN (WITH RECURSIVE a AS (SELECT 1 AS n UNION ALL SELECT (n + 1) FROM a WHERE (n < 5)) SELECT n FROM a WHERE (n > 2))",
+        ),
+        (
+            "EXISTS (WITH a AS (SELECT 1 AS n) SELECT 1 FROM a UNION SELECT 1 FROM a WHERE (a.n > 0))",
+            "EXISTS (WITH a AS (SELECT 1 AS n) SELECT 1 FROM a UNION SELECT 1 FROM a WHERE (n > 0))",
+        ),
+        (
+            "EXISTS (WITH a AS (SELECT 1 AS n) SELECT 1 FROM members WHERE (members.rank IN (SELECT a.n FROM a)))",
+            "EXISTS (WITH a AS (SELECT 1 AS n) SELECT 1 FROM members WHERE (rank IN (SELECT n FROM a)))",
+        ),
+    ] {
+        assert_bare_scoped(stored, written);
+        assert_bare_scoped(written, written);
+    }
+}
+
+/// An expression hides the table of its name after its own query, and an
+/// outer expression of its name until its query ends.
+#[test]
+fn a_common_table_expression_hides_its_name_only_where_it_is_visible() {
+    for (stored, written) in [
+        (
+            "EXISTS (WITH members AS (SELECT members_1.rank AS level FROM members members_1 WHERE (members_1.team = 'k'::text)) SELECT 1 FROM members WHERE (members.level > 0))",
+            "EXISTS (WITH members AS (SELECT rank AS level FROM members WHERE (team = 'k')) SELECT 1 FROM members WHERE (level > 0))",
+        ),
+        (
+            "EXISTS (WITH b AS (SELECT members_1.team AS t FROM members members_1), members AS (SELECT 1 AS n) SELECT 1 FROM b WHERE ((b.t = 'q'::text) AND EXISTS (SELECT 1 FROM members WHERE (members.n = 1))))",
+            "EXISTS (WITH b AS (SELECT team AS t FROM members), members AS (SELECT 1 AS n) SELECT 1 FROM b WHERE ((t = 'q') AND EXISTS (SELECT 1 FROM members WHERE (n = 1))))",
+        ),
+        (
+            "EXISTS (WITH a AS (SELECT 1 AS n) SELECT 1 FROM a WHERE EXISTS (WITH a AS (SELECT a_2.n AS m FROM a a_2) SELECT 1 FROM a z WHERE (z.m > 0)) AND EXISTS (SELECT 1 FROM a a_1 WHERE (a_1.n > 0)))",
+            "EXISTS (WITH a AS (SELECT 1 AS n) SELECT 1 FROM a WHERE EXISTS (WITH a AS (SELECT n AS m FROM a) SELECT 1 FROM a AS z WHERE (m > 0)) AND EXISTS (SELECT 1 FROM a WHERE (n > 0)))",
+        ),
+        (
+            "EXISTS (WITH members AS (SELECT 1 AS n) SELECT 1 FROM members WHERE (members.n > 0)) AND EXISTS (SELECT 1 FROM members WHERE (members.rank > 0))",
+            "EXISTS (WITH members AS (SELECT 1 AS n) SELECT 1 FROM members WHERE (n > 0)) AND EXISTS (SELECT 1 FROM members WHERE (rank > 0))",
+        ),
+    ] {
+        assert_bare_scoped(stored, written);
+        assert_bare_scoped(written, written);
+    }
+}
+
+/// A `WITH` inside a select the context does not enter stays unread, and an
+/// expression the context cannot read hides the table of its name.
+#[test]
+fn a_common_table_expression_the_context_cannot_read_keeps_the_qualifiers() {
+    for kept in [
+        "EXISTS (SELECT 1 FROM ledger WHERE EXISTS (WITH a AS (SELECT 1 AS x) SELECT a.x FROM a))",
+        "EXISTS (WITH members AS (SELECT 1 AS rank FROM ledger) SELECT 1 FROM members WHERE members.rank > 0)",
+        "EXISTS (WITH a AS (SELECT ledger.x FROM ledger), b AS (SELECT a.x FROM a) SELECT b.x FROM b)",
+    ] {
+        assert_bare_scoped(kept, kept);
+    }
+}
+
+#[test]
+fn a_failing_common_table_expression_fails_the_rewrite_and_drops_every_declaration() {
+    for failing in [
+        "EXISTS (WITH a AS (SELECT 1 AS n), b AS (SELECT n FROM a WHERE broken = 'x'::text) SELECT 1 FROM b)",
+        "EXISTS (WITH a AS (SELECT 1 AS n), b AS (SELECT broken AS m FROM a) SELECT 1 FROM b)",
+        "EXISTS (WITH RECURSIVE a AS (SELECT 1 AS n), b AS (SELECT n FROM broken) SELECT 1 FROM b)",
+        "EXISTS (WITH RECURSIVE a AS (SELECT 1 AS n UNION ALL SELECT n FROM broken) SELECT 1 FROM a)",
+        "EXISTS (WITH a AS (SELECT 1 AS n) SELECT 1 FROM a WHERE EXISTS (WITH b AS (SELECT 1 AS m) SELECT 1 FROM broken))",
+    ] {
+        assert_eq!(
+            bare_scoped(failing),
+            Err(ParserError::ParserError("broken".to_string())),
+            "{failing}"
+        );
     }
 }
 

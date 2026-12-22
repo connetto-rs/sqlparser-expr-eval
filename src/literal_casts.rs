@@ -1,13 +1,13 @@
 //! Expressions PostgreSQL stored, written back the way their SQL was written.
 
 use alloc::{borrow::Cow, boxed::Box, string::ToString, vec::Vec};
-use core::{convert::Infallible, mem, ops::ControlFlow};
+use core::{convert::Infallible, mem, ops::ControlFlow, slice};
 
 use sql_values::postgres::BuiltinType;
 use sqlparser::{
     ast::{
-        BinaryOperator, CastKind, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
-        Ident, Query, Select, UnaryOperator, Value, VisitorMut,
+        BinaryOperator, CastKind, Cte, DataType, Expr, FunctionArg, FunctionArgExpr,
+        FunctionArguments, Ident, Query, Select, UnaryOperator, Value, VisitorMut, With,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -94,7 +94,9 @@ use crate::{
 /// Inside a subquery each `SELECT` is read in the scope
 /// [`Context::enter_select`] gives it. A `SELECT` the context does not enter
 /// is left as it is with every query inside it, and so is what a query holds
-/// outside a `SELECT`, as its `ORDER BY`, `LIMIT` or `VALUES`.
+/// outside a `SELECT`, as its `ORDER BY`, `LIMIT` or `VALUES`. The common
+/// table expressions a `SELECT` sees are declared through
+/// [`Context::enter_ctes`].
 ///
 /// A qualified column name read in such a scope is written bare where
 /// [`Context::reference`] resolves both spellings to equal references, and
@@ -147,10 +149,18 @@ pub(crate) enum Literal {
 }
 
 /// A query or a `SELECT` around the walked node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 enum Scope {
     /// A query, whose clauses outside its `SELECT` are left as written.
-    Query,
+    Query {
+        /// How many of the scopes right around it are its declarations.
+        declarations: usize,
+        /// Its `WITH` clause, held once read so that the walk of the query
+        /// does not read it again.
+        with: Option<With>,
+    },
+    /// Common table expressions declared to the context.
+    Declared,
     /// A `SELECT` the context entered.
     Entered,
     /// A `SELECT` the context cannot read, or one inside it.
@@ -169,18 +179,36 @@ impl<C: Context> VisitorMut for Writer<'_, C> {
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<C::Error> {
         drop_invented_ranges(query);
-        self.scopes.push(Scope::Query);
+        let (mut declarations, mut held) = (0, None);
+        if !self.unread() {
+            match &mut query.with {
+                Some(with) if with.recursive => {
+                    self.declare(&with.cte_tables, true)?;
+                    declarations = 1;
+                }
+                with => {
+                    held = with.take();
+                    for cte in held.iter_mut().flat_map(|with| &mut with.cte_tables) {
+                        walk_mut(cte.query.as_mut(), self)?;
+                        self.declare(slice::from_ref(cte), false)?;
+                        declarations += 1;
+                    }
+                }
+            }
+        }
+        self.scopes.push(Scope::Query { declarations, with: held });
         ControlFlow::Continue(())
     }
 
-    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<C::Error> {
-        self.scopes.pop();
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<C::Error> {
+        if let Some(with) = self.leave_scope() {
+            query.with = Some(with);
+        }
         ControlFlow::Continue(())
     }
 
     fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<C::Error> {
-        let outer = self.scopes.iter().rev().find(|scope| **scope != Scope::Query);
-        let scope = if outer == Some(&Scope::Unread) {
+        let scope = if self.unread() {
             Scope::Unread
         } else {
             match self.context.enter_select(select) {
@@ -194,14 +222,12 @@ impl<C: Context> VisitorMut for Writer<'_, C> {
     }
 
     fn post_visit_select(&mut self, _select: &mut Select) -> ControlFlow<C::Error> {
-        if self.scopes.pop() == Some(Scope::Entered) {
-            self.context.leave_select();
-        }
+        self.leave_scope();
         ControlFlow::Continue(())
     }
 
     fn post_visit_expr(&mut self, node: &mut Expr) -> ControlFlow<C::Error> {
-        if self.scopes.last().is_some_and(|scope| *scope != Scope::Entered) {
+        if self.scopes.last().is_some_and(|scope| !matches!(scope, Scope::Entered)) {
             return ControlFlow::Continue(());
         }
         self.unqualify(node);
@@ -213,12 +239,51 @@ impl<C: Context> VisitorMut for Writer<'_, C> {
 }
 
 impl<C: Context> Writer<'_, C> {
-    /// Leaves each `SELECT` a walk broken by an error left entered.
-    fn leave(&mut self) {
-        for scope in self.scopes.drain(..).rev() {
-            if scope == Scope::Entered {
-                self.context.leave_select();
+    /// Whether the innermost `SELECT` around the walked node is unread.
+    fn unread(&self) -> bool {
+        let mut selects = self
+            .scopes
+            .iter()
+            .rev()
+            .filter(|scope| matches!(scope, Scope::Entered | Scope::Unread));
+        matches!(selects.next(), Some(Scope::Unread))
+    }
+
+    /// Declares `ctes` to the context.
+    fn declare(&mut self, ctes: &[Cte], recursive: bool) -> ControlFlow<C::Error> {
+        if let Err(error) = self.context.enter_ctes(ctes, recursive) {
+            return ControlFlow::Break(error);
+        }
+        self.scopes.push(Scope::Declared);
+        ControlFlow::Continue(())
+    }
+
+    /// Leaves the innermost scope, a query with its declarations, answering
+    /// the `WITH` clause it holds.
+    fn leave_scope(&mut self) -> Option<With> {
+        match self.scopes.pop()? {
+            Scope::Query { declarations, with } => {
+                for _ in 0..declarations {
+                    self.leave_scope();
+                }
+                with
             }
+            Scope::Declared => {
+                self.context.leave_ctes();
+                None
+            }
+            Scope::Entered => {
+                self.context.leave_select();
+                None
+            }
+            Scope::Unread => None,
+        }
+    }
+
+    /// Leaves each scope a walk broken by an error left entered.
+    fn leave(&mut self) {
+        while !self.scopes.is_empty() {
+            self.leave_scope();
         }
     }
 
