@@ -1,17 +1,15 @@
-//! Casts PostgreSQL stores on the string literal operands of an operator and
-//! on the string literal arguments of `COALESCE`, `GREATEST`, `LEAST` and
-//! `NULLIF`.
+//! Casts PostgreSQL stores on the operands of an operator, on the string
+//! literal elements of an array it compares with, and on the string literal
+//! arguments of `COALESCE`, `GREATEST`, `LEAST` and `NULLIF`.
 
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use core::mem;
 
 use sql_values::postgres::BuiltinType;
-use sqlparser::ast::{
-    CastKind, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ValueWithSpan,
-};
+use sqlparser::ast::{CastKind, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments};
 
 use crate::{
-    CoercionStep, Context, OperatorCoercions, Type,
+    Context, OperatorCoercions, QuantifiedCoercions, Type,
     literal_casts::uncast,
     postgres::common_type,
     predicate::string_value,
@@ -26,27 +24,42 @@ enum Side {
     Right,
 }
 
-/// Drops the cast of each string literal operand of the binary operator
-/// `node` applies where [`Context::operator_coercions`] resolves the operator
-/// without it to the same operator, reading the bare literal as the cast's
-/// type.
+/// Drops the cast of each operand of the binary operator or the comparison
+/// with `ANY` or `ALL` that `node` applies where the context resolves the
+/// operator without it to the same operator, converting the bare operand to
+/// the cast's type.
 ///
-/// The left operand is read first, and the right one beside what that leaves.
+/// Each cast is read beside what the drops before it leave, those of string
+/// literals first and then the right operand's, so `(c)::text = ANY
+/// ('{a}'::text[])` over a `char(n)` keeps the cast of `c`.
 pub(crate) fn operator<C: Context>(node: &mut Expr, context: &mut C) -> Result<(), C::Error> {
     let mut stored = None;
-    for side in [Side::Left, Side::Right] {
-        let Some((literal, data_type)) = operand(node, side).and_then(|slot| string_cast(slot))
-        else {
+    for (literal, side) in
+        [(true, Side::Right), (true, Side::Left), (false, Side::Right), (false, Side::Left)]
+    {
+        let Some((inner, data_type)) = operand(node, side).and_then(|slot| plain_cast(slot)) else {
             continue;
         };
-        let bare = Expr::Value(literal.clone());
+        if literal != is_string(inner) {
+            continue;
+        }
+        // Whatever else the cast holds may bind looser than the operator.
+        let bare = match inner {
+            Expr::Identifier(_)
+            | Expr::CompoundIdentifier(_)
+            | Expr::Value(_)
+            | Expr::Cast { .. }
+            | Expr::Array(_)
+            | Expr::Function(_) => inner.clone(),
+            _ => Expr::Nested(Box::new(inner.clone())),
+        };
         let Some(passed) = context.data_type(data_type) else { continue };
         if stored.is_none() {
-            stored = context.operator_coercions(node)?;
+            stored = resolution(node, context)?;
         }
         let Some(resolved) = &stored else { return Ok(()) };
         let Some(written) = replace(node, side, bare) else { continue };
-        match context.operator_coercions(node)? {
+        match resolution(node, context)? {
             Some(bare) if reads_alike(resolved, &bare, side, &passed) => stored = Some(bare),
             _ => {
                 replace(node, side, written);
@@ -54,6 +67,34 @@ pub(crate) fn operator<C: Context>(node: &mut Expr, context: &mut C) -> Result<(
         }
     }
     Ok(())
+}
+
+/// The operator `node` applies, with the conversion of the whole array as the
+/// right operand's in a comparison with `ANY` or `ALL`.
+#[expect(clippy::type_complexity, reason = "resolution preserves distinct catalog handle kinds")]
+fn resolution<C: Context>(
+    node: &Expr,
+    context: &mut C,
+) -> Result<Option<OperatorCoercions<C::Operator, C::Cast, C::Type>>, C::Error> {
+    if matches!(node, Expr::BinaryOp { .. }) {
+        return context.operator_coercions(node);
+    }
+    Ok(match context.quantified_coercions(node)? {
+        Some(QuantifiedCoercions::Scalar { comparison, array, .. }) => {
+            Some(OperatorCoercions { right: array, ..comparison })
+        }
+        _ => None,
+    })
+}
+
+/// Drops the cast of each string literal element of the `ARRAY[...]` that
+/// `array` is, where the other elements join into the cast's type.
+pub(crate) fn elements<C: Context>(array: &mut Expr, context: &mut C) -> Result<(), C::Error> {
+    match array {
+        Expr::Nested(inner) => elements(inner, context),
+        Expr::Array(array) => join(&mut array.elem.iter_mut().collect::<Vec<_>>(), context),
+        _ => Ok(()),
+    }
 }
 
 /// Drops the cast of each string literal among `arguments`, those of a
@@ -70,12 +111,19 @@ pub(crate) fn joined<C: Context>(
     let FunctionArguments::List(list) = arguments else { return Ok(()) };
     let arguments: Option<Vec<&mut Expr>> = list.args.iter_mut().map(positional).collect();
     let Some(mut arguments) = arguments else { return Ok(()) };
+    join(&mut arguments, context)
+}
+
+/// Drops the cast of each string literal among `arguments` where the others
+/// join into the cast's type, the last one first, so that the first keeps the
+/// type of arguments that are all cast literals.
+fn join<C: Context>(arguments: &mut [&mut Expr], context: &mut C) -> Result<(), C::Error> {
     if !arguments.iter().any(|argument| string_cast(argument).is_some()) {
         return Ok(());
     }
     // The type each argument takes part with, `None` for an untyped literal.
     let mut types = Vec::with_capacity(arguments.len());
-    for argument in &arguments {
+    for argument in arguments.iter() {
         types.push(if is_untyped(argument) {
             None
         } else {
@@ -83,7 +131,7 @@ pub(crate) fn joined<C: Context>(
             Some(ty)
         });
     }
-    for (position, argument) in arguments.iter_mut().enumerate() {
+    for (position, argument) in arguments.iter_mut().enumerate().rev() {
         let Some((_, data_type)) = string_cast(argument) else { continue };
         let passed = context.data_type(data_type);
         let stored = types[position].take();
@@ -117,54 +165,62 @@ fn positional(argument: &mut FunctionArg) -> Option<&mut Expr> {
 }
 
 /// The string literal `expression` casts and the type it casts it to.
-fn string_cast(expression: &Expr) -> Option<(&ValueWithSpan, &DataType)> {
+fn string_cast(expression: &Expr) -> Option<(&Expr, &DataType)> {
+    plain_cast(expression).filter(|(inner, _)| is_string(inner))
+}
+
+/// Whether `expression` is a string literal.
+fn is_string(expression: &Expr) -> bool {
+    matches!(expression, Expr::Value(value) if string_value(&value.value).is_some())
+}
+
+/// What `expression` casts and the type it casts it to.
+fn plain_cast(expression: &Expr) -> Option<(&Expr, &DataType)> {
     let Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr, data_type, format: None } =
         unnest(expression)
     else {
         return None;
     };
-    match unnest(expr) {
-        Expr::Value(value) if string_value(&value.value).is_some() => Some((value, data_type)),
-        _ => None,
-    }
+    Some((unnest(expr), data_type))
 }
 
-/// The operand on `side` of the binary operator `node` applies.
+/// The operand on `side` of the operator `node` applies.
 fn operand(node: &mut Expr, side: Side) -> Option<&mut Expr> {
-    let Expr::BinaryOp { left, right, .. } = node else { return None };
+    let (Expr::BinaryOp { left, right, .. }
+    | Expr::AnyOp { left, right, .. }
+    | Expr::AllOp { left, right, .. }) = node
+    else {
+        return None;
+    };
     Some(match side {
         Side::Left => left,
         Side::Right => right,
     })
 }
 
-/// Puts `operand` on `side` of the binary operator `node` applies, giving
+/// Puts `operand` on `side` of the operator `node` applies, giving
 /// back the operand it replaces.
 fn replace(node: &mut Expr, side: Side, operand: Expr) -> Option<Expr> {
     self::operand(node, side).map(|slot| mem::replace(slot, operand))
 }
 
-/// Whether the operator `bare` resolves with the literal on `side` bare is
-/// the one `stored` resolves, reading the literal as the `passed` type the
-/// stored operand reaches it as and the other operand alike.
+/// Whether the operator `bare` resolves with the operand on `side` bare is
+/// the one `stored` resolves, converting that operand to the `passed` type the
+/// stored one reaches it as and reading the other operand alike.
 fn reads_alike<Operator: Eq, Cast: Eq, Handle: Eq>(
     stored: &OperatorCoercions<Operator, Cast, Handle>,
     bare: &OperatorCoercions<Operator, Cast, Handle>,
     side: Side,
     passed: &Type<Handle>,
 ) -> bool {
-    let (written, literal, others) = match side {
+    let (written, converted, others) = match side {
         Side::Left => (&stored.left, &bare.left, stored.right == bare.right),
         Side::Right => (&stored.right, &bare.right, stored.left == bare.left),
     };
-    let read = literal.as_ref().is_some_and(|coercion| {
-        coercion.target == *passed
-            && matches!(
-                coercion.steps.as_slice(),
-                [CoercionStep::LiteralInput { type_name }] if type_name == passed
-            )
-    });
-    read && others
+    others
         && bare.operator == stored.operator
+        && converted
+            .as_ref()
+            .is_some_and(|coercion| coercion.target == *passed && !coercion.steps.is_empty())
         && written.as_ref().is_none_or(|coercion| coercion.steps.is_empty())
 }

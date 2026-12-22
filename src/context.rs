@@ -567,7 +567,9 @@ pub trait Context {
         Ok(None)
     }
 
-    /// Resolves a quantified comparison at its original occurrence.
+    /// Resolves a quantified comparison at its original occurrence, or as
+    /// [`crate::bare_literals`] writes its operands, `None` when the context
+    /// does not resolve it.
     ///
     /// # Errors
     /// Returns the catalog's resolution error.
