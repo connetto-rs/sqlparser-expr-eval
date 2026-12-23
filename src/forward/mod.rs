@@ -76,17 +76,15 @@ pub fn evaluate<C: Context>(
 fn root_conversion<C: Context>(
     dialect: &dyn EvalDialect<C>,
     context: &mut C,
-    evaluation: Evaluation<C::Type>,
+    mut evaluation: Evaluation<C::Type>,
     conversion: &crate::Coercion<C::Cast, C::Type>,
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    let parsing = evaluation.parsing().clone();
-    let (converted, read) = crate::coercion::read(context, evaluation, conversion, false)?;
-    let read = if dialect.resolves_operators_while_parsing() {
-        read
-    } else {
-        crate::raises::Parsing::default()
-    };
-    Ok(converted.with_parsing(parsing.then(read)))
+    if dialect.resolves_operators_while_parsing() {
+        return crate::coerce(context, evaluation, conversion);
+    }
+    let parsing = evaluation.take_parsing();
+    let converted = crate::coercion::apply(context, evaluation, conversion, false)?;
+    Ok(converted.with_parsing(parsing))
 }
 
 /// Evaluates borrowed comparison operands using the selected operator.

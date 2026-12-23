@@ -780,8 +780,9 @@ pub trait Context {
     /// its parts tell, `None` to evaluate it as written. The evaluator asks
     /// about every node but a reference, with its parentheses stripped, and
     /// the answer stands for the node and its operands, so the context
-    /// answers for what they would raise. The answer is met with the
-    /// guarantee the node's subject satisfies.
+    /// answers for what they would raise, with [`Evaluation::with_parsing`]
+    /// for what PostgreSQL raises while it parses them. The answer is met
+    /// with the guarantee the node's subject satisfies.
     ///
     /// # Errors
     ///

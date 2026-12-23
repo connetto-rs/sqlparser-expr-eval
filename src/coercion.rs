@@ -13,16 +13,20 @@ use crate::{
     scalar::{self, Cast, ScalarType},
 };
 
-/// Applies the conversions selected by the catalog.
+/// Applies the conversions selected by the catalog. The result carries what
+/// PostgreSQL raises while it parses `value`, then what it raises reading an
+/// untyped literal as the type a [`CoercionStep::LiteralInput`] names.
 ///
 /// # Errors
 /// Returns a catalog description or domain check error.
 pub fn coerce<C: Context>(
     context: &mut C,
-    value: Evaluation<C::Type>,
+    mut value: Evaluation<C::Type>,
     coercion: &Coercion<C::Cast, C::Type>,
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    apply(context, value, coercion, false)
+    let parsing = value.take_parsing();
+    let (converted, literal) = read(context, value, coercion, false)?;
+    Ok(converted.with_parsing(parsing.then(literal)))
 }
 
 pub(crate) fn apply<C: Context>(
