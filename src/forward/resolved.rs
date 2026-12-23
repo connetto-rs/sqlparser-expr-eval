@@ -228,14 +228,7 @@ pub(super) fn evaluate<C: Context>(
                     }
                     Common::Unresolved(None) => return unresolved_operands(state, inputs),
                 };
-            let collation = state.derived_collation(&values);
-            // Sub-arrays of the common array type add a dimension.
-            let array = if element.element(state.context).is_some() {
-                super::arrays::multidimensional(&values, state.context)
-            } else {
-                construct_array(&values, element.array(state.context))
-            };
-            Ok(Some(array.with_derived_collation(collation, state.context)))
+            Ok(Some(array_of(state, &values, Some(&element))))
         }
         Expr::UnaryOp { op, expr } if *op != sqlparser::ast::UnaryOperator::Not => {
             let Some(resolution) = state.context.operator_coercions(expression)? else {
@@ -798,28 +791,16 @@ fn quantified<C: Context>(
             if array.elem.len() != conversions.len() {
                 return Ok(Some(Evaluation::unknown(None)));
             }
-            let mut elements = Vec::with_capacity(array.elem.len());
-            let mut raises = Errors::default();
-            let mut element_type = None;
-            for (expression, conversion) in array.elem.iter().zip(conversions) {
-                let value = forward(state, expression)?;
-                let value = operand(state, value, conversion.as_ref())?;
-                raises |= value.errors();
-                element_type = value.ty().cloned();
-                if value.is_always_null() {
-                    elements.push(None);
-                } else if let Some(value) = value.constant() {
-                    elements.push(Some(value.clone()));
-                } else {
-                    return Ok(Some(Evaluation::unknown(Type::Builtin(BuiltinType::Boolean))));
-                }
+            // PostgreSQL reads every element before it converts one.
+            let mut values = Vec::with_capacity(array.elem.len());
+            for expression in &array.elem {
+                values.push(forward(state, expression)?);
             }
-            let array_type = element_type.and_then(|element| element.array(state.context));
-            Evaluation::known(
-                sql_values::postgres::PgValue::Array(sql_values::postgres::PgArray::new(elements)),
-                array_type,
-            )
-            .with_errors(raises)
+            let mut converted = Vec::with_capacity(values.len());
+            for (value, conversion) in values.into_iter().zip(conversions) {
+                converted.push(operand(state, value, conversion.as_ref())?);
+            }
+            array_of(state, &converted, converted.iter().find_map(Evaluation::ty))
         }
     };
     let right = operand(state, right, array.as_ref())?;
@@ -834,7 +815,16 @@ fn pattern_match<C: Context>(
     escape: Option<&Expr>,
 ) -> Result<Option<Evaluation<C::Type>>, C::Error> {
     let Some(resolution) = state.context.pattern_coercions(expression)? else {
-        return unresolved_operands(state, [subject, pattern].into_iter().chain(escape));
+        let mut values = Vec::from([forward(state, subject)?, forward(state, pattern)?]);
+        if matches!(expression, Expr::Like { any: true, .. } | Expr::ILike { any: true, .. })
+            && let Some(refused) = state.non_array_operand(&values[1])
+        {
+            return Ok(Some(refused));
+        }
+        if let Some(escape) = escape {
+            values.push(forward(state, escape)?);
+        }
+        return Ok(Some(unresolved_values(state, &values)));
     };
     let subject = forward(state, subject)?;
     let subject = operand(state, subject, resolution.subject.as_ref())?;
@@ -909,7 +899,8 @@ fn compare_array<C: Context>(
             let value = match element {
                 Some(value) => Evaluation::known(value.clone(), element_type.clone()),
                 None => Evaluation::null(element_type.clone()),
-            };
+            }
+            .with_collation(right.collation());
             let value = operand(state, value, comparison.right.as_ref())?;
             let compared = operator_values(state, comparison, left.clone(), value, None)?;
             raises |= compared.errors();
@@ -983,6 +974,23 @@ fn membership<C: Context>(
         return Ok(Some(Evaluation::unknown(Type::Builtin(BuiltinType::Boolean))));
     }
     Ok(Some(Evaluation::deciding(outcomes, raises)))
+}
+
+/// `ARRAY[...]` of `values`, already converted to `element`, under the
+/// collation they derive.
+fn array_of<C: Context>(
+    state: &mut State<'_, C>,
+    values: &[Evaluation<C::Type>],
+    element: Option<&Type<C::Type>>,
+) -> Evaluation<C::Type> {
+    let collation = state.derived_collation(values);
+    // Sub-arrays of the common array type add a dimension.
+    let array = if element.is_some_and(|element| element.element(state.context).is_some()) {
+        super::arrays::multidimensional(values, state.context)
+    } else {
+        construct_array(values, element.and_then(|element| element.array(state.context)))
+    };
+    array.with_derived_collation(collation, state.context)
 }
 
 fn construct_array<Handle: Clone + Ord + core::fmt::Debug>(

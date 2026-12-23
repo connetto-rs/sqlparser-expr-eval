@@ -32,6 +32,18 @@ pub(crate) fn operand_name<'c, C: Context>(
     type_name(operand.ty()?, context)
 }
 
+/// The element type of `array`, the right operand of `ANY` or `ALL`, as
+/// PostgreSQL names it, `unknown` for an untyped literal or `NULL`.
+pub(crate) fn element_name<'c, C: Context>(
+    array: &Evaluation<C::Type>,
+    context: &'c C,
+) -> Option<Cow<'c, str>> {
+    if array.is_untyped() {
+        return operand_name(array, context);
+    }
+    type_name(&array.ty()?.element(context)?, context)
+}
+
 /// `ty` as PostgreSQL's `format_type` names it without a modifier.
 pub(crate) fn type_name<'c, C: Context>(
     ty: &Type<C::Type>,
@@ -96,6 +108,8 @@ fn resolution(sqlstate: SqlState) -> Option<&'static str> {
 pub(crate) enum Refused<'e> {
     /// A binary operator under the name PostgreSQL resolves it by.
     Binary(&'e Expr, Cow<'static, str>, &'e Expr),
+    /// A binary operator between a value and each element of an array.
+    Quantified(&'e Expr, Cow<'static, str>, &'e Expr),
     /// A prefix operator.
     Prefix(UnaryOperator, &'e Expr),
 }
@@ -104,12 +118,9 @@ impl<'e> Refused<'e> {
     /// The operator `expression` applies, `None` for one resolved in
     /// several steps.
     pub(crate) fn of(expression: &'e Expr) -> Option<Self> {
-        let pattern = |expr, negated, operator: &'static str, negation: &'static str, pattern| {
-            Some(Self::Binary(
-                expr,
-                Cow::Borrowed(if negated { negation } else { operator }),
-                pattern,
-            ))
+        let pattern = |any, expr, operator: &'static str, pattern| {
+            let form = if any { Self::Quantified } else { Self::Binary };
+            Some(form(expr, Cow::Borrowed(operator), pattern))
         };
         match expression {
             Expr::BinaryOp { op: BinaryOperator::And | BinaryOperator::Or, .. } => None,
@@ -119,16 +130,22 @@ impl<'e> Refused<'e> {
             Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => {
                 Some(Self::Binary(left, Cow::Borrowed("="), right))
             }
+            Expr::AnyOp { left, compare_op, right, .. }
+            | Expr::AllOp { left, compare_op, right }
+                if !matches!(crate::syntax::unnest(right), Expr::Subquery(_)) =>
+            {
+                Some(Self::Quantified(left, Cow::Owned(operator_name(compare_op)?), right))
+            }
             Expr::Like {
                 kind: sqlparser::ast::LikeKind::Like,
                 negated,
+                any,
                 expr,
                 pattern: matched,
                 escape_char: None,
-                ..
-            } => pattern(expr, *negated, "~~", "!~~", matched),
-            Expr::ILike { negated, expr, pattern: matched, escape_char: None, .. } => {
-                pattern(expr, *negated, "~~*", "!~~*", matched)
+            } => pattern(*any, expr, if *negated { "!~~" } else { "~~" }, matched),
+            Expr::ILike { negated, any, expr, pattern: matched, escape_char: None } => {
+                pattern(*any, expr, if *negated { "!~~*" } else { "~~*" }, matched)
             }
             Expr::UnaryOp { op, expr } if *op != UnaryOperator::Not => {
                 Some(Self::Prefix(*op, expr))

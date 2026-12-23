@@ -618,7 +618,6 @@ fn read_expression<C: Context>(
 /// Whether reading `expression` records its refusals in the order PostgreSQL
 /// meets them, so that the first one recorded is the one it reports.
 fn reads_in_parse_order(catalog: bool, expression: &Expr) -> bool {
-    let subquery = |expr: &Expr| matches!(syntax::unnest(expr), Expr::Subquery(_));
     let tuple = |expr: &Expr| matches!(syntax::unnest(expr), Expr::Tuple(_));
     match expression {
         Expr::BinaryOp { left, right, .. }
@@ -631,7 +630,6 @@ fn reads_in_parse_order(catalog: bool, expression: &Expr) -> bool {
         Expr::In { target: sqlparser::ast::InTarget::List(members), .. } => {
             !catalog || members.len() < 2
         }
-        Expr::AnyOp { right, .. } | Expr::AllOp { right, .. } => !catalog || subquery(right),
         // The catalog joins the results of a `CASE` before its conditions.
         Expr::Case { .. } => !catalog,
         Expr::Function(call) => syntax::plain_arguments(call).is_some(),
@@ -733,7 +731,7 @@ fn refused_operands<C: Context>(
     expression: &Expr,
     sqlstate: sqlstate::SqlState,
 ) -> Result<Option<alloc::string::String>, C::Error> {
-    use crate::refusal::{Refused, binary_operator, operand_name, prefix_operator};
+    use crate::refusal::{Refused, binary_operator, element_name, operand_name, prefix_operator};
     if let Some(comparison) = rows::compared(state.dialect, expression) {
         return rows::refused(state, expression, comparison, sqlstate);
     }
@@ -752,6 +750,21 @@ fn refused_operands<C: Context>(
                 operand_name(&left, context),
                 &operator,
                 operand_name(&right, context),
+            )
+        }
+        Some(Refused::Quantified(left, operator, array)) => {
+            let left = forward(state, left)?;
+            let array = forward(state, array)?;
+            // PostgreSQL looks the operator up once it has an array.
+            if state.non_array_operand(&array).is_some() {
+                return Ok(None);
+            }
+            let context = &*state.context;
+            binary_operator(
+                sqlstate,
+                operand_name(&left, context),
+                &operator,
+                element_name(&array, context),
             )
         }
         Some(Refused::Prefix(operator, operand)) => {
