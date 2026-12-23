@@ -439,8 +439,14 @@ pub(super) fn evaluate<C: Context>(
             else {
                 return Ok(None);
             };
-            let result =
-                row_quantified(state, expr, &BinaryOperator::Eq, query, true, &comparisons)?;
+            let result = functions::row_subquery(
+                state,
+                expr,
+                &BinaryOperator::Eq,
+                query,
+                true,
+                Some(&comparisons),
+            )?;
             Ok(Some(if *negated {
                 Evaluation::deciding(
                     crate::support::not_outcomes(result.outcomes()),
@@ -732,8 +738,8 @@ fn quantified<C: Context>(
     any: bool,
 ) -> Result<Option<Evaluation<C::Type>>, C::Error> {
     let Some(resolution) = state.context.quantified_coercions(expression)? else {
-        if matches!(crate::syntax::unnest(right), Expr::Subquery(_)) {
-            return unresolved_operands(state, [left, right]);
+        if let Expr::Subquery(query) = crate::syntax::unnest(right) {
+            return functions::unread_subquery(state, left, query).map(Some);
         }
         let values = [forward(state, left)?, forward(state, right)?];
         if let Some(refused) = state.non_array_operand(&values[1]) {
@@ -749,7 +755,7 @@ fn quantified<C: Context>(
                 let comparisons = [Some(comparison)];
                 return functions::row_subquery(
                     state,
-                    &[left],
+                    left,
                     compare_op,
                     query,
                     any,
@@ -763,7 +769,15 @@ fn quantified<C: Context>(
             let Expr::Subquery(query) = crate::syntax::unnest(right) else {
                 return unresolved_operands(state, [left, right]);
             };
-            return row_quantified(state, left, compare_op, query, any, &comparisons).map(Some);
+            return functions::row_subquery(
+                state,
+                left,
+                compare_op,
+                query,
+                any,
+                Some(&comparisons),
+            )
+            .map(Some);
         }
     };
     let left = forward(state, left)?;
@@ -810,24 +824,6 @@ fn quantified<C: Context>(
     };
     let right = operand(state, right, array.as_ref())?;
     Ok(Some(compare_array(state, &comparison, &left, &right, any)?))
-}
-
-#[expect(clippy::type_complexity, reason = "field plans carry the context's catalog handles")]
-fn row_quantified<C: Context>(
-    state: &mut State<'_, C>,
-    left: &Expr,
-    operator: &BinaryOperator,
-    query: &sqlparser::ast::Query,
-    any: bool,
-    comparisons: &[Option<OperatorCoercions<C::Operator, C::Cast, C::Type>>],
-) -> Result<Evaluation<C::Type>, C::Error> {
-    let Some(fields) = crate::support::row_fields(state.dialect, left) else {
-        return Ok(Evaluation::unknown(Type::Builtin(BuiltinType::Boolean)));
-    };
-    if fields.is_empty() || fields.len() != comparisons.len() {
-        return Ok(Evaluation::unknown(Type::Builtin(BuiltinType::Boolean)));
-    }
-    functions::row_subquery(state, &fields, operator, query, any, Some(comparisons))
 }
 
 fn pattern_match<C: Context>(

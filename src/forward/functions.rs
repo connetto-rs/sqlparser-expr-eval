@@ -2,8 +2,9 @@
 
 use alloc::{collections::BTreeSet, string::String, vec::Vec};
 use core::{
+    cmp::Ordering,
     fmt::{Debug, Write},
-    ops::Bound,
+    ops::{Bound, ControlFlow},
 };
 
 use sql_values::postgres::{
@@ -1730,10 +1731,15 @@ pub(super) fn in_list<C: Context>(
     let (o, read_raises) = match kinds.iter().filter(|kind| **kind == Member::Nested).count() {
         0 => read(state, &constant(false)),
         1 => {
-            // The two readings compare the members in two orders.
-            state.ordered = false;
+            // The two readings compare the members in two orders, after
+            // PostgreSQL parsed them all.
+            let parsed = core::mem::take(&mut state.parsing);
+            let ordered = core::mem::replace(&mut state.ordered, false);
             let (outer, outer_raises) = read(state, &constant(false));
             let (own, own_raises) = read(state, &constant(true));
+            state.ordered = ordered;
+            let compared = core::mem::replace(&mut state.parsing, parsed);
+            state.parse(compared);
             (outer.union(own), outer_raises | own_raises)
         }
         _ => {
@@ -1752,17 +1758,14 @@ pub(super) fn in_subquery<C: Context>(
     subquery: &Query,
     negated: bool,
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    if let Some(fields) = support::row_fields(state.dialect, expr) {
+    if support::row_fields(state.dialect, expr).is_some() {
         // `NOT IN` is `<> ALL`.
         let op = if negated { BinaryOperator::NotEq } else { BinaryOperator::Eq };
-        return row_subquery(state, &fields, &op, subquery, !negated, None);
+        return row_subquery(state, expr, &op, subquery, !negated, None);
     }
     // PostgreSQL parses the subquery before the operand.
     let query = state.query(subquery)?;
     let value = forward(state, expr)?;
-    if value.is_impossible() {
-        return Ok(Evaluation::impossible(Type::Builtin(BuiltinType::Boolean)));
-    }
     let SubqueryOperand { compared, rows, .. } =
         match subquery_comparison(state, value, &BinaryOperator::Eq, query, expr) {
             SubqueryComparison::Operand(operand) => operand,
@@ -2053,21 +2056,22 @@ pub(super) fn any_all<C: Context>(
     if crate::backward::CmpOp::of(op).is_none() {
         // A boolean operator the reading does not model, such as a `~~`
         // pattern match, may answer anything or raise.
+        if let Expr::Subquery(subquery) = syntax::unnest(right) {
+            return unread_subquery(state, left, subquery);
+        }
         if forward(state, left)?.is_impossible() {
             return Ok(Evaluation::impossible(Type::Builtin(BuiltinType::Boolean)));
         }
-        if !matches!(syntax::unnest(right), Expr::Subquery(_)) {
-            forward(state, right)?;
-        }
+        forward(state, right)?;
         state.parse(Parsing::unmodelled());
         return Ok(unknown_outcome(Raises::Any.into()));
     }
-    match (syntax::unnest(right), support::row_fields(state.dialect, left)) {
-        (Expr::Subquery(subquery), Some(fields)) => {
-            row_subquery(state, &fields, op, subquery, is_any, None)
+    match syntax::unnest(right) {
+        Expr::Subquery(subquery) if support::row_fields(state.dialect, left).is_some() => {
+            row_subquery(state, left, op, subquery, is_any, None)
         }
-        (Expr::Subquery(subquery), None) => subquery_any_all(state, left, op, subquery, is_any),
-        (right, _) => value_any_all(state, left, op, right, is_any),
+        Expr::Subquery(subquery) => subquery_any_all(state, left, op, subquery, is_any),
+        right => value_any_all(state, left, op, right, is_any),
     }
 }
 
@@ -2082,9 +2086,6 @@ fn subquery_any_all<C: Context>(
     // PostgreSQL parses the subquery before the left operand.
     let query = state.query(subquery)?;
     let value = forward(state, left)?;
-    if value.is_impossible() {
-        return Ok(Evaluation::impossible(Type::Builtin(BuiltinType::Boolean)));
-    }
     let (value_null, value_has_values) = (value.may_be_null(), !value.values().is_empty());
     let SubqueryOperand { compared, column, rows } =
         match subquery_comparison(state, value, op, query, left) {
@@ -2479,14 +2480,19 @@ fn subquery_comparison<C: Context>(
     state: &mut State<'_, C>,
     value: Evaluation<C::Type>,
     op: &BinaryOperator,
-    query: QueryEvaluation<C::Type>,
+    mut query: QueryEvaluation<C::Type>,
     operand: &Expr,
 ) -> SubqueryComparison<C::Type> {
-    // A `ROW(...)` call the dialect does not read may be a row of any width.
-    let columns = query
-        .columns
-        .filter(|columns| columns.len() == 1 || !crate::predicate::is_row_call(operand));
-    let Some(columns) = columns else {
+    if let Some(refused) = refused_width(state, &mut query, operand, 1) {
+        return SubqueryComparison::Condition(refused);
+    }
+    if value.is_impossible() {
+        return SubqueryComparison::Condition(Evaluation::impossible(Type::Builtin(
+            BuiltinType::Boolean,
+        )));
+    }
+    let column = query.columns.take().and_then(|mut columns| columns.pop());
+    let Some(column) = column else {
         let raises = value.errors() | Raises::Any.when(query.error);
         let unknown = Values::Unlisted(Unlisted::any());
         return SubqueryComparison::Condition(Evaluation::reading(
@@ -2494,12 +2500,6 @@ fn subquery_comparison<C: Context>(
             true,
             raises,
             unknown,
-        ));
-    };
-    let Ok([column]) = <[Evaluation<C::Type>; 1]>::try_from(columns) else {
-        return SubqueryComparison::Condition(Evaluation::raising(
-            Type::Builtin(BuiltinType::Boolean),
-            Some(pg::SYNTAX_ERROR),
         ));
     };
     let collation = column.collation().implicit();
@@ -2510,25 +2510,107 @@ fn subquery_comparison<C: Context>(
     SubqueryComparison::Operand(SubqueryOperand { compared, column, rows: query.rows })
 }
 
+/// The refusal of a subquery of the wrong width, which PostgreSQL words as
+/// `message` while it parses and another engine raises.
+fn wrong_width<C: Context>(
+    state: &mut State<'_, C>,
+    ty: Option<Type<C::Type>>,
+    message: &str,
+) -> Evaluation<C::Type> {
+    if !state.dialect.resolves_operators_while_parsing() {
+        return Evaluation::raising(ty, Some(pg::SYNTAX_ERROR));
+    }
+    let refused = Evaluation::refused(ty, pg::SYNTAX_ERROR, Some(message.into()));
+    state.parse(refused.parsing().clone());
+    refused
+}
+
+/// The refusal of `query` where it has another number of columns than
+/// `operand`, a row of `fields` fields or a value counting as one. The
+/// columns are left unknown beside a row whose fields are.
+fn refused_width<C: Context>(
+    state: &mut State<'_, C>,
+    query: &mut QueryEvaluation<C::Type>,
+    operand: &Expr,
+    fields: usize,
+) -> Option<Evaluation<C::Type>> {
+    let columns = query.columns.as_ref()?.len();
+    if support::is_uncounted_row(state.dialect, operand) {
+        query.columns = None;
+        return None;
+    }
+    let message = match columns.cmp(&fields) {
+        Ordering::Equal => return None,
+        Ordering::Greater => "subquery has too many columns",
+        Ordering::Less => "subquery has too few columns",
+    };
+    Some(wrong_width(state, Some(Type::Builtin(BuiltinType::Boolean)), message))
+}
+
+/// The readings of `subquery` and of the fields of `operand`, a value
+/// counting as one field, in the order PostgreSQL parses them. Breaks with
+/// the comparison's reading where the two differ in width or a field has no
+/// value.
+#[expect(clippy::type_complexity, reason = "the readings carry the context's type identity")]
+pub(super) fn subquery_operands<C: Context>(
+    state: &mut State<'_, C>,
+    operand: &Expr,
+    subquery: &Query,
+) -> Result<
+    ControlFlow<Evaluation<C::Type>, (QueryEvaluation<C::Type>, Vec<Evaluation<C::Type>>)>,
+    C::Error,
+> {
+    let mut query = state.query(subquery)?;
+    let values = match support::row_fields(state.dialect, operand) {
+        Some(fields) => {
+            fields.into_iter().map(|field| forward(state, field)).collect::<Result<Vec<_>, _>>()?
+        }
+        None => Vec::from([forward(state, operand)?]),
+    };
+    if let Some(refused) = refused_width(state, &mut query, operand, values.len()) {
+        return Ok(ControlFlow::Break(refused));
+    }
+    if values.iter().any(Evaluation::is_impossible) {
+        return Ok(ControlFlow::Break(Evaluation::impossible(Type::Builtin(BuiltinType::Boolean))));
+    }
+    Ok(ControlFlow::Continue((query, values)))
+}
+
+/// A comparison of `operand` with `subquery` that is read no further than
+/// its operands.
+pub(super) fn unread_subquery<C: Context>(
+    state: &mut State<'_, C>,
+    operand: &Expr,
+    subquery: &Query,
+) -> Result<Evaluation<C::Type>, C::Error> {
+    let operands = subquery_operands(state, operand, subquery)?;
+    // The subquery may run any function.
+    state.volatility = crate::Volatility::Volatile;
+    if let ControlFlow::Break(evaluation) = operands {
+        return Ok(evaluation);
+    }
+    state.parse(Parsing::unmodelled());
+    Ok(unknown_outcome(Raises::Any.into()))
+}
+
 /// `(field, ...) op ANY (subquery)`, or `op ALL` when `is_any` is unset,
-/// each field compared with the query's column in its position.
+/// each field compared with the query's column in its position. A `left` that
+/// is no row is the only field.
 #[expect(clippy::type_complexity, reason = "field plans carry the context's catalog handles")]
 pub(super) fn row_subquery<C: Context>(
     state: &mut State<'_, C>,
-    fields: &[&Expr],
+    left: &Expr,
     op: &BinaryOperator,
     subquery: &Query,
     is_any: bool,
     comparisons: Option<&[Option<crate::OperatorCoercions<C::Operator, C::Cast, C::Type>>]>,
 ) -> Result<Evaluation<C::Type>, C::Error> {
-    // PostgreSQL parses the subquery before the row.
-    let qe = state.query(subquery)?;
-    let mut values = Vec::with_capacity(fields.len());
-    for field in fields {
-        values.push(forward(state, field)?);
-    }
-    if values.iter().any(Evaluation::is_impossible) {
-        return Ok(Evaluation::impossible(Type::Builtin(BuiltinType::Boolean)));
+    let (qe, values) = match subquery_operands(state, left, subquery)? {
+        ControlFlow::Continue(operands) => operands,
+        ControlFlow::Break(evaluation) => return Ok(evaluation),
+    };
+    if comparisons.is_some_and(|comparisons| comparisons.len() != values.len()) {
+        return Ok(Evaluation::unknown(Type::Builtin(BuiltinType::Boolean)));
     }
     let Some(columns) = qe.columns else {
         let raises: Errors = values.iter().map(Evaluation::errors).collect();
@@ -2536,12 +2618,6 @@ pub(super) fn row_subquery<C: Context>(
         let unknown = Values::Unlisted(Unlisted::any());
         return Ok(Evaluation::reading(Type::Builtin(BuiltinType::Boolean), true, raises, unknown));
     };
-    if columns.len() != values.len() {
-        return Ok(Evaluation::raising(
-            Type::Builtin(BuiltinType::Boolean),
-            Some(pg::SYNTAX_ERROR),
-        ));
-    }
     let mut row = match op {
         BinaryOperator::Eq => Outcomes::TRUE,
         BinaryOperator::NotEq => Outcomes::FALSE,
@@ -2599,12 +2675,43 @@ pub(super) fn exists<C: Context>(
     Ok(Evaluation::condition(o, Raises::Any.when(qe.error)))
 }
 
+/// The refusal of `query`, read as a value or as the elements of an array,
+/// where PostgreSQL parses another number of columns than one.
+fn refused_columns<C: Context>(
+    state: &mut State<'_, C>,
+    query: &QueryEvaluation<C::Type>,
+) -> Option<Evaluation<C::Type>> {
+    let several = query.columns.as_ref().is_some_and(|columns| columns.len() != 1);
+    // Another engine may read several columns as a row.
+    (several && state.dialect.resolves_operators_while_parsing())
+        .then(|| wrong_width(state, None, "subquery must return only one column"))
+}
+
+/// The refusal of `call` where it is an `ARRAY(subquery)` of another number
+/// of columns than one.
+pub(super) fn refused_array_subquery<C: Context>(
+    state: &mut State<'_, C>,
+    call: &Function,
+) -> Result<Option<Evaluation<C::Type>>, C::Error> {
+    let FunctionArguments::Subquery(subquery) = &call.args else {
+        return Ok(None);
+    };
+    if support::simple_name(&call.name).as_deref() != Some("array") {
+        return Ok(None);
+    }
+    let query = state.query(subquery)?;
+    Ok(refused_columns(state, &query))
+}
+
 /// The forward evaluation of a scalar subquery.
 pub(super) fn scalar_subquery<C: Context>(
     state: &mut State<'_, C>,
     query: &Query,
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let qe = state.query(query)?;
+    if let Some(refused) = refused_columns(state, &qe) {
+        return Ok(refused);
+    }
     let Some(column) = qe.columns.as_ref().and_then(|columns| columns.first()) else {
         return Ok(
             Evaluation::unknown(None).with_errors(Raises::Any.when(qe.error || qe.rows.many))

@@ -180,6 +180,7 @@ impl Context for Columns {
 
     fn parse_refusal(&mut self, expression: &Expr) -> Result<Option<SqlState>, Self::Error> {
         let refused = match expression {
+            Expr::Like { expr, .. } => operand_type(expr) != Some(BuiltinType::Text),
             Expr::UnaryOp { op: UnaryOperator::Minus, expr } => {
                 operand_type(expr) == Some(BuiltinType::Text)
             }
@@ -187,6 +188,31 @@ impl Context for Columns {
         };
         Ok(refused.then_some(pg::UNDEFINED_FUNCTION))
     }
+}
+
+/// A quantified comparison the catalog resolves no operator for is still
+/// refused for the width of its subquery.
+#[test]
+fn an_unresolved_quantifier_counts_the_columns_of_its_subquery() {
+    for sql in ["(b, s) = ANY (SELECT b)", "(b, s) <> ALL (SELECT b)", "(b, s) = (SELECT b)"] {
+        for sql in [sql.to_owned(), format!("{sql} OR s = b")] {
+            let refused = read(&sql);
+            assert_eq!(refused.parse_refusal(), Some(Raises::Only(pg::SYNTAX_ERROR)), "{sql}");
+            assert_eq!(
+                refused.parse_refusal_message(),
+                Some("subquery has too few columns"),
+                "{sql}"
+            );
+        }
+    }
+    assert_eq!(read("b = ANY (SELECT b)").parse_refusal(), None);
+}
+
+#[test]
+fn a_refused_operator_gives_way_to_the_width_of_its_subquery() {
+    let refusal = |sql| read(sql).parse_refusal();
+    assert_eq!(refusal("b LIKE ANY (SELECT s)"), Some(Raises::Only(pg::UNDEFINED_FUNCTION)));
+    assert_eq!(refusal("(b, s) LIKE ANY (SELECT s)"), Some(Raises::Only(pg::SYNTAX_ERROR)));
 }
 
 fn read(sql: &str) -> Evaluation<u32> {
