@@ -1,6 +1,6 @@
 //! What is known about the subjects an expression reads.
 
-use alloc::vec::Vec;
+use alloc::{collections::BTreeSet, vec::Vec};
 use core::{cmp::Ordering, convert::Infallible, fmt};
 
 use rpds::RedBlackTreeMapSync;
@@ -528,6 +528,51 @@ impl<R: Ord + Clone, H: Clone + Ord + fmt::Debug> Guarantees<R, H> {
         })
     }
 
+    /// The references through which these guarantees may tell an expression
+    /// more than `before` did.
+    ///
+    /// They are those of each subject whose evaluation, relations or partners
+    /// held apart differ between the two, and those of each subject related to
+    /// or held apart from such a one.
+    #[must_use]
+    pub fn touched_since(&self, before: &Self) -> BTreeSet<R> {
+        let mut touched: BTreeSet<Subject<R>> = differing(&self.references, &before.references)
+            .map(|reference| Subject::Reference(reference.clone()))
+            .collect();
+        for expression in differing(&self.expressions, &before.expressions) {
+            let sides = [&self.expressions, &before.expressions];
+            let resolutions = sides.iter().filter_map(|side| side.get(expression));
+            touched.extend(resolutions.flat_map(Map::keys).map(|references| {
+                Subject::Expression {
+                    expression: expression.clone(),
+                    references: references.clone(),
+                }
+            }));
+        }
+        let none = Map::new_sync();
+        for order in differing(&self.relations, &before.relations) {
+            let [now, then] = [self, before].map(|side| side.relations.get(order).unwrap_or(&none));
+            touched.extend(differing(now, then).cloned());
+        }
+        touched.extend(differing(&self.apart, &before.apart).cloned());
+        let mut references = BTreeSet::new();
+        for subject in &touched {
+            let related = self.relations.values().filter_map(|network| network.get(subject));
+            let apart = self.apart.get(subject).into_iter().flat_map(Map::keys);
+            for reached in related.flat_map(Map::keys).chain(apart).chain([subject]) {
+                match reached {
+                    Subject::Reference(reference) => {
+                        references.insert(reference.clone());
+                    }
+                    Subject::Expression { references: read, .. } => {
+                        references.extend(read.iter().cloned());
+                    }
+                }
+            }
+        }
+        references
+    }
+
     /// Narrows `subject` to the outcomes `evaluation` allows as well.
     ///
     /// The guarantees become impossible when the subject is left with no
@@ -849,6 +894,21 @@ enum Joined<V> {
     Changed(V),
     /// The join leaves it unconstrained.
     Dropped,
+}
+
+/// The keys whose value differs between the maps, or only one of them holds.
+fn differing<'m, K: Ord, V: PartialEq>(
+    ours: &'m Map<K, V>,
+    theirs: &'m Map<K, V>,
+) -> impl Iterator<Item = &'m K> {
+    let changed = ours
+        .iter()
+        // Two maps sharing a value share the entry holding it.
+        .filter(|(key, value)| {
+            theirs.get(*key).is_none_or(|other| !core::ptr::eq(*value, other) && *value != other)
+        })
+        .map(|(key, _)| key);
+    changed.chain(theirs.keys().filter(|key| !ours.contains_key(*key)))
 }
 
 /// The entries both maps hold, each joined by `join`.
@@ -1282,6 +1342,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every name whose evaluation a meet changes is touched, and so are both
+    /// ends of a pair it relates otherwise, unless that follows from the
+    /// evaluation of one end alone. Nothing is touched between equal
+    /// guarantees.
+    #[test]
+    fn touched_since_holds_every_name_a_meet_changes() {
+        for seed in 0..4000_u64 {
+            let mut draws = Draws(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let names = names(2 + draws.below(7));
+            let names: Vec<_> = names.iter().map(String::as_str).collect();
+            let (_, before) = Script::draw(&mut draws, &names);
+            let now = before.meet(&Script::draw(&mut draws, &names).1);
+            assert_eq!(before.touched_since(&before.clone()), BTreeSet::new(), "seed {seed}");
+            if before.is_impossible() || now.is_impossible() {
+                continue;
+            }
+            let touched = now.touched_since(&before);
+            let evaluated =
+                |name: &str| now.get(&ref_subject(name)) != before.get(&ref_subject(name));
+            for name in &names {
+                assert!(!evaluated(name) || touched.contains(*name), "seed {seed}: {name}");
+                for other in names.iter().filter(|other| !evaluated(name) && !evaluated(other)) {
+                    for order in [Order::Number, Order::Time] {
+                        let [then, now] = [&before, &now].map(|side| {
+                            side.relation(order, &ref_subject(name), &ref_subject(other))
+                        });
+                        assert!(
+                            then == now || touched.contains(*name),
+                            "seed {seed}: {name} {other}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn touched_since_reaches_one_link_past_what_differs() {
+        let (w, x, y) = (ref_subject("w"), ref_subject("x"), ref_subject("y"));
+        let touched = |names: &[&str]| names.iter().map(ToString::to_string).collect();
+        let read = Subject::Expression {
+            expression: Expr::Identifier(Ident::new("g")),
+            references: vec!["a".to_string(), "b".to_string()],
+        };
+        let mut before = integers(&["w", "x", "y", "z"], &["w", "x", "y", "z"]);
+        before.relate(Order::Number, &x, &y, Relation::NONE);
+        before.relate(Order::Number, &y, &w, Relation::LESS);
+
+        let mut evaluated = before.clone();
+        evaluated.restrict(x.clone(), int4_known(3).with_null(true));
+        assert_eq!(evaluated.touched_since(&before), touched(&["x", "y"]));
+
+        let mut related = before.clone();
+        related.relate(Order::Time, &w, &ref_subject("z"), Relation::LESS);
+        assert_eq!(related.touched_since(&before), touched(&["w", "y", "z"]));
+        // What is no longer related differs as much as what newly is.
+        assert_eq!(before.touched_since(&related), touched(&["w", "y", "z"]));
+
+        let mut held = before.clone();
+        held.restrict(read.clone(), int4_known(1));
+        assert_eq!(held.touched_since(&before), touched(&["a", "b"]));
+        assert_eq!(before.touched_since(&held), touched(&["a", "b"]));
+        let mut paired = held.clone();
+        paired.relate(Order::Number, &read, &ref_subject("z"), Relation::NONE);
+        assert_eq!(paired.touched_since(&held), touched(&["a", "b", "z"]));
     }
 
     #[test]
