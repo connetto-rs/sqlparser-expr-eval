@@ -1,12 +1,12 @@
 //! What is known about the subjects an expression reads.
 
 use alloc::vec::Vec;
-use core::{convert::Infallible, fmt};
+use core::{cmp::Ordering, convert::Infallible, fmt};
 
 use rpds::RedBlackTreeMapSync;
 use sqlparser::ast::Expr;
 
-use super::{Evaluation, Order, Relation, Values};
+use super::{Evaluation, Order, Parsing, Relation, Values};
 
 /// A persistent ordered map, so a copy of the guarantees shares their storage.
 type Map<K, V> = RedBlackTreeMapSync<K, V>;
@@ -629,31 +629,17 @@ impl<R: Ord + Clone, H: Clone + Ord + fmt::Debug> Guarantees<R, H> {
             return self.clone();
         }
         let mut joined = Self {
-            references: self
-                .references
-                .iter()
-                .filter_map(|(reference, evaluation)| {
-                    other
-                        .references
-                        .get(reference)
-                        .map(|theirs| (reference.clone(), evaluation.join(theirs)))
-                })
-                .collect(),
-            expressions: self
-                .expressions
-                .iter()
-                .filter_map(|(expression, ours)| {
-                    let theirs = other.expressions.get(expression)?;
-                    let joined: Map<_, _> = ours
-                        .iter()
-                        .filter_map(|(references, evaluation)| {
-                            let theirs = theirs.get(references)?;
-                            Some((references.clone(), evaluation.join(theirs)))
-                        })
-                        .collect();
-                    (!joined.is_empty()).then(|| (expression.clone(), joined))
-                })
-                .collect(),
+            references: joined_entries(&self.references, &other.references, joined_evaluation),
+            expressions: joined_entries(&self.expressions, &other.expressions, |ours, theirs| {
+                let keyed = joined_entries(ours, theirs, joined_evaluation);
+                if keyed.is_empty() {
+                    Joined::Dropped
+                } else if keyed == *ours {
+                    Joined::Kept
+                } else {
+                    Joined::Changed(keyed)
+                }
+            }),
             ..Self::new()
         };
         for (first, second) in [(self, other), (other, self)] {
@@ -681,6 +667,12 @@ impl<R: Ord + Clone, H: Clone + Ord + fmt::Debug> Guarantees<R, H> {
             let theirs = other.relations.get(order);
             for (left, row) in network {
                 let their_row = theirs.and_then(|network| network.get(left));
+                if ours_stored
+                    && theirs_stored
+                    && their_row.is_some_and(|their_row| core::ptr::eq(row, their_row))
+                {
+                    continue;
+                }
                 for (right, stored) in row.range(left..) {
                     let ours =
                         if ours_stored { *stored } else { self.relation(*order, left, right) };
@@ -847,6 +839,68 @@ fn neighbours<'s, R: Ord>(
             .filter(move |(neighbour, _)| *neighbour != other)
             .map(|(neighbour, relation)| (neighbour, *relation)),
     )
+}
+
+/// What becomes of an entry of one side of a join.
+enum Joined<V> {
+    /// It stays as it is.
+    Kept,
+    /// It holds the joined value.
+    Changed(V),
+    /// The join leaves it unconstrained.
+    Dropped,
+}
+
+/// The entries both maps hold, each joined by `join`.
+///
+/// It starts from `ours` and rewrites only the entries `join` changes, so
+/// two sides narrowed from the same guarantees share what neither changed.
+fn joined_entries<K: Ord + Clone, V>(
+    ours: &Map<K, V>,
+    theirs: &Map<K, V>,
+    join: impl Fn(&V, &V) -> Joined<V>,
+) -> Map<K, V> {
+    let mut joined = ours.clone();
+    let mut others = theirs.iter().peekable();
+    for (key, value) in ours {
+        let their = loop {
+            let Some(&(other, their)) = others.peek() else { break None };
+            // Two maps sharing a value share the entry holding it.
+            if core::ptr::eq(value, their) {
+                break Some(their);
+            }
+            match other.cmp(key) {
+                Ordering::Less => {
+                    others.next();
+                }
+                Ordering::Equal => break Some(their),
+                Ordering::Greater => break None,
+            }
+        };
+        match their.map_or(Joined::Dropped, |their| join(value, their)) {
+            Joined::Kept => {}
+            Joined::Changed(value) => joined.insert_mut(key.clone(), value),
+            Joined::Dropped => {
+                joined.remove_mut(key);
+            }
+        }
+    }
+    joined
+}
+
+/// The join of two evaluations of one subject.
+fn joined_evaluation<H: Clone + Ord + fmt::Debug>(
+    ours: &Evaluation<H>,
+    theirs: &Evaluation<H>,
+) -> Joined<Evaluation<H>> {
+    // A join forgets what parsing raises, so it changes an evaluation that
+    // records some even when both sides are the same.
+    if core::ptr::eq(ours, theirs) && *ours.parsing() == Parsing::default() {
+        debug_assert_eq!(ours.join(theirs), *ours, "an evaluation joined with itself changed");
+        return Joined::Kept;
+    }
+    let joined = ours.join(theirs);
+    if joined == *ours { Joined::Kept } else { Joined::Changed(joined) }
 }
 
 /// Stores the relation of `left` to `right`, and its mirror.
@@ -1560,6 +1614,43 @@ mod tests {
         assert!(Guarantees::<String>::impossible().meet(&left).is_impossible());
         assert_eq!(Guarantees::new().meet(&right), right);
         assert_eq!(right.meet(&Guarantees::new()), right);
+    }
+
+    #[test]
+    fn sides_narrowed_from_the_same_guarantees_join_entry_by_entry() {
+        let wide = || int4_known(1).join(&int4_known(2));
+        let mut base = Guarantees::<String>::new();
+        for name in ["b", "d", "f", "h"] {
+            base.restrict(ref_subject(name), wide());
+            base.restrict(written(name), wide());
+        }
+        base.restrict(ref_subject("j"), wide().with_parsing(Parsing::unmodelled()));
+        base.relate(Order::Number, &ref_subject("b"), &ref_subject("d"), Relation::LESS);
+        let (mut left, mut right) = (base.clone(), base.clone());
+        for (side, own, value) in [(&mut left, ["a", "e"], 1), (&mut right, ["c", "k"], 2)] {
+            for subject in [ref_subject, written] {
+                for name in own {
+                    side.restrict(subject(name), int4_known(0));
+                }
+                side.restrict(subject("d"), int4_known(value));
+                side.restrict(subject("h"), int4_known(1));
+            }
+            // Each side reads the name `n` as its own reference.
+            let expression = Expr::Identifier(Ident::new("n"));
+            let references = vec![own[0].to_string()];
+            side.restrict(Subject::Expression { expression, references }, int4_known(0));
+        }
+        let mut expected = Guarantees::<String>::new();
+        for subject in [ref_subject, written] {
+            for name in ["b", "d", "f"] {
+                expected.restrict(subject(name), wide());
+            }
+            expected.restrict(subject("h"), int4_known(1));
+        }
+        expected.restrict(ref_subject("j"), wide());
+        expected.relate(Order::Number, &ref_subject("b"), &ref_subject("d"), Relation::LESS);
+        assert_eq!(left.join(&right), expected);
+        assert_eq!(right.join(&left), expected);
     }
 
     #[test]
