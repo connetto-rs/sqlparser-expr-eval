@@ -80,11 +80,21 @@ fn common<C: Context>(
     for expression in inputs {
         values.push(forward(state, expression)?);
     }
+    let values = converted(state, values, &resolution.inputs)?;
+    Ok(Common::Resolved(resolution.target, values))
+}
+
+/// `values`, each converted as its own of `conversions` plans.
+fn converted<C: Context>(
+    state: &mut State<'_, C>,
+    values: Vec<Evaluation<C::Type>>,
+    conversions: &[Coercion<C::Cast, C::Type>],
+) -> Result<Vec<Evaluation<C::Type>>, C::Error> {
     let mut converted = Vec::with_capacity(values.len());
-    for (value, conversion) in values.into_iter().zip(&resolution.inputs) {
+    for (value, conversion) in values.into_iter().zip(conversions) {
         converted.push(state.coerce(value, conversion, false)?);
     }
-    Ok(Common::Resolved(resolution.target, converted))
+    Ok(converted)
 }
 
 /// A `construct` whose common type the context does not resolve, refused as
@@ -627,80 +637,84 @@ fn function_value<C: Context>(
     )
 }
 
-/// Reads the tested value and every condition of a `CASE` for what PostgreSQL
-/// refuses there, and answers the one that always runs, the tested value or
-/// else the first condition.
-fn first_condition<C: Context>(
+/// The comparison of the tested value of the `CASE` `occurrence` with the
+/// condition of its arm at `position`, a refusal the context reports for the
+/// `CASE` recorded at the arm it leaves unresolved.
+fn case_arm<C: Context>(
     state: &mut State<'_, C>,
-    tested: Option<&Expr>,
-    conditions: &[sqlparser::ast::CaseWhen],
-) -> Result<Option<Evaluation<C::Type>>, C::Error> {
-    let mut first = match tested {
-        Some(tested) => Some(forward(state, tested)?),
-        None => None,
-    };
-    for branch in conditions {
-        let mut condition = forward(state, &branch.condition)?;
-        if tested.is_none() {
-            condition = state.as_condition("CASE/WHEN", condition);
-        }
-        first.get_or_insert(condition);
+    occurrence: &Expr,
+    position: usize,
+    (tested, value): (&Expr, &Evaluation<C::Type>),
+    (condition, candidate): (&Expr, Evaluation<C::Type>),
+) -> Result<Evaluation<C::Type>, C::Error> {
+    let resolution = state.context.case_comparison(occurrence, position)?;
+    if resolution.is_none()
+        && state.dialect.resolves_operators_while_parsing()
+        && let Some(sqlstate) = state.context.parse_refusal(occurrence)?
+    {
+        let message = state.context.parse_refusal_message(occurrence)?.or_else(|| {
+            crate::refusal::case_comparison(sqlstate, value, &candidate, state.context)
+        });
+        let refused = Evaluation::<C::Type>::refused(None, sqlstate, message);
+        state.parse(refused.parsing().clone());
     }
-    Ok(first)
+    // PostgreSQL compares a placeholder carrying the tested value's
+    // collation implicitly.
+    let collation = value.collation().implicit();
+    let value = value.clone().with_collation(collation);
+    super::comparison_reading(state, (tested, value), (condition, candidate), resolution.as_ref())
 }
 
 fn conditional<C: Context>(
     state: &mut State<'_, C>,
     occurrence: &Expr,
     tested: Option<&Expr>,
-    conditions: &[sqlparser::ast::CaseWhen],
+    branches: &[sqlparser::ast::CaseWhen],
     default: Option<&Expr>,
 ) -> Result<Option<Evaluation<C::Type>>, C::Error> {
-    let inputs: Vec<&Expr> =
-        default.into_iter().chain(conditions.iter().map(|branch| &branch.result)).collect();
-    let (target, results) = match common(state, crate::CommonTypeKind::Case, "CASE", &inputs)? {
-        Common::Resolved(target, results) => (target, results),
-        Common::Refused(refused) => {
-            // PostgreSQL reads every condition before it joins the results.
-            first_condition(state, tested, conditions)?;
-            return Ok(Some(*refused));
-        }
-        Common::Unresolved(_) => {
-            let first = first_condition(state, tested, conditions)?;
-            return Ok(Some(unresolved_values(state, first.as_slice())));
-        }
-    };
-    // PostgreSQL compares a placeholder carrying the tested value's
-    // collation implicitly.
     let tested = match tested {
-        Some(expression) => {
-            let value = forward(state, expression)?;
-            let collation = value.collation().implicit();
-            Some((expression, value.with_collation(collation)))
-        }
+        Some(expression) => Some((expression, forward(state, expression)?)),
         None => None,
     };
+    let mut conditions = Vec::with_capacity(branches.len());
+    // PostgreSQL joins and converts the `ELSE` result before the others.
     let offset = usize::from(default.is_some());
+    let mut inputs = Vec::with_capacity(branches.len() + offset);
+    inputs.extend(default);
+    let mut results = Vec::with_capacity(branches.len() + offset);
+    for (position, branch) in branches.iter().enumerate() {
+        let condition = forward(state, &branch.condition)?;
+        conditions.push(match &tested {
+            Some((expression, value)) => {
+                let condition = (&branch.condition, condition);
+                case_arm(state, occurrence, position, (expression, value), condition)?
+            }
+            None => state.as_condition("CASE/WHEN", condition),
+        });
+        inputs.push(&branch.result);
+        results.push(forward(state, &branch.result)?);
+    }
+    if let Some(default) = default {
+        results.insert(0, forward(state, default)?);
+    }
+    let resolution = state.context.common_type(crate::CommonTypeKind::Case, &inputs)?;
+    if resolution.is_none()
+        && let Some(refused) = state.no_common_type("CASE", &results)
+    {
+        return Ok(Some(refused));
+    }
+    let Some(resolution) = resolution.filter(|plan| plan.inputs.len() == results.len()) else {
+        // Only the tested value, or else the first condition, always runs.
+        let first = tested.map(|(_, value)| value).or_else(|| conditions.into_iter().next());
+        return Ok(Some(unresolved_values(state, first.as_slice())));
+    };
+    let results = converted(state, results, &resolution.inputs)?;
+    let target = resolution.target;
     let collation = state.derived_collation(&results);
     let mut result = Evaluation::impossible(target.clone());
     let mut reachable = true;
     let mut raises = Errors::default();
-    for (position, (branch, value)) in
-        conditions.iter().zip(results.iter().skip(offset)).enumerate()
-    {
-        let condition = forward(state, &branch.condition)?;
-        let condition = match &tested {
-            Some((tested_expression, tested_value)) => {
-                let resolution = state.context.case_comparison(occurrence, position)?;
-                super::comparison_reading(
-                    state,
-                    (tested_expression, tested_value.clone()),
-                    (&branch.condition, condition),
-                    resolution.as_ref(),
-                )?
-            }
-            None => state.as_condition("CASE/WHEN", condition),
-        };
+    for (condition, value) in conditions.iter().zip(results.iter().skip(offset)) {
         raises |= condition.errors() | value.errors();
         if reachable && condition.may_be_true() {
             result = result.join(value);
