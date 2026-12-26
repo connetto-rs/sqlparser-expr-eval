@@ -81,6 +81,23 @@ pub(crate) fn operator<C: Context>(
     Evaluation::refused(None, sqlstate, message)
 }
 
+/// The refusal, reported with `sqlstate`, of the comparison of the value a
+/// `CASE` tests with the condition of an arm. PostgreSQL reads an untyped
+/// tested value as `text` first.
+pub(crate) fn case_comparison<C: Context>(
+    sqlstate: SqlState,
+    tested: &Evaluation<C::Type>,
+    condition: &Evaluation<C::Type>,
+    context: &C,
+) -> Option<String> {
+    let tested = if tested.is_untyped() {
+        Some(Cow::Borrowed(BuiltinType::Text.diagnostic_name()))
+    } else {
+        operand_name(tested, context)
+    };
+    binary_operator(sqlstate, tested, "=", operand_name(condition, context))
+}
+
 /// The refusal of the prefix operator `op` for an operand of the type named
 /// `operand`, reported with `sqlstate`.
 pub(crate) fn prefix_operator(

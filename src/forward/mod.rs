@@ -630,8 +630,6 @@ fn reads_in_parse_order(catalog: bool, expression: &Expr) -> bool {
         Expr::In { target: sqlparser::ast::InTarget::List(members), .. } => {
             !catalog || members.len() < 2
         }
-        // The catalog joins the results of a `CASE` before its conditions.
-        Expr::Case { .. } => !catalog,
         Expr::Function(call) => syntax::plain_arguments(call).is_some(),
         _ => true,
     }
