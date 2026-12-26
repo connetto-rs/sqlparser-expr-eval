@@ -299,8 +299,26 @@ fn a_form_answering_a_boolean_whatever_its_operands_is_boolean_by_construction()
         "x OR y",
         "bool_or(x)",
         "pg_catalog.EVERY(x)",
+        "(a, b) OVERLAPS (c, d)",
     ] {
         assert!(syntax::boolean_by_construction(&parse(sql)), "{sql}");
+    }
+    for operator in [
+        "~", "~*", "!~", "!~*", "~~", "~~*", "!~~", "!~~*", "^@", "@>", "<@", "?", "?|", "?&",
+        "@?", "@@", "&<", "&>", "<<|", "|>>", "&<|", "|&>", "<^", ">^", "?#", "?-", "?-|", "?||",
+        "~=",
+    ] {
+        assert!(
+            syntax::boolean_by_construction(&parse(&format!("x {operator} y"))),
+            "x {operator} y"
+        );
+    }
+    // PostgreSQL answers another type than a boolean for some operands.
+    for operator in ["&&", "<<", ">>", "<->", "##", "->", "#-"] {
+        assert!(
+            !syntax::boolean_by_construction(&parse(&format!("x {operator} y"))),
+            "x {operator} y"
+        );
     }
     for sql in ["x XOR y", "x RLIKE 'a'"] {
         assert!(syntax::boolean_by_construction(&parse_mysql(sql)), "{sql}");
@@ -313,7 +331,15 @@ fn a_form_answering_a_boolean_whatever_its_operands_is_boolean_by_construction()
 #[test]
 fn a_form_the_reading_models_no_further_still_types_as_boolean() {
     let boolean = Some(&Type::Builtin(BuiltinType::Boolean));
-    for sql in ["x IS JSON", "'a' IS NOT NFKC NORMALIZED"] {
+    for sql in [
+        "x IS JSON",
+        "'a' IS NOT NFKC NORMALIZED",
+        "x ~ 'a'",
+        "x !~ 'a'",
+        "x ~* 'a'",
+        "x ^@ 'a'",
+        "x @> 1",
+    ] {
         assert_eq!(read(context(), sql).ty(), boolean, "{sql}");
     }
     for sql in ["x XOR 1", "x RLIKE 'a'"] {
@@ -326,7 +352,9 @@ fn a_form_the_reading_models_no_further_still_types_as_boolean() {
         .expect("the context resolves");
         assert_eq!(evaluation.ty(), boolean, "{sql}");
     }
-    assert_eq!(read(context(), "x # 1").ty(), None);
+    for sql in ["x # 1", "x && 1"] {
+        assert_eq!(read(context(), sql).ty(), None, "{sql}");
+    }
 }
 
 #[test]
