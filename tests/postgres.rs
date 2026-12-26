@@ -5100,3 +5100,63 @@ fn clocks_constructors_and_their_shifts_are_finite() {
         assert_eq!(read(finite(), sql).may_be_infinite(), infinite, "{sql}");
     }
 }
+
+/// Every answer is `pg_typeof` of the expression in PostgreSQL 18.7, `None`
+/// where it refuses the operand types or a user-defined type decides.
+#[test]
+fn an_overlap_takes_its_type_from_its_operands() {
+    let boolean = Some(Type::Builtin(BuiltinType::Boolean));
+    let tsquery = Some(Type::Builtin(BuiltinType::Tsquery));
+    let overlaps = || {
+        let mut context = Ctx::with_columns(vec![
+            ("tags".into(), column(Type::Catalog("tags".into()), true)),
+            ("search".into(), column(Type::Catalog("search".into()), true)),
+            ("moods".into(), column(Type::Catalog("mood[]".into()), true)),
+            ("shape".into(), column(Type::Catalog("geometry".into()), true)),
+        ]);
+        context.domains = vec![
+            ("tags".into(), Type::Builtin(BuiltinType::TextArray)),
+            ("search".into(), Type::Builtin(BuiltinType::Tsquery)),
+        ];
+        context
+    };
+    for (sql, ty) in [
+        ("ARRAY[1] && ARRAY[2]", &boolean),
+        ("ARRAY[1] && '{1}'", &boolean),
+        ("'{1}' && ARRAY[1]", &boolean),
+        ("NULL && ARRAY[1]", &boolean),
+        ("(ARRAY[1]) && (ARRAY[2])", &boolean),
+        ("'1 2'::int2vector && '1 2'::int2vector", &boolean),
+        ("'1 2'::oidvector && '1 2'::oidvector", &boolean),
+        ("tags && '{a}'", &boolean),
+        ("moods && '{a}'", &boolean),
+        ("'[1,2)'::int4range && '[1,2)'", &boolean),
+        ("'[1,2)'::int8range && '{[1,2)}'::int8multirange", &boolean),
+        ("'{[1,2)}'::nummultirange && '[1,2)'::numrange", &boolean),
+        ("'empty'::tsrange && '{}'::tsmultirange", &boolean),
+        ("'empty'::tstzrange && 'empty'::tstzrange", &boolean),
+        ("'{}'::datemultirange && 'empty'::daterange", &boolean),
+        ("'{}'::tstzmultirange && '{}'", &boolean),
+        ("'((0,0),(1,1))'::box && '((0,0),(1,1))'", &boolean),
+        ("'<(0,0),1>'::circle && '<(0,0),1>'::circle", &boolean),
+        ("'((0,0),(1,1))' && '((0,0),(1,1))'::polygon", &boolean),
+        ("'10.0.0.1'::inet && '10.0.0.0/8'::cidr", &boolean),
+        ("'10.0.0.0/8'::cidr && '10.0.0.0/8'", &boolean),
+        ("'a'::tsquery && 'b'::tsquery", &tsquery),
+        ("'a'::tsquery && 'b'", &tsquery),
+        ("'a' && 'b'::tsquery", &tsquery),
+        ("search && 'b'::tsquery", &tsquery),
+        ("'a' && 'b'", &None),
+        ("1 && 2", &None),
+        ("ARRAY[1] && 1", &None),
+        ("ARRAY[1] && 'a'::tsquery", &None),
+        ("'a'::tsquery && 'b'::text", &None),
+        ("'((0,0),(1,1))'::box && '(0,0)'::point", &None),
+        ("'((0,0),(1,1))'::path && '((0,0),(1,1))'::path", &None),
+        ("shape && shape", &None),
+    ] {
+        let overlap = read(overlaps(), sql);
+        assert_eq!(overlap.ty(), ty.as_ref(), "{sql}");
+        assert!(overlap.may_be_null() && overlap.may_raise(), "{sql}");
+    }
+}

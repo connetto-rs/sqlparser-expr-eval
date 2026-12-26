@@ -1022,12 +1022,66 @@ pub(super) fn binary<C: Context>(
         _ => {
             // An operator the reading does not model may raise or answer
             // `NULL`.
-            forward(state, left)?;
-            forward(state, right)?;
-            let ty = crate::syntax::boolean_operator(op)
-                .then_some(crate::Type::Builtin(BuiltinType::Boolean));
+            let left = forward(state, left)?;
+            let right = forward(state, right)?;
+            let result = if *op == BinaryOperator::PGOverlap {
+                overlap_type(&left, &right, state.context)
+            } else {
+                syntax::boolean_operator(op).then_some(BuiltinType::Boolean)
+            };
+            let ty = result.map(Type::Builtin);
             Ok(Evaluation::new(ty, true, Raises::Any, Values::Unlisted(Unlisted::any())))
         }
+    }
+}
+
+/// The type `left && right` answers, which one typed operand settles beside
+/// an untyped one, `None` where no built-in `&&` takes the operands.
+fn overlap_type<C: Context>(
+    left: &Evaluation<C::Type>,
+    right: &Evaluation<C::Type>,
+    context: &C,
+) -> Option<BuiltinType> {
+    let left_result = left.ty().and_then(|ty| overlap_result(ty, context));
+    let right_result = right.ty().and_then(|ty| overlap_result(ty, context));
+    if left.scalar(context).is_untyped() {
+        right_result
+    } else if right.scalar(context).is_untyped() || left_result == right_result {
+        left_result
+    } else {
+        None
+    }
+}
+
+/// The type the built-in `&&` over `operand` answers in PostgreSQL 18's
+/// `pg_operator`, reading a domain as its base and `cidr` as `inet`.
+fn overlap_result<C: Context>(operand: &Type<C::Type>, context: &C) -> Option<BuiltinType> {
+    use BuiltinType as B;
+    if operand.scalar(context).is_array() {
+        return Some(B::Boolean);
+    }
+    match operand.base(context).builtin()? {
+        B::Tsquery => Some(B::Tsquery),
+        B::Int2Vector
+        | B::Oidvector
+        | B::Int4Range
+        | B::Int8Range
+        | B::Numrange
+        | B::Tsrange
+        | B::Tstzrange
+        | B::Daterange
+        | B::Int4Multirange
+        | B::Int8Multirange
+        | B::Nummultirange
+        | B::Tsmultirange
+        | B::Tstzmultirange
+        | B::Datemultirange
+        | B::Box
+        | B::Circle
+        | B::Polygon
+        | B::Inet
+        | B::Cidr => Some(B::Boolean),
+        _ => None,
     }
 }
 
