@@ -2143,6 +2143,42 @@ fn real_compares_as_postgresql_widens_it() {
 }
 
 #[test]
+fn real_arithmetic_with_another_number_is_double_precision() {
+    let real = Type::Builtin(BuiltinType::Real);
+    let double = Type::Builtin(BuiltinType::DoublePrecision);
+    let context = || Ctx::with_columns(vec![("r".into(), column(real.clone(), false))]);
+    // Each value and type is PostgreSQL 18.7's.
+    for (sql, expected) in [
+        ("CAST(1e6 AS real) * 3", "3000000"),
+        ("CAST('0.1' AS real) * 3", "0.30000000447034836"),
+        ("CAST(3 AS smallint) + CAST(1 AS real)", "4"),
+        ("CAST(1 AS real) / CAST(3 AS bigint)", "0.3333333333333333"),
+        ("CAST(1 AS real) - 0.5", "0.5"),
+    ] {
+        let evaluation = read(context(), sql);
+        assert_eq!(evaluation.constant().map(pg_text).as_deref(), Some(expected), "{sql}");
+        assert_eq!(evaluation.ty(), Some(&double), "{sql}");
+        assert!(!evaluation.may_raise(), "{sql}");
+    }
+    for (sql, expected) in [
+        ("r * 3", &double),
+        ("0.5 - r", &double),
+        ("r * CAST(NULL AS integer)", &double),
+        ("r * r", &real),
+        ("r * '3'", &real),
+        ("r * NULL", &real),
+        ("CASE WHEN r > 1 THEN r ELSE 3 END", &real),
+        ("COALESCE(0.5, r)", &real),
+        ("COALESCE(r, CAST(1 AS double precision))", &double),
+    ] {
+        assert_eq!(read(context(), sql).ty(), Some(expected), "{sql}");
+    }
+    for sql in ["CAST(1 AS real) / 0", "CAST(1 AS real) * 1e400", "CAST(1 AS real) % 2"] {
+        assert!(read(context(), sql).always_raises(), "{sql}");
+    }
+}
+
+#[test]
 fn a_real_column_in_a_list_of_reals_holds_one_of_them() {
     let context =
         || Ctx::with_columns(vec![("r".into(), column(Type::Builtin(BuiltinType::Real), false))]);

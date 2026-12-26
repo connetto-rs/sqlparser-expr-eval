@@ -1880,6 +1880,10 @@ pub(crate) fn arithmetic_type<C: Context>(
         (ScalarType::UnknownLiteral, scalar) if scalar.is_number() => {
             right.cloned().map(without_numeric_typmod)
         }
+        // PostgreSQL has `real` operators for two `real` operands alone.
+        (ScalarType::Float, number) | (number, ScalarType::Float) if number.is_number() => {
+            Some(Type::Builtin(BuiltinType::DoublePrecision))
+        }
         (ScalarType::Float, ScalarType::Float) if scalar::is_double_precision(right, context) => {
             right.cloned()
         }
@@ -3022,12 +3026,21 @@ mod tests {
         let int8 = Type::Builtin(BuiltinType::Bigint);
         let numeric = Type::Builtin(BuiltinType::Numeric(None));
         let float = Type::Builtin(BuiltinType::DoublePrecision);
+        let real = Type::Builtin(BuiltinType::Real);
         let literal = Type::Builtin(BuiltinType::Unknown);
         let context = ColumnContext::new();
         assert_eq!(arithmetic_type(Some(&int2), Some(&int4), &context), Some(int4.clone()));
-        assert_eq!(arithmetic_type(Some(&int4), Some(&int8), &context), Some(int8));
+        assert_eq!(arithmetic_type(Some(&int4), Some(&int8), &context), Some(int8.clone()));
         assert_eq!(arithmetic_type(Some(&int4), Some(&numeric), &context), Some(numeric.clone()));
-        assert_eq!(arithmetic_type(Some(&float), Some(&int4), &context), Some(float));
+        assert_eq!(arithmetic_type(Some(&float), Some(&int4), &context), Some(float.clone()));
+        for number in [&int2, &int4, &int8, &numeric, &float] {
+            assert_eq!(arithmetic_type(Some(&real), Some(number), &context), Some(float.clone()));
+            assert_eq!(arithmetic_type(Some(number), Some(&real), &context), Some(float.clone()));
+        }
+        for operand in [&real, &literal] {
+            assert_eq!(arithmetic_type(Some(&real), Some(operand), &context), Some(real.clone()));
+            assert_eq!(arithmetic_type(Some(operand), Some(&real), &context), Some(real.clone()));
+        }
         assert_eq!(arithmetic_type(Some(&int4), Some(&literal), &context), Some(int4.clone()));
         assert_eq!(arithmetic_type(Some(&literal), Some(&numeric), &context), Some(numeric));
         assert_eq!(

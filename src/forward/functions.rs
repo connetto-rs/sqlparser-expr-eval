@@ -1438,7 +1438,14 @@ pub(super) fn joined_type<C: Context>(
     ) {
         (Some(Type::Builtin(BuiltinType::NumericArray(None))), false)
     } else if number(scalar) && number(branch_scalar) {
-        (super::fold::arithmetic_type(ty, branch, context), false)
+        // An integer or a `numeric` converts to `real` implicitly, so a join
+        // keeps the float type that arithmetic would widen.
+        let joined = match (scalar, branch_scalar) {
+            (ScalarType::Float, number) if number.is_number() => ty.cloned(),
+            (number, ScalarType::Float) if number.is_number() => branch.cloned(),
+            _ => super::fold::arithmetic_type(ty, branch, context),
+        };
+        (joined, false)
     } else if let Some(joined) = ty
         .and_then(Type::builtin)
         .zip(branch.and_then(Type::builtin))
