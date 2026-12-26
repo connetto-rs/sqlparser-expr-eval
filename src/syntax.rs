@@ -205,9 +205,11 @@ impl ArgumentNames {
 /// Whether `expression`'s own form answers a boolean whatever its operands
 /// are: a boolean literal, `NOT`, a null, truth, distinctness, JSON or
 /// normalization test, a membership, range, pattern or quantified test,
-/// `EXISTS`, a cast to `BOOLEAN`, a comparison, `AND`, `OR` or `XOR`, or a
-/// call to `bool_or`, `bool_and` or `every`. Comparisons count as the
-/// built-in ones, though PostgreSQL lets a user operator return another type.
+/// `EXISTS`, a cast to `BOOLEAN`, a comparison, `AND`, `OR` or `XOR`,
+/// `OVERLAPS`, a PostgreSQL pattern, containment, key, search or position
+/// operator, or a call to `bool_or`, `bool_and` or `every`. Operators count
+/// as the built-in ones, though PostgreSQL lets a user operator return another
+/// type. `&&` is left out, since it answers a `tsquery` over two of them.
 #[must_use]
 pub fn boolean_by_construction(expression: &Expr) -> bool {
     match expression {
@@ -248,8 +250,8 @@ pub fn boolean_by_construction(expression: &Expr) -> bool {
     }
 }
 
-/// Whether `op` is a comparison or a boolean connective, which answer a
-/// boolean.
+/// Whether `op` is a boolean connective, `OVERLAPS`, or an operator whose
+/// every built-in form in PostgreSQL 18's `pg_operator` answers a boolean.
 #[must_use]
 pub(crate) const fn boolean_operator(op: &BinaryOperator) -> bool {
     matches!(
@@ -263,6 +265,36 @@ pub(crate) const fn boolean_operator(op: &BinaryOperator) -> bool {
             | BinaryOperator::And
             | BinaryOperator::Or
             | BinaryOperator::Xor
+            | BinaryOperator::Overlaps
+            | BinaryOperator::PGRegexMatch
+            | BinaryOperator::PGRegexIMatch
+            | BinaryOperator::PGRegexNotMatch
+            | BinaryOperator::PGRegexNotIMatch
+            | BinaryOperator::PGLikeMatch
+            | BinaryOperator::PGILikeMatch
+            | BinaryOperator::PGNotLikeMatch
+            | BinaryOperator::PGNotILikeMatch
+            | BinaryOperator::PGStartsWith
+            | BinaryOperator::AtArrow
+            | BinaryOperator::ArrowAt
+            | BinaryOperator::Question
+            | BinaryOperator::QuestionPipe
+            | BinaryOperator::QuestionAnd
+            | BinaryOperator::AtQuestion
+            | BinaryOperator::AtAt
+            | BinaryOperator::AndLt
+            | BinaryOperator::AndGt
+            | BinaryOperator::LtLtPipe
+            | BinaryOperator::PipeGtGt
+            | BinaryOperator::AndLtPipe
+            | BinaryOperator::PipeAndGt
+            | BinaryOperator::LtCaret
+            | BinaryOperator::GtCaret
+            | BinaryOperator::QuestionHash
+            | BinaryOperator::QuestionDash
+            | BinaryOperator::QuestionDashPipe
+            | BinaryOperator::QuestionDoublePipe
+            | BinaryOperator::TildeEq
     )
 }
 

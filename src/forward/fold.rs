@@ -1003,9 +1003,7 @@ pub(super) fn binary<C: Context>(
             Ok(state
                 .dialect
                 .regex_match(&subject, negated, &pattern, state.context)
-                .unwrap_or_else(|| {
-                    Evaluation::new(None, true, Raises::Any, Values::Unlisted(Unlisted::any()))
-                })
+                .unwrap_or_else(|| Evaluation::unknown(crate::Type::Builtin(BuiltinType::Boolean)))
                 .with_collation_mismatch(mismatch))
         }
         BinaryOperator::Glob => {
