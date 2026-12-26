@@ -936,6 +936,25 @@ impl Context for Table {
         }))
     }
 
+    fn case_comparison(
+        &mut self,
+        expression: &Expr,
+        position: usize,
+    ) -> Result<Option<OperatorCoercions<Self::Operator, Self::Cast, Self::Type>>, Self::Error>
+    {
+        let Expr::Case { operand: Some(tested), conditions, .. } = expression else {
+            return Ok(None);
+        };
+        let target = column_type(tested).unwrap_or(BuiltinType::Bigint);
+        Ok(conditions.get(position).map(|branch| {
+            OperatorCoercions {
+                operator: 0,
+                left: Some(input_conversion(tested, target)),
+                right: Some(input_conversion(&branch.condition, target)),
+            }
+        }))
+    }
+
     fn operator(
         &mut self,
         handle: &Self::Operator,

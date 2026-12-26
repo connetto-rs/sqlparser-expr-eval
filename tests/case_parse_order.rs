@@ -16,11 +16,16 @@ use sqlparser_expr_eval::{
     sqlstate::{SqlState, pg},
 };
 
-/// The catalog of `CREATE TABLE t (id INT PRIMARY KEY)`.
+/// The catalog of `CREATE TABLE t (id INT PRIMARY KEY, opaque UUID)`, which
+/// cannot tell whether PostgreSQL compares `opaque` with another type.
 struct Catalog;
 
-/// The type of `expression`, `None` for an untyped literal and for a name
-/// `t` does not hold.
+fn is_opaque(expression: &Expr) -> bool {
+    matches!(expression, Expr::Identifier(name) if name.value == "opaque")
+}
+
+/// The type of `expression`, `None` for an untyped literal, for `opaque`
+/// and for a name `t` does not hold.
 fn type_of(expression: &Expr) -> Option<BuiltinType> {
     match expression {
         Expr::Identifier(name) if name.value == "id" => Some(BuiltinType::Integer),
@@ -80,7 +85,8 @@ impl Context for Catalog {
     }
 
     fn reference(&mut self, name: &Expr) -> Result<Option<Resolved<String>>, Infallible> {
-        Ok(type_of(name).map(|ty| {
+        let ty = if is_opaque(name) { Some(BuiltinType::Uuid) } else { type_of(name) };
+        Ok(ty.map(|ty| {
             Resolved {
                 reference: name.to_string(),
                 evaluation: Evaluation::unknown(Type::Builtin(ty)).with_raises(Raises::Never),
@@ -118,7 +124,7 @@ impl Context for Catalog {
         position: usize,
     ) -> Result<Option<OperatorCoercions<(), Infallible, Infallible>>, Infallible> {
         let Some((tested, condition)) = arm(expression, position) else { return Ok(None) };
-        if incomparable(tested, condition) {
+        if incomparable(tested, condition) || is_opaque(condition) {
             return Ok(None);
         }
         let target = tested_type(tested);
@@ -245,5 +251,28 @@ fn a_case_answers_the_refusal_postgresql_meets_first() {
     }
     for sql in ["CASE id WHEN 1 THEN 2 ELSE 3 END", "CASE WHEN true THEN '1' ELSE id END"] {
         assert_eq!(read(sql).parse_refusal(), None, "{sql}");
+    }
+}
+
+/// PostgreSQL may refuse the comparison of an arm the catalog leaves
+/// unresolved before it reads the rest of the `CASE`.
+#[test]
+fn an_unresolved_comparison_leaves_later_refusals_uncertain() {
+    let nosuch = Some("column \"nosuch\" does not exist");
+    let undefined = Some(Raises::Only(pg::UNDEFINED_COLUMN));
+    for (sql, refusal, message) in [
+        ("CASE id WHEN opaque THEN nosuch END", Some(Raises::Any), None),
+        ("CASE id WHEN opaque THEN 1 ELSE true END", Some(Raises::Any), None),
+        ("CASE id WHEN opaque THEN 1 END", None, None),
+        // What PostgreSQL reads before that comparison stays certain.
+        ("CASE nosuch WHEN opaque THEN zz END", undefined, nosuch),
+        ("CASE id WHEN 1 THEN nosuch WHEN opaque THEN zz END", undefined, nosuch),
+    ] {
+        let evaluation = read(sql);
+        assert_eq!(
+            (evaluation.parse_refusal(), evaluation.parse_refusal_message()),
+            (refusal, message),
+            "{sql}"
+        );
     }
 }

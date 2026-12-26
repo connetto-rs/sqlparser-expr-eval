@@ -638,8 +638,9 @@ fn function_value<C: Context>(
 }
 
 /// The comparison of the tested value of the `CASE` `occurrence` with the
-/// condition of its arm at `position`, a refusal the context reports for the
-/// `CASE` recorded at the arm it leaves unresolved.
+/// condition of its arm at `position`. At an arm the context leaves
+/// unresolved, the refusal it reports for the `CASE` is recorded, or else that
+/// PostgreSQL may refuse the comparison.
 fn case_arm<C: Context>(
     state: &mut State<'_, C>,
     occurrence: &Expr,
@@ -648,15 +649,16 @@ fn case_arm<C: Context>(
     (condition, candidate): (&Expr, Evaluation<C::Type>),
 ) -> Result<Evaluation<C::Type>, C::Error> {
     let resolution = state.context.case_comparison(occurrence, position)?;
-    if resolution.is_none()
-        && state.dialect.resolves_operators_while_parsing()
-        && let Some(sqlstate) = state.context.parse_refusal(occurrence)?
-    {
-        let message = state.context.parse_refusal_message(occurrence)?.or_else(|| {
-            crate::refusal::case_comparison(sqlstate, value, &candidate, state.context)
-        });
-        let refused = Evaluation::<C::Type>::refused(None, sqlstate, message);
-        state.parse(refused.parsing().clone());
+    if resolution.is_none() && state.dialect.resolves_operators_while_parsing() {
+        if let Some(sqlstate) = state.context.parse_refusal(occurrence)? {
+            let message = state.context.parse_refusal_message(occurrence)?.or_else(|| {
+                crate::refusal::case_comparison(sqlstate, value, &candidate, state.context)
+            });
+            let mut refused = Evaluation::<C::Type>::refused(None, sqlstate, message);
+            state.parse(refused.take_parsing());
+        } else {
+            state.parse(crate::raises::Parsing::unmodelled());
+        }
     }
     // PostgreSQL compares a placeholder carrying the tested value's
     // collation implicitly.
