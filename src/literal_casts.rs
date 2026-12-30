@@ -6,8 +6,9 @@ use core::{convert::Infallible, mem, ops::ControlFlow, slice};
 use sql_values::postgres::BuiltinType;
 use sqlparser::{
     ast::{
-        BinaryOperator, CastKind, Cte, DataType, Expr, FunctionArg, FunctionArgExpr,
-        FunctionArguments, Ident, Query, Select, UnaryOperator, Value, VisitorMut, With,
+        AccessExpr, BinaryOperator, CastKind, Cte, DataType, Expr, FunctionArg, FunctionArgExpr,
+        FunctionArguments, Ident, ObjectNamePart, Query, Select, SelectItem, SetExpr,
+        TrimWhereField, UnaryOperator, Value, VisitorMut, With,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -107,6 +108,10 @@ use crate::{
 /// A range name PostgreSQL invents for a table a subquery repeats, as the
 /// `docs_1` of `FROM docs docs_1`, is dropped where the table's own name
 /// reaches the same range from every reference in its scope.
+///
+/// In every `SELECT`, an output alias equal to the name PostgreSQL gives the
+/// column of the expression as written back is dropped, as the `f` of
+/// `f(x) AS f` is, while the `int4` of `1 AS int4` stays.
 ///
 /// The result is read through [`stored_forms`](crate::stored_forms), a range
 /// or list as the comparisons it is stored as before their casts are read.
@@ -221,7 +226,10 @@ impl<C: Context> VisitorMut for Writer<'_, C> {
         ControlFlow::Continue(())
     }
 
-    fn post_visit_select(&mut self, _select: &mut Select) -> ControlFlow<C::Error> {
+    fn post_visit_select(&mut self, select: &mut Select) -> ControlFlow<C::Error> {
+        for item in &mut select.projection {
+            unalias(item);
+        }
         self.leave_scope();
         ControlFlow::Continue(())
     }
@@ -480,6 +488,140 @@ impl<C: Context> Writer<'_, C> {
     /// The facts PostgreSQL knows about `expression`.
     fn read(&mut self, expression: &Expr) -> Result<Evaluation<C::Type>, C::Error> {
         evaluate(expression, &PostgreSqlDialect {}, self.context, &Guarantees::new())
+    }
+}
+
+/// Drops the alias of `item` when PostgreSQL names its column alike without it.
+fn unalias(item: &mut SelectItem) {
+    let SelectItem::ExprWithAlias { expr, alias } = item else { return };
+    if column_name(expr).is_some_and(|(name, _)| name == folded(alias)) {
+        *item = SelectItem::UnnamedExpr(mem::replace(expr, Expr::Value(Value::Null.into())));
+    }
+}
+
+/// How `FigureColname` settles a column's name, the stronger name winning
+/// where a cast or a `CASE` offers two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Naming {
+    /// No name, so the column is `?column?`.
+    Nameless,
+    /// A name a cast's type or a keyword gives.
+    Weak,
+    /// A name a column, a field, a call or a subquery's column gives.
+    Strong,
+}
+
+/// The name PostgreSQL gives the output column of `expression` when no alias
+/// names it, `None` where the expression is not one whose name is modelled.
+fn column_name(expression: &Expr) -> Option<(Cow<'_, str>, Naming)> {
+    let strong = |name: &'static str| Some((Cow::Borrowed(name), Naming::Strong));
+    match expression {
+        Expr::Identifier(name) => Some((folded(name), Naming::Strong)),
+        Expr::CompoundIdentifier(parts) => Some((folded(parts.last()?), Naming::Strong)),
+        Expr::CompoundFieldAccess { root, access_chain } => {
+            let Some(access) =
+                access_chain.iter().rfind(|access| !matches!(access, AccessExpr::Subscript(_)))
+            else {
+                return column_name(root);
+            };
+            let AccessExpr::Dot(Expr::Identifier(field)) = access else { return None };
+            Some((folded(field), Naming::Strong))
+        }
+        Expr::Function(call) => {
+            let ObjectNamePart::Identifier(name) = call.name.0.last()? else { return None };
+            Some((folded(name), Naming::Strong))
+        }
+        Expr::Nested(inner) | Expr::Collate { expr: inner, .. } => column_name(inner),
+        Expr::Cast {
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            expr,
+            data_type,
+            format: None,
+        } => {
+            match column_name(expr)? {
+                strong @ (_, Naming::Strong) => Some(strong),
+                _ => Some((type_name(data_type)?, Naming::Weak)),
+            }
+        }
+        Expr::TypedString(typed) => Some((type_name(&typed.data_type)?, Naming::Weak)),
+        Expr::Case { else_result, .. } => {
+            match else_result.as_deref().map(column_name) {
+                Some(None) => None,
+                Some(Some(strong @ (_, Naming::Strong))) => Some(strong),
+                _ => Some((Cow::Borrowed("case"), Naming::Weak)),
+            }
+        }
+        Expr::Subquery(query) => Some((query_column_name(&query.body)?, Naming::Strong)),
+        Expr::Array(_) => strong("array"),
+        Expr::Tuple(_) => strong("row"),
+        Expr::Exists { negated: false, .. } => strong("exists"),
+        Expr::Extract { .. } => strong("extract"),
+        Expr::Substring { .. } => strong("substring"),
+        Expr::Position { .. } => strong("position"),
+        Expr::Overlay { .. } => strong("overlay"),
+        Expr::Ceil { .. } => strong("ceil"),
+        Expr::Floor { .. } => strong("floor"),
+        Expr::AtTimeZone { .. } => strong("timezone"),
+        Expr::Trim { trim_where, .. } => {
+            strong(match trim_where {
+                Some(TrimWhereField::Leading) => "ltrim",
+                Some(TrimWhereField::Trailing) => "rtrim",
+                Some(TrimWhereField::Both) | None => "btrim",
+            })
+        }
+        Expr::BinaryOp { op: BinaryOperator::Overlaps, .. } => strong("overlaps"),
+        Expr::Value(_)
+        | Expr::BinaryOp { .. }
+        | Expr::UnaryOp { .. }
+        | Expr::IsNull { .. }
+        | Expr::IsNotNull { .. }
+        | Expr::IsTrue(_)
+        | Expr::IsNotTrue(_)
+        | Expr::IsFalse(_)
+        | Expr::IsNotFalse(_)
+        | Expr::IsUnknown(_)
+        | Expr::IsNotUnknown(_)
+        | Expr::IsDistinctFrom(..)
+        | Expr::IsNotDistinctFrom(..)
+        | Expr::In { .. }
+        | Expr::Between { .. }
+        | Expr::Like { .. }
+        | Expr::ILike { .. }
+        | Expr::SimilarTo { .. }
+        | Expr::AnyOp { .. }
+        | Expr::AllOp { .. }
+        | Expr::Exists { negated: true, .. } => Some((Cow::Borrowed("?column?"), Naming::Nameless)),
+        _ => None,
+    }
+}
+
+/// The name of the first output column of the query `body`, `column1` for a
+/// `VALUES` list.
+fn query_column_name(mut body: &SetExpr) -> Option<Cow<'_, str>> {
+    while let SetExpr::SetOperation { left, .. } = body {
+        body = left;
+    }
+    if let SetExpr::Values(_) = body {
+        return Some(Cow::Borrowed("column1"));
+    }
+    let SetExpr::Select(select) = body else { return None };
+    match select.projection.first()? {
+        SelectItem::UnnamedExpr(expression) => column_name(expression).map(|(name, _)| name),
+        SelectItem::ExprWithAlias { alias, .. } => Some(folded(alias)),
+        _ => None,
+    }
+}
+
+/// The last name of `data_type` as PostgreSQL's grammar spells it, the
+/// catalog name of a built-in type.
+fn type_name(data_type: &DataType) -> Option<Cow<'_, str>> {
+    match data_type {
+        DataType::Custom(name, _) => {
+            let ObjectNamePart::Identifier(name) = name.0.last()? else { return None };
+            Some(folded(name))
+        }
+        DataType::Array(_) => None,
+        _ => Some(Cow::Borrowed(builtin_type(data_type)?.catalog_name())),
     }
 }
 

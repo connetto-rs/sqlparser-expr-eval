@@ -661,6 +661,173 @@ fn a_default_loses_the_cast_to_its_destination_type() {
 }
 
 /// Each stored spelling is the one PostgreSQL 18 prints for the written one,
+/// whose output column PostgreSQL names as the alias does.
+#[test]
+fn an_alias_naming_the_column_as_postgresql_does_is_dropped() {
+    for (stored, written) in [
+        ("EXISTS (SELECT f(t) AS f)", "EXISTS (SELECT f(t))"),
+        ("EXISTS (SELECT public.f(t) AS f)", "EXISTS (SELECT public.f(t))"),
+        ("EXISTS (SELECT \"F\"(t) AS \"F\")", "EXISTS (SELECT \"F\"(t))"),
+        ("EXISTS (SELECT F(t) AS f)", "EXISTS (SELECT f(t))"),
+        (
+            "EXISTS (SELECT avg(i) OVER (ORDER BY i) AS avg)",
+            "EXISTS (SELECT avg(i) OVER (ORDER BY i))",
+        ),
+        ("EXISTS (SELECT t AS t)", "EXISTS (SELECT t)"),
+        ("EXISTS (SELECT docs.t AS t)", "EXISTS (SELECT docs.t)"),
+        ("EXISTS (SELECT (i)::bigint AS i)", "EXISTS (SELECT (i)::bigint)"),
+        ("EXISTS (SELECT 'a'::text AS text)", "EXISTS (SELECT 'a'::text)"),
+        (
+            "EXISTS (SELECT 'y'::character varying(3) AS \"varchar\")",
+            "EXISTS (SELECT 'y'::character varying(3))",
+        ),
+        (
+            "EXISTS (SELECT (1.5)::double precision AS float8)",
+            "EXISTS (SELECT (1.5)::double precision)",
+        ),
+        (
+            "EXISTS (SELECT ('x'::character varying(3))::text AS text)",
+            "EXISTS (SELECT ('x'::character varying(3))::text)",
+        ),
+        ("EXISTS (SELECT '2020-01-01'::date AS date)", "EXISTS (SELECT '2020-01-01'::date)"),
+        ("EXISTS (SELECT DATE '2020-01-01' AS date)", "EXISTS (SELECT DATE '2020-01-01')"),
+        ("EXISTS (SELECT '1 day'::interval AS \"interval\")", "EXISTS (SELECT '1 day'::interval)"),
+        ("EXISTS (SELECT 'x'::mood AS mood)", "EXISTS (SELECT 'x'::mood)"),
+    ] {
+        assert_bare(stored, written);
+        assert_bare(written, written);
+    }
+}
+
+/// Each stored spelling is the one PostgreSQL 18 prints for the written one,
+/// whose keyword or subquery names the column as the alias does.
+#[test]
+fn an_alias_naming_a_construct_s_column_as_postgresql_does_is_dropped() {
+    for (stored, written) in [
+        (
+            "EXISTS (SELECT CASE WHEN (i > 0) THEN 1 ELSE NULL::integer END AS \"case\")",
+            "EXISTS (SELECT CASE WHEN (i > 0) THEN 1 ELSE NULL::integer END)",
+        ),
+        (
+            "EXISTS (SELECT CASE WHEN (i > 0) THEN 1 END AS \"case\")",
+            "EXISTS (SELECT CASE WHEN (i > 0) THEN 1 END)",
+        ),
+        (
+            "EXISTS (SELECT CASE WHEN (i > 0) THEN 1 ELSE i END AS i)",
+            "EXISTS (SELECT CASE WHEN (i > 0) THEN 1 ELSE i END)",
+        ),
+        ("EXISTS (SELECT COALESCE(i, 0) AS \"coalesce\")", "EXISTS (SELECT coalesce(i, 0))"),
+        ("EXISTS (SELECT NULLIF(i, 0) AS \"nullif\")", "EXISTS (SELECT nullif(i, 0))"),
+        ("EXISTS (SELECT ARRAY[1] AS \"array\")", "EXISTS (SELECT ARRAY[1])"),
+        ("EXISTS (SELECT ARRAY( SELECT 1) AS \"array\")", "EXISTS (SELECT array(SELECT 1))"),
+        (
+            "EXISTS (SELECT (EXISTS ( SELECT 1)) AS \"exists\")",
+            "EXISTS (SELECT (EXISTS (SELECT 1)))",
+        ),
+        ("EXISTS (SELECT (t, i) AS \"row\")", "EXISTS (SELECT (t, i))"),
+        (
+            "EXISTS (SELECT ( SELECT max(i) AS max FROM ledger) AS max)",
+            "EXISTS (SELECT (SELECT max(i) FROM ledger))",
+        ),
+        (
+            "EXISTS (SELECT ( SELECT 1 AS y UNION SELECT 2) AS y)",
+            "EXISTS (SELECT (SELECT 1 AS y UNION SELECT 2))",
+        ),
+        ("EXISTS (SELECT ( SELECT 1) AS \"?column?\")", "EXISTS (SELECT (SELECT 1))"),
+        ("EXISTS (SELECT a[1] AS a)", "EXISTS (SELECT a[1])"),
+        ("EXISTS (SELECT (j).f AS f)", "EXISTS (SELECT (j).f)"),
+        ("EXISTS (SELECT (t COLLATE \"C\") AS t)", "EXISTS (SELECT (t COLLATE \"C\"))"),
+        ("EXISTS (SELECT CURRENT_USER AS \"current_user\")", "EXISTS (SELECT current_user)"),
+        ("EXISTS (SELECT USER AS \"user\")", "EXISTS (SELECT user)"),
+        (
+            "EXISTS (SELECT CURRENT_TIMESTAMP(2) AS \"current_timestamp\")",
+            "EXISTS (SELECT current_timestamp(2))",
+        ),
+        (
+            "EXISTS (SELECT EXTRACT(year FROM CURRENT_DATE) AS \"extract\")",
+            "EXISTS (SELECT EXTRACT(year FROM current_date))",
+        ),
+        (
+            "EXISTS (SELECT SUBSTRING(t FROM 1 FOR 2) AS \"substring\")",
+            "EXISTS (SELECT SUBSTRING(t FROM 1 FOR 2))",
+        ),
+        ("EXISTS (SELECT TRIM(BOTH FROM t) AS btrim)", "EXISTS (SELECT TRIM(BOTH FROM t))"),
+        ("EXISTS (SELECT TRIM(t) AS btrim)", "EXISTS (SELECT TRIM(t))"),
+        ("EXISTS (SELECT TRIM(LEADING FROM t) AS ltrim)", "EXISTS (SELECT TRIM(LEADING FROM t))"),
+        (
+            "EXISTS (SELECT TRIM(TRAILING 'x'::text FROM t) AS rtrim)",
+            "EXISTS (SELECT TRIM(TRAILING 'x'::text FROM t))",
+        ),
+        (
+            "EXISTS (SELECT POSITION(('a'::text) IN (t)) AS \"position\")",
+            "EXISTS (SELECT POSITION(('a'::text) IN (t)))",
+        ),
+        (
+            "EXISTS (SELECT OVERLAY(t PLACING 'x'::text FROM 1) AS \"overlay\")",
+            "EXISTS (SELECT OVERLAY(t PLACING 'x'::text FROM 1))",
+        ),
+        ("EXISTS (SELECT ceil(1.5) AS ceil)", "EXISTS (SELECT ceil(1.5))"),
+        ("EXISTS (SELECT floor(1.5) AS floor)", "EXISTS (SELECT floor(1.5))"),
+        (
+            "EXISTS (SELECT (now() AT TIME ZONE 'UTC'::text) AS timezone)",
+            "EXISTS (SELECT (now() AT TIME ZONE 'UTC'::text))",
+        ),
+        (
+            "EXISTS (SELECT ((now(), now()) OVERLAPS (now(), now())) AS \"overlaps\")",
+            "EXISTS (SELECT ((now(), now()) OVERLAPS (now(), now())))",
+        ),
+        ("EXISTS (SELECT ( VALUES (1)) AS column1)", "EXISTS (SELECT (VALUES (1)))"),
+        (
+            "EXISTS (SELECT ( VALUES (1) UNION SELECT 2) AS column1)",
+            "EXISTS (SELECT (VALUES (1) UNION SELECT 2))",
+        ),
+        (
+            "EXISTS (SELECT ( VALUES (1), (2) LIMIT 1) AS column1)",
+            "EXISTS (SELECT (VALUES (1), (2) LIMIT 1))",
+        ),
+        ("EXISTS (SELECT (1 + 1) AS \"?column?\")", "EXISTS (SELECT (1 + 1))"),
+        ("EXISTS (SELECT i IS NULL AS \"?column?\")", "EXISTS (SELECT i IS NULL)"),
+    ] {
+        assert_bare(stored, written);
+        assert_bare(written, written);
+    }
+}
+
+/// PostgreSQL names each of these columns otherwise than its alias does.
+#[test]
+fn an_alias_renaming_the_column_is_kept() {
+    for kept in [
+        "EXISTS (SELECT 1 AS int4)",
+        "EXISTS (SELECT true AS bool)",
+        "EXISTS (SELECT f(t) AS g)",
+        "EXISTS (SELECT t AS \"T\")",
+        "EXISTS (SELECT (- i) AS neg)",
+        "EXISTS (SELECT 'x'::text AS \"X\")",
+        "EXISTS (SELECT (i)::bigint AS int8)",
+        "EXISTS (SELECT CASE WHEN (i > 0) THEN 1 ELSE i END AS \"case\")",
+        "EXISTS (SELECT CASE WHEN (i > 0) THEN 1 ELSE 'a'::text END AS \"text\")",
+        "EXISTS (SELECT CASE WHEN true THEN true ELSE ('a'::text IS NFC NORMALIZED) END AS \"case\")",
+        "EXISTS (SELECT NOT EXISTS (SELECT 1) AS \"exists\")",
+        "EXISTS (SELECT ( VALUES (1)) AS \"values\")",
+        "EXISTS (SELECT ( SELECT 1 AS y UNION SELECT 2) AS \"?column?\")",
+        "EXISTS (SELECT ( SELECT * FROM ledger) AS i)",
+        "EXISTS (SELECT '{1}'::integer[] AS _int4)",
+    ] {
+        assert_bare(kept, kept);
+    }
+}
+
+/// The alias is read against the column as written back, so a number spelled
+/// as its own type keeps the name the cast gave it.
+#[test]
+fn an_alias_is_read_against_the_rewritten_column() {
+    let stored = "EXISTS (SELECT '3000000000'::bigint AS int8)";
+    let written =
+        bare_literals(parse(stored), None, &mut Flat(charms())).expect("nothing resolves");
+    assert_eq!(written.to_string(), parse("EXISTS (SELECT 3000000000 AS int8)").to_string());
+}
+
+/// Each stored spelling is the one PostgreSQL 18 prints for the written one,
 /// with every column qualified inside a subquery.
 #[test]
 fn a_qualifier_the_bare_name_resolves_through_is_dropped() {
