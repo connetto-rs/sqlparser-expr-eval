@@ -24,17 +24,14 @@ use crate::literal_casts::folded;
 ///
 /// ```
 /// use sqlparser::{
-///     ast::{Query, Statement},
+///     ast::Query,
 ///     dialect::PostgreSqlDialect,
 ///     parser::{Parser, ParserError},
 /// };
 /// use sqlparser_expr_eval::view_column_aliases;
 ///
 /// let parse = |sql: &str| -> Result<Query, ParserError> {
-///     match Parser::parse_sql(&PostgreSqlDialect {}, sql)?.pop() {
-///         Some(Statement::Query(query)) => Ok(*query),
-///         _ => unreachable!("{sql} is a query"),
-///     }
+///     Ok(*Parser::new(&PostgreSqlDialect {}).try_with_sql(sql)?.parse_query()?)
 /// };
 /// let stored = parse(r#"SELECT id AS identifier, dept AS "Department" FROM docs"#)?;
 /// assert_eq!(
