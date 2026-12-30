@@ -41,6 +41,7 @@ pub mod syntax;
 #[cfg(test)]
 mod test_context;
 mod units;
+mod view_column_aliases;
 
 pub use backward::{implied, implied_comparison, implied_match, may_raise_match};
 pub use clock::{ClockReading, DateTimeText};
@@ -83,3 +84,4 @@ pub use sql_values;
 pub use sqlstate;
 pub use stored_forms::stored_forms;
 pub use units::{Measure, UnitAlgebra, UnitFact, UnitInference, UnitRefusal, Units, infer_units};
+pub use view_column_aliases::view_column_aliases;
