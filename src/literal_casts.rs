@@ -13,7 +13,7 @@ use sqlparser::{
     dialect::PostgreSqlDialect,
     parser::Parser,
 };
-use sqlparser_walk::{WalkMut, walk_expressions, walk_expressions_mut, walk_mut};
+use sqlparser_walk::{WalkMut, walk_expressions_mut, walk_mut};
 
 use crate::{
     Context, Evaluation, Guarantees, Type, builtin_type, call_arguments,
@@ -794,7 +794,7 @@ fn minimal_expression(mut expression: Expr) -> Expr {
         if !unwrapped(&mut candidate, position) {
             return expression;
         }
-        if reads_back(&candidate) && negated_exists_reads_back(&candidate) {
+        if reads_back(&candidate) {
             expression = candidate;
         } else {
             position += 1;
@@ -825,39 +825,6 @@ fn reads_back(expression: &Expr) -> bool {
         .try_with_sql(&expression.to_string())
         .and_then(|mut parser| parser.parse_expr())
         .is_ok_and(|read| read == *expression)
-}
-
-/// Whether `expression` reads back with each negated `EXISTS` written
-/// `NOT (EXISTS (...))`.
-///
-/// `sqlparser` applies an operator after `NOT EXISTS (...)` to the negated
-/// `EXISTS`, where PostgreSQL applies `NOT` last, as `sqlparser` does for the
-/// parenthesized spelling (row C24 of
-/// <https://github.com/apache/datafusion-sqlparser-rs/issues/2840>).
-fn negated_exists_reads_back(expression: &Expr) -> bool {
-    let met = walk_expressions(expression, |node| {
-        if matches!(node, Expr::Exists { negated: true, .. }) {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    });
-    if met.is_continue() {
-        return true;
-    }
-    let mut spelled = expression.clone();
-    let _: ControlFlow<Infallible> = walk_expressions_mut(&mut spelled, |node| {
-        if let Expr::Exists { negated: negated @ true, .. } = node {
-            *negated = false;
-            let exists = mem::replace(node, Expr::Value(Value::Null.into()));
-            *node = Expr::UnaryOp {
-                op: UnaryOperator::Not,
-                expr: Box::new(Expr::Nested(Box::new(exists))),
-            };
-        }
-        ControlFlow::Continue(())
-    });
-    reads_back(&spelled)
 }
 
 /// Whether `target` is a number type.
