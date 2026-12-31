@@ -464,24 +464,34 @@ impl<R: Ord + Clone, H: Clone + Ord + fmt::Debug> Guarantees<R, H> {
         }
     }
 
-    /// Every subject held `NULL`.
-    fn null_subjects(&self) -> impl Iterator<Item = Subject<R>> + '_ {
+    /// Whether some subject is held `NULL`.
+    fn holds_null(&self) -> bool {
+        let expressions = self.expressions.values().flat_map(Map::values);
+        self.references.values().chain(expressions).any(|evaluation| evaluation.values().is_empty())
+    }
+
+    /// Every subject held `NULL` that `other` does not hold `NULL`.
+    fn null_only_here(&self, other: &Self) -> Vec<Subject<R>> {
+        let only_here = |ours: &Evaluation<H>, theirs: Option<&Evaluation<H>>| {
+            ours.values().is_empty() && theirs.is_none_or(|theirs| !theirs.values().is_empty())
+        };
         let references = self
             .references
             .iter()
-            .filter(|(_, evaluation)| evaluation.values().is_empty())
+            .filter(|(reference, evaluation)| only_here(evaluation, other.reference(reference)))
             .map(|(reference, _)| Subject::Reference(reference.clone()));
-        let expressions = self.expressions.iter().flat_map(|(expression, keyed)| {
-            keyed.iter().filter(|(_, evaluation)| evaluation.values().is_empty()).map(
-                |(references, _)| {
-                    Subject::Expression {
-                        expression: expression.clone(),
-                        references: references.clone(),
-                    }
-                },
-            )
-        });
-        references.chain(expressions)
+        let expressions = self
+            .expressions()
+            .filter(|(expression, references, evaluation)| {
+                only_here(evaluation, other.expression(expression, references))
+            })
+            .map(|(expression, references, _)| {
+                Subject::Expression {
+                    expression: expression.clone(),
+                    references: references.to_vec(),
+                }
+            });
+        references.chain(expressions).collect()
     }
 
     /// The guarantee about `subject`, `None` when it is unconstrained.
@@ -674,29 +684,33 @@ impl<R: Ord + Clone, H: Clone + Ord + fmt::Debug> Guarantees<R, H> {
             return self.clone();
         }
         let mut joined = Self {
-            references: joined_entries(&self.references, &other.references, joined_evaluation),
+            references: joined_entries(&self.references, &other.references, joined_evaluation)
+                .unwrap_or_else(|| self.references.clone()),
             expressions: joined_entries(&self.expressions, &other.expressions, |ours, theirs| {
-                let keyed = joined_entries(ours, theirs, joined_evaluation);
-                if keyed.is_empty() {
-                    Joined::Dropped
-                } else if keyed == *ours {
-                    Joined::Kept
-                } else {
-                    Joined::Changed(keyed)
+                match joined_entries(ours, theirs, joined_evaluation) {
+                    None => Joined::Kept,
+                    Some(keyed) if keyed.is_empty() => Joined::Dropped,
+                    Some(keyed) => Joined::Changed(keyed),
                 }
-            }),
+            })
+            .unwrap_or_else(|| self.expressions.clone()),
             ..Self::new()
         };
-        for (first, second) in [(self, other), (other, self)] {
+        // A subject both sides hold `NULL` stays `NULL`, which already keeps
+        // it apart from every other one.
+        let (ours_null, theirs_null) = (self.null_only_here(other), other.null_only_here(self));
+        for (first, second, first_null, second_null) in
+            [(self, other, &ours_null, &theirs_null), (other, self, &theirs_null, &ours_null)]
+        {
             for (left, partners) in &first.apart {
                 for right in partners.keys() {
                     joined.keep_apart_in_both(left, right, second);
                 }
             }
-            for left in first.null_subjects() {
-                let partners = second.apart.get(&left).into_iter().flat_map(Map::keys);
-                for right in partners.cloned().chain(second.null_subjects()) {
-                    joined.keep_apart_in_both(&left, &right, second);
+            for left in first_null {
+                let partners = second.apart.get(left).into_iter().flat_map(Map::keys);
+                for right in partners.chain(second_null) {
+                    joined.keep_apart_in_both(left, right, second);
                 }
             }
         }
@@ -704,8 +718,7 @@ impl<R: Ord + Clone, H: Clone + Ord + fmt::Debug> Guarantees<R, H> {
         // `other` widens, so a side that adds nothing costs no copying. A side
         // holding no subject `NULL` and no pair apart relates each pair as it
         // stores it.
-        let stored_only =
-            |side: &Self| side.apart.is_empty() && side.null_subjects().next().is_none();
+        let stored_only = |side: &Self| side.apart.is_empty() && !side.holds_null();
         let (ours_stored, theirs_stored) = (stored_only(self), stored_only(other));
         for (order, network) in &self.relations {
             let mut kept = network.clone();
@@ -743,10 +756,10 @@ impl<R: Ord + Clone, H: Clone + Ord + fmt::Debug> Guarantees<R, H> {
         }
         // A pair only `other` relates keeps its relation where `self` never
         // has both hold a value.
-        for left in self.null_subjects().chain(self.apart.keys().cloned()) {
+        for left in ours_null.iter().chain(self.apart.keys()) {
             for (order, network) in &other.relations {
-                for right in network.get(&left).into_iter().flat_map(Map::keys) {
-                    joined.keep_union(*order, &left, right, self, other);
+                for right in network.get(left).into_iter().flat_map(Map::keys) {
+                    joined.keep_union(*order, left, right, self, other);
                 }
             }
         }
@@ -911,7 +924,8 @@ fn differing<'m, K: Ord, V: PartialEq>(
     changed.chain(theirs.keys().filter(|key| !ours.contains_key(*key)))
 }
 
-/// The entries both maps hold, each joined by `join`.
+/// The entries both maps hold, each joined by `join`, `None` when they are
+/// those of `ours`.
 ///
 /// It starts from `ours` and rewrites only the entries `join` changes, so
 /// two sides narrowed from the same guarantees share what neither changed.
@@ -919,29 +933,29 @@ fn joined_entries<K: Ord + Clone, V>(
     ours: &Map<K, V>,
     theirs: &Map<K, V>,
     join: impl Fn(&V, &V) -> Joined<V>,
-) -> Map<K, V> {
-    let mut joined = ours.clone();
+) -> Option<Map<K, V>> {
+    let mut joined = None;
     let mut others = theirs.iter().peekable();
     for (key, value) in ours {
         let their = loop {
             let Some(&(other, their)) = others.peek() else { break None };
             // Two maps sharing a value share the entry holding it.
-            if core::ptr::eq(value, their) {
-                break Some(their);
+            let order = if core::ptr::eq(value, their) { Ordering::Equal } else { other.cmp(key) };
+            if order == Ordering::Greater {
+                break None;
             }
-            match other.cmp(key) {
-                Ordering::Less => {
-                    others.next();
-                }
-                Ordering::Equal => break Some(their),
-                Ordering::Greater => break None,
+            others.next();
+            if order == Ordering::Equal {
+                break Some(their);
             }
         };
         match their.map_or(Joined::Dropped, |their| join(value, their)) {
             Joined::Kept => {}
-            Joined::Changed(value) => joined.insert_mut(key.clone(), value),
+            Joined::Changed(value) => {
+                joined.get_or_insert_with(|| ours.clone()).insert_mut(key.clone(), value);
+            }
             Joined::Dropped => {
-                joined.remove_mut(key);
+                joined.get_or_insert_with(|| ours.clone()).remove_mut(key);
             }
         }
     }
@@ -1751,7 +1765,9 @@ mod tests {
             base.restrict(ref_subject(name), wide());
             base.restrict(written(name), wide());
         }
-        base.restrict(ref_subject("j"), wide().with_parsing(Parsing::unmodelled()));
+        for subject in [ref_subject, written] {
+            base.restrict(subject("j"), wide().with_parsing(Parsing::unmodelled()));
+        }
         base.relate(Order::Number, &ref_subject("b"), &ref_subject("d"), Relation::LESS);
         let (mut left, mut right) = (base.clone(), base.clone());
         for (side, own, value) in [(&mut left, ["a", "e"], 1), (&mut right, ["c", "k"], 2)] {
@@ -1773,8 +1789,8 @@ mod tests {
                 expected.restrict(subject(name), wide());
             }
             expected.restrict(subject("h"), int4_known(1));
+            expected.restrict(subject("j"), wide());
         }
-        expected.restrict(ref_subject("j"), wide());
         expected.relate(Order::Number, &ref_subject("b"), &ref_subject("d"), Relation::LESS);
         assert_eq!(left.join(&right), expected);
         assert_eq!(right.join(&left), expected);
