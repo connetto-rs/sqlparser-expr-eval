@@ -472,18 +472,18 @@ impl<R: Ord + Clone, H: Clone + Ord + fmt::Debug> Guarantees<R, H> {
 
     /// Every subject held `NULL` that `other` does not hold `NULL`.
     fn null_only_here(&self, other: &Self) -> Vec<Subject<R>> {
-        let only_here = |ours: &Evaluation<H>, theirs: Option<&Evaluation<H>>| {
-            ours.values().is_empty() && theirs.is_none_or(|theirs| !theirs.values().is_empty())
-        };
+        let null = |evaluation: &Evaluation<H>| evaluation.values().is_empty();
         let references = self
             .references
             .iter()
-            .filter(|(reference, evaluation)| only_here(evaluation, other.reference(reference)))
+            .filter(|(reference, evaluation)| {
+                null(evaluation) && !other.reference(reference).is_some_and(null)
+            })
             .map(|(reference, _)| Subject::Reference(reference.clone()));
         let expressions = self
             .expressions()
             .filter(|(expression, references, evaluation)| {
-                only_here(evaluation, other.expression(expression, references))
+                null(evaluation) && !other.expression(expression, references).is_some_and(null)
             })
             .map(|(expression, references, _)| {
                 Subject::Expression {
@@ -687,6 +687,9 @@ impl<R: Ord + Clone, H: Clone + Ord + fmt::Debug> Guarantees<R, H> {
             references: joined_entries(&self.references, &other.references, joined_evaluation)
                 .unwrap_or_else(|| self.references.clone()),
             expressions: joined_entries(&self.expressions, &other.expressions, |ours, theirs| {
+                if core::ptr::eq(ours, theirs) && ours.values().all(joins_to_itself) {
+                    return Joined::Kept;
+                }
                 match joined_entries(ours, theirs, joined_evaluation) {
                     None => Joined::Kept,
                     Some(keyed) if keyed.is_empty() => Joined::Dropped,
@@ -962,14 +965,18 @@ fn joined_entries<K: Ord + Clone, V>(
     joined
 }
 
+/// Whether `evaluation` joined with itself stays as it is. A join forgets what
+/// parsing raises, so it changes an evaluation that records some.
+fn joins_to_itself<H: Clone + Ord + fmt::Debug>(evaluation: &Evaluation<H>) -> bool {
+    *evaluation.parsing() == Parsing::default()
+}
+
 /// The join of two evaluations of one subject.
 fn joined_evaluation<H: Clone + Ord + fmt::Debug>(
     ours: &Evaluation<H>,
     theirs: &Evaluation<H>,
 ) -> Joined<Evaluation<H>> {
-    // A join forgets what parsing raises, so it changes an evaluation that
-    // records some even when both sides are the same.
-    if core::ptr::eq(ours, theirs) && *ours.parsing() == Parsing::default() {
+    if core::ptr::eq(ours, theirs) && joins_to_itself(ours) {
         debug_assert_eq!(ours.join(theirs), *ours, "an evaluation joined with itself changed");
         return Joined::Kept;
     }
@@ -1794,6 +1801,52 @@ mod tests {
         expected.relate(Order::Number, &ref_subject("b"), &ref_subject("d"), Relation::LESS);
         assert_eq!(left.join(&right), expected);
         assert_eq!(right.join(&left), expected);
+    }
+
+    /// A reference counting the comparisons made of it.
+    #[derive(Debug, Clone)]
+    struct Counted<'a> {
+        id: usize,
+        comparisons: &'a core::cell::Cell<usize>,
+    }
+
+    impl Ord for Counted<'_> {
+        fn cmp(&self, other: &Self) -> Ordering {
+            self.comparisons.set(self.comparisons.get() + 1);
+            self.id.cmp(&other.id)
+        }
+    }
+
+    impl PartialOrd for Counted<'_> {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    impl PartialEq for Counted<'_> {
+        fn eq(&self, other: &Self) -> bool {
+            self.cmp(other) == Ordering::Equal
+        }
+    }
+
+    impl Eq for Counted<'_> {}
+
+    #[test]
+    fn join_compares_no_subject_both_sides_share_and_neither_holds_null() {
+        let comparisons = core::cell::Cell::new(0);
+        let mut shared = Guarantees::<Counted<'_>>::new();
+        for id in 0..8 {
+            let counted = || Counted { id, comparisons: &comparisons };
+            shared.restrict(Subject::Reference(counted()), int4_known(1));
+            let expression = Expr::Identifier(Ident::new("n"));
+            let references = vec![counted()];
+            shared.restrict(Subject::Expression { expression, references }, int4_known(1));
+        }
+        let other = shared.clone();
+        comparisons.set(0);
+        let joined = shared.join(&other);
+        assert_eq!(comparisons.get(), 0);
+        assert_eq!(joined, shared);
     }
 
     #[test]
