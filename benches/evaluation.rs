@@ -11,8 +11,8 @@ use core::hint::black_box;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser_expr_eval::{
-    Builtin, EvaluationSettings, Guarantees, Outcomes, Type, evaluate, evaluate_with_facts,
-    implied, sql_values::postgres::BuiltinType,
+    Builtin, Evaluation, EvaluationSettings, Guarantees, Outcomes, Subject, Type, evaluate,
+    evaluate_with_facts, implied, sql_values::postgres::BuiltinType,
 };
 
 #[path = "../tests/common/mod.rs"]
@@ -240,6 +240,36 @@ fn sign_pairs(criterion: &mut Criterion) {
     });
 }
 
+/// Measures joining two sides narrowed from the same guarantees about `size`
+/// expressions, every other one held `NULL`, where each side holds one more
+/// expression `NULL`.
+fn join_shared(criterion: &mut Criterion) {
+    let subject = |index: usize| {
+        Subject::<String>::Expression {
+            expression: parse(&format!("current_setting('app.setting_{index:03}')")),
+            references: Vec::new(),
+        }
+    };
+    let mut group = criterion.benchmark_group("guarantees/join_shared");
+    for &size in LINEAR {
+        let mut shared = Guarantees::<String, String>::new();
+        for index in 0..size {
+            let evaluation =
+                if index % 2 == 0 { Evaluation::null(TEXT) } else { Evaluation::unknown(TEXT) };
+            shared.restrict(subject(index), evaluation);
+        }
+        let [left, right] = [1, 3].map(|index| {
+            let mut side = shared.clone();
+            side.restrict(subject(index), Evaluation::null(TEXT));
+            side
+        });
+        group.bench_function(BenchmarkId::from_parameter(size), |bencher| {
+            bencher.iter(|| black_box(&left).join(black_box(&right)));
+        });
+    }
+    group.finish();
+}
+
 struct CountedContext {
     context: Ctx,
     references: usize,
@@ -284,6 +314,7 @@ criterion_group!(
     bounds,
     disjoint_values,
     null_pairs,
-    sign_pairs
+    sign_pairs,
+    join_shared
 );
 criterion_main!(benches);
