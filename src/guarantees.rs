@@ -1804,7 +1804,7 @@ mod tests {
     }
 
     /// A reference counting the comparisons made of it.
-    #[derive(Debug, Clone)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     struct Counted<'a> {
         id: usize,
         comparisons: &'a core::cell::Cell<usize>,
@@ -1823,23 +1823,17 @@ mod tests {
         }
     }
 
-    impl PartialEq for Counted<'_> {
-        fn eq(&self, other: &Self) -> bool {
-            self.cmp(other) == Ordering::Equal
-        }
-    }
-
-    impl Eq for Counted<'_> {}
-
     #[test]
     fn join_compares_no_subject_both_sides_share_and_neither_holds_null() {
         let comparisons = core::cell::Cell::new(0);
+        let counted = |id| Counted { id, comparisons: &comparisons };
+        assert!(counted(0) < counted(1));
+        assert_eq!(comparisons.get(), 1);
         let mut shared = Guarantees::<Counted<'_>>::new();
         for id in 0..8 {
-            let counted = || Counted { id, comparisons: &comparisons };
-            shared.restrict(Subject::Reference(counted()), int4_known(1));
+            shared.restrict(Subject::Reference(counted(id)), int4_known(1));
             let expression = Expr::Identifier(Ident::new("n"));
-            let references = vec![counted()];
+            let references = vec![counted(id)];
             shared.restrict(Subject::Expression { expression, references }, int4_known(1));
         }
         let other = shared.clone();
