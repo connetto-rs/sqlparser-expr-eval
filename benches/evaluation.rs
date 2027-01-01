@@ -241,21 +241,23 @@ fn sign_pairs(criterion: &mut Criterion) {
 }
 
 /// Measures joining two sides narrowed from the same guarantees about `size`
-/// expressions, every other one held `NULL`, where each side holds one more
-/// expression `NULL`.
-fn join_shared(criterion: &mut Criterion) {
+/// expressions `sql` writes, those of `null` held `NULL`, where each side
+/// holds one more expression `NULL`.
+fn join_group(
+    criterion: &mut Criterion,
+    group: &str,
+    null: impl Fn(usize) -> bool,
+    sql: impl Fn(usize) -> String,
+) {
     let subject = |index: usize| {
-        Subject::<String>::Expression {
-            expression: parse(&format!("current_setting('app.setting_{index:03}')")),
-            references: Vec::new(),
-        }
+        Subject::<String>::Expression { expression: parse(&sql(index)), references: Vec::new() }
     };
-    let mut group = criterion.benchmark_group("guarantees/join_shared");
+    let mut group = criterion.benchmark_group(group);
     for &size in LINEAR {
         let mut shared = Guarantees::<String, String>::new();
         for index in 0..size {
             let evaluation =
-                if index % 2 == 0 { Evaluation::null(TEXT) } else { Evaluation::unknown(TEXT) };
+                if null(index) { Evaluation::null(TEXT) } else { Evaluation::unknown(TEXT) };
             shared.restrict(subject(index), evaluation);
         }
         let [left, right] = [1, 3].map(|index| {
@@ -268,6 +270,28 @@ fn join_shared(criterion: &mut Criterion) {
         });
     }
     group.finish();
+}
+
+/// Measures joining sides sharing many small expressions held `NULL`.
+fn join_shared(criterion: &mut Criterion) {
+    join_group(
+        criterion,
+        "guarantees/join_shared",
+        |index| index % 2 == 0,
+        |index| format!("current_setting('app.setting_{index:03}')"),
+    );
+}
+
+/// Measures joining sides sharing large expressions that differ only at their
+/// end, none held `NULL`.
+fn join_large(criterion: &mut Criterion) {
+    let settings = joined(16, ", ", |index| format!("current_setting('app.setting_{index:03}')"));
+    join_group(
+        criterion,
+        "guarantees/join_large",
+        |_| false,
+        |index| format!("concat({settings}, 'suffix_{index:03}')"),
+    );
 }
 
 struct CountedContext {
@@ -315,6 +339,7 @@ criterion_group!(
     disjoint_values,
     null_pairs,
     sign_pairs,
-    join_shared
+    join_shared,
+    join_large
 );
 criterion_main!(benches);
