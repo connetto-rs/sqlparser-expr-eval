@@ -240,12 +240,16 @@ fn sign_pairs(criterion: &mut Criterion) {
     });
 }
 
-/// Measures joining two sides narrowed from the same guarantees about `size`
-/// expressions `sql` writes, those of `null` held `NULL`, where each side
-/// holds one more expression `NULL`.
-fn join_group(
+/// Measures `combine` on two sides narrowed from the same guarantees about
+/// `size` expressions `sql` writes, those of `null` held `NULL`, where each
+/// side holds one more expression `NULL`.
+fn combined_group(
     criterion: &mut Criterion,
     group: &str,
+    combine: impl Fn(
+        &Guarantees<String, String>,
+        &Guarantees<String, String>,
+    ) -> Guarantees<String, String>,
     null: impl Fn(usize) -> bool,
     sql: impl Fn(usize) -> String,
 ) {
@@ -266,7 +270,7 @@ fn join_group(
             side
         });
         group.bench_function(BenchmarkId::from_parameter(size), |bencher| {
-            bencher.iter(|| black_box(&left).join(black_box(&right)));
+            bencher.iter(|| combine(black_box(&left), black_box(&right)));
         });
     }
     group.finish();
@@ -274,9 +278,10 @@ fn join_group(
 
 /// Measures joining sides sharing many small expressions held `NULL`.
 fn join_shared(criterion: &mut Criterion) {
-    join_group(
+    combined_group(
         criterion,
         "guarantees/join_shared",
+        Guarantees::join,
         |index| index % 2 == 0,
         |index| format!("current_setting('app.setting_{index:03}')"),
     );
@@ -286,12 +291,57 @@ fn join_shared(criterion: &mut Criterion) {
 /// end, none held `NULL`.
 fn join_large(criterion: &mut Criterion) {
     let settings = joined(16, ", ", |index| format!("current_setting('app.setting_{index:03}')"));
-    join_group(
+    combined_group(
         criterion,
         "guarantees/join_large",
+        Guarantees::join,
         |_| false,
         |index| format!("concat({settings}, 'suffix_{index:03}')"),
     );
+}
+
+/// Measures meeting sides sharing many small expressions held `NULL`.
+fn meet_shared(criterion: &mut Criterion) {
+    combined_group(
+        criterion,
+        "guarantees/meet_shared",
+        Guarantees::meet,
+        |index| index % 2 == 0,
+        |index| format!("current_setting('app.setting_{index:03}')"),
+    );
+}
+
+/// Measures `implied` taking `NULL` for an `OR` of two terms under guarantees
+/// about `size` other expressions.
+fn or_under_guarantees(criterion: &mut Criterion) {
+    let expression = parse("c0 = 1 OR c1 = 2");
+    let mut group = criterion.benchmark_group("backward/or_under_guarantees");
+    for &size in LINEAR {
+        let mut context = context(2, true);
+        let mut guarantees = Guarantees::new();
+        for index in 0..size {
+            guarantees.restrict(
+                Subject::Expression {
+                    expression: parse(&format!("current_setting('app.setting_{index:03}')")),
+                    references: Vec::new(),
+                },
+                Evaluation::unknown(TEXT),
+            );
+        }
+        group.bench_function(BenchmarkId::from_parameter(size), |bencher| {
+            bencher.iter(|| {
+                implied(
+                    black_box(&expression),
+                    Outcomes::NULL,
+                    &PostgreSqlDialect {},
+                    &mut context,
+                    &guarantees,
+                )
+                .expect("the context resolves")
+            });
+        });
+    }
+    group.finish();
 }
 
 struct CountedContext {
@@ -340,6 +390,8 @@ criterion_group!(
     null_pairs,
     sign_pairs,
     join_shared,
-    join_large
+    join_large,
+    meet_shared,
+    or_under_guarantees
 );
 criterion_main!(benches);
