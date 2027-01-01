@@ -472,26 +472,26 @@ impl<R: Ord + Clone, H: Clone + Ord + fmt::Debug> Guarantees<R, H> {
 
     /// Every subject held `NULL` that `other` does not hold `NULL`.
     fn null_only_here(&self, other: &Self) -> Vec<Subject<R>> {
-        let null = |evaluation: &Evaluation<H>| evaluation.values().is_empty();
-        let references = self
-            .references
-            .iter()
-            .filter(|(reference, evaluation)| {
-                null(evaluation) && !other.reference(reference).is_some_and(null)
-            })
-            .map(|(reference, _)| Subject::Reference(reference.clone()));
-        let expressions = self
-            .expressions()
-            .filter(|(expression, references, evaluation)| {
-                null(evaluation) && !other.expression(expression, references).is_some_and(null)
-            })
-            .map(|(expression, references, _)| {
-                Subject::Expression {
-                    expression: expression.clone(),
-                    references: references.to_vec(),
+        let only_here = |evaluation: &Evaluation<H>, other: Option<&Evaluation<H>>| {
+            evaluation.values().is_empty() && !other.is_some_and(|other| other.values().is_empty())
+        };
+        let mut subjects = Vec::new();
+        for (reference, evaluation, theirs) in unshared(&self.references, &other.references) {
+            if only_here(evaluation, theirs) {
+                subjects.push(Subject::Reference(reference.clone()));
+            }
+        }
+        for (expression, keyed, theirs) in unshared(&self.expressions, &other.expressions) {
+            for (references, evaluation, theirs) in unshared(keyed, theirs) {
+                if only_here(evaluation, theirs) {
+                    subjects.push(Subject::Expression {
+                        expression: expression.clone(),
+                        references: references.clone(),
+                    });
                 }
-            });
-        references.chain(expressions).collect()
+            }
+        }
+        subjects
     }
 
     /// The guarantee about `subject`, `None` when it is unconstrained.
@@ -647,24 +647,17 @@ impl<R: Ord + Clone, H: Clone + Ord + fmt::Debug> Guarantees<R, H> {
             return self.clone();
         }
         let mut met = self.clone();
-        for (reference, evaluation) in &other.references {
-            met.restrict(Subject::Reference(reference.clone()), evaluation.clone());
-        }
-        for (expression, references, evaluation) in other.expressions() {
-            let subject = Subject::Expression {
-                expression: expression.clone(),
-                references: references.to_vec(),
-            };
+        for (subject, evaluation) in other.evaluated_beyond(self) {
             met.restrict(subject, evaluation.clone());
         }
         for (order, network) in &other.relations {
-            for (left, row) in network {
+            for (left, row, _) in unshared(network, self.relations.get(order)) {
                 for (right, relation) in row.range(left..) {
                     met.relate(*order, left, right, *relation);
                 }
             }
         }
-        for (left, partners) in &other.apart {
+        for (left, partners, _) in unshared(&other.apart, &self.apart) {
             for (right, ()) in partners.range(left..) {
                 met.separate(left, right);
             }
@@ -687,7 +680,7 @@ impl<R: Ord + Clone, H: Clone + Ord + fmt::Debug> Guarantees<R, H> {
             references: joined_entries(&self.references, &other.references, joined_evaluation)
                 .unwrap_or_else(|| self.references.clone()),
             expressions: joined_entries(&self.expressions, &other.expressions, |ours, theirs| {
-                if core::ptr::eq(ours, theirs) && ours.values().all(joins_to_itself) {
+                if core::ptr::eq(ours, theirs) && ours.values().all(stays_with_itself) {
                     return Joined::Kept;
                 }
                 match joined_entries(ours, theirs, joined_evaluation) {
@@ -770,7 +763,7 @@ impl<R: Ord + Clone, H: Clone + Ord + fmt::Debug> Guarantees<R, H> {
     }
 
     /// Every subject the guarantees hold an evaluation of.
-    pub(crate) fn evaluated(&self) -> impl Iterator<Item = Subject<R>> + '_ {
+    fn evaluated(&self) -> impl Iterator<Item = Subject<R>> + '_ {
         let references =
             self.references.keys().map(|reference| Subject::Reference(reference.clone()));
         let expressions = self.expressions.iter().flat_map(|(expression, keyed)| {
@@ -781,6 +774,34 @@ impl<R: Ord + Clone, H: Clone + Ord + fmt::Debug> Guarantees<R, H> {
                 }
             })
         });
+        references.chain(expressions)
+    }
+
+    /// Every subject the guarantees hold an evaluation of, without those whose
+    /// evaluation `base` shares, which meeting or joining the two keeps.
+    pub(crate) fn evaluated_beyond<'g>(
+        &'g self,
+        base: &'g Self,
+    ) -> impl Iterator<Item = (Subject<R>, &'g Evaluation<H>)> {
+        let beyond = |evaluation: &Evaluation<H>, theirs: Option<&Evaluation<H>>| {
+            !theirs.is_some_and(|theirs| shared(evaluation, theirs))
+        };
+        let references = aligned(&self.references, &base.references)
+            .filter(move |(_, evaluation, theirs)| beyond(evaluation, *theirs))
+            .map(|(reference, evaluation, _)| (Subject::Reference(reference.clone()), evaluation));
+        let expressions = aligned(&self.expressions, &base.expressions).flat_map(
+            move |(expression, keyed, theirs)| {
+                aligned(keyed, theirs)
+                    .filter(move |(_, evaluation, theirs)| beyond(evaluation, *theirs))
+                    .map(move |(references, evaluation, _)| {
+                        let subject = Subject::Expression {
+                            expression: expression.clone(),
+                            references: references.clone(),
+                        };
+                        (subject, evaluation)
+                    })
+            },
+        );
         references.chain(expressions)
     }
 
@@ -927,19 +948,13 @@ fn differing<'m, K: Ord, V: PartialEq>(
     changed.chain(theirs.keys().filter(|key| !ours.contains_key(*key)))
 }
 
-/// The entries both maps hold, each joined by `join`, `None` when they are
-/// those of `ours`.
-///
-/// It starts from `ours` and rewrites only the entries `join` changes, so
-/// two sides narrowed from the same guarantees share what neither changed.
-fn joined_entries<K: Ord + Clone, V>(
-    ours: &Map<K, V>,
-    theirs: &Map<K, V>,
-    join: impl Fn(&V, &V) -> Joined<V>,
-) -> Option<Map<K, V>> {
-    let mut joined = None;
-    let mut others = theirs.iter().peekable();
-    for (key, value) in ours {
+/// Each entry of `ours` with the value `theirs` holds for its key.
+fn aligned<'m, K: Ord, V>(
+    ours: &'m Map<K, V>,
+    theirs: impl Into<Option<&'m Map<K, V>>>,
+) -> impl Iterator<Item = (&'m K, &'m V, Option<&'m V>)> {
+    let mut others = theirs.into().into_iter().flat_map(Map::iter).peekable();
+    ours.iter().map(move |(key, value)| {
         let their = loop {
             let Some(&(other, their)) = others.peek() else { break None };
             // Two maps sharing a value share the entry holding it.
@@ -952,6 +967,32 @@ fn joined_entries<K: Ord + Clone, V>(
                 break Some(their);
             }
         };
+        (key, value, their)
+    })
+}
+
+/// The entries of `ours` that `theirs` does not share, each with the value
+/// `theirs` holds for its key.
+fn unshared<'m, K: Ord, V>(
+    ours: &'m Map<K, V>,
+    theirs: impl Into<Option<&'m Map<K, V>>>,
+) -> impl Iterator<Item = (&'m K, &'m V, Option<&'m V>)> {
+    aligned(ours, theirs)
+        .filter(|(_, value, their)| !their.is_some_and(|their| core::ptr::eq(*value, their)))
+}
+
+/// The entries both maps hold, each joined by `join`, `None` when they are
+/// those of `ours`.
+///
+/// It starts from `ours` and rewrites only the entries `join` changes, so
+/// two sides narrowed from the same guarantees share what neither changed.
+fn joined_entries<K: Ord + Clone, V>(
+    ours: &Map<K, V>,
+    theirs: &Map<K, V>,
+    join: impl Fn(&V, &V) -> Joined<V>,
+) -> Option<Map<K, V>> {
+    let mut joined = None;
+    for (key, value, their) in aligned(ours, theirs) {
         match their.map_or(Joined::Dropped, |their| join(value, their)) {
             Joined::Kept => {}
             Joined::Changed(value) => {
@@ -965,10 +1006,18 @@ fn joined_entries<K: Ord + Clone, V>(
     joined
 }
 
-/// Whether `evaluation` joined with itself stays as it is. A join forgets what
-/// parsing raises, so it changes an evaluation that records some.
-fn joins_to_itself<H: Clone + Ord + fmt::Debug>(evaluation: &Evaluation<H>) -> bool {
+/// Whether `evaluation` joined or met with itself stays as it is. Both forget
+/// what parsing raises, so they change an evaluation that records some.
+fn stays_with_itself<H: Clone + Ord + fmt::Debug>(evaluation: &Evaluation<H>) -> bool {
     *evaluation.parsing() == Parsing::default()
+}
+
+/// Whether two evaluations of one subject are the same entry, which joining
+/// or meeting them keeps.
+fn shared<H: Clone + Ord + fmt::Debug>(ours: &Evaluation<H>, theirs: &Evaluation<H>) -> bool {
+    let shared = core::ptr::eq(ours, theirs) && stays_with_itself(ours);
+    debug_assert!(!shared || (ours.join(theirs) == *ours && ours.meet(theirs) == *ours));
+    shared
 }
 
 /// The join of two evaluations of one subject.
@@ -976,8 +1025,7 @@ fn joined_evaluation<H: Clone + Ord + fmt::Debug>(
     ours: &Evaluation<H>,
     theirs: &Evaluation<H>,
 ) -> Joined<Evaluation<H>> {
-    if core::ptr::eq(ours, theirs) && joins_to_itself(ours) {
-        debug_assert_eq!(ours.join(theirs), *ours, "an evaluation joined with itself changed");
+    if shared(ours, theirs) {
         return Joined::Kept;
     }
     let joined = ours.join(theirs);
@@ -1044,7 +1092,7 @@ mod tests {
     use sqlparser::ast::{Expr, Ident};
 
     use super::*;
-    use crate::{Raises, Type, Values};
+    use crate::{Raises, Type, Values, test_context::Counted};
 
     fn ref_subject(name: &str) -> Subject<String> {
         Subject::Reference(name.to_string())
@@ -1803,26 +1851,6 @@ mod tests {
         assert_eq!(right.join(&left), expected);
     }
 
-    /// A reference counting the comparisons made of it.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    struct Counted<'a> {
-        id: usize,
-        comparisons: &'a core::cell::Cell<usize>,
-    }
-
-    impl Ord for Counted<'_> {
-        fn cmp(&self, other: &Self) -> Ordering {
-            self.comparisons.set(self.comparisons.get() + 1);
-            self.id.cmp(&other.id)
-        }
-    }
-
-    impl PartialOrd for Counted<'_> {
-        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-            Some(self.cmp(other))
-        }
-    }
-
     #[test]
     fn join_compares_no_subject_both_sides_share_and_neither_holds_null() {
         let comparisons = core::cell::Cell::new(0);
@@ -1841,6 +1869,62 @@ mod tests {
         let joined = shared.join(&other);
         assert_eq!(comparisons.get(), 0);
         assert_eq!(joined, shared);
+    }
+
+    #[test]
+    fn meet_compares_no_subject_both_sides_share() {
+        let comparisons = core::cell::Cell::new(0);
+        let subject = |id| Subject::Reference(Counted { id, comparisons: &comparisons });
+        let mut shared = Guarantees::<Counted<'_>>::new();
+        for id in 0..8 {
+            shared.restrict(subject(id), int4_known(1).join(&int4_known(2)).with_null(true));
+            let expression = Expr::Identifier(Ident::new("n"));
+            let references = vec![Counted { id, comparisons: &comparisons }];
+            shared.restrict(Subject::Expression { expression, references }, int4_known(1));
+        }
+        shared.relate(Order::Number, &subject(0), &subject(1), Relation::LESS);
+        shared.separate(&subject(2), &subject(3));
+        let other = shared.clone();
+        comparisons.set(0);
+        let met = shared.meet(&other);
+        assert_eq!(comparisons.get(), 0);
+        assert_eq!(met, shared);
+    }
+
+    #[test]
+    fn sides_narrowed_from_the_same_guarantees_meet_as_rebuilt_ones_do() {
+        let base = || {
+            let wide = || int4_known(1).join(&int4_known(2)).with_null(true);
+            let mut base = Guarantees::<String>::new();
+            for subject in [ref_subject, written] {
+                for name in ["b", "d", "f", "h"] {
+                    base.restrict(subject(name), wide());
+                }
+                base.restrict(subject("j"), wide().with_parsing(Parsing::unmodelled()));
+            }
+            base.relate(Order::Number, &ref_subject("b"), &ref_subject("d"), Relation::LESS);
+            base.separate(&ref_subject("f"), &ref_subject("h"));
+            base
+        };
+        let narrow = |mut side: Guarantees<String>, changes: &[(&str, i64)]| {
+            for &(name, value) in changes {
+                side.restrict(ref_subject(name), int4_known(value));
+                side.restrict(written(name), int4_known(value));
+            }
+            side
+        };
+        let shared = base();
+        for (ours, theirs, impossible) in [
+            (&[("a", 0), ("d", 2)][..], &[("c", 0), ("f", 1)][..], false),
+            (&[("b", 1)], &[], false),
+            (&[], &[("k", 0)], false),
+            (&[("f", 1)], &[("h", 1)], true),
+            (&[("b", 1)], &[("b", 2)], true),
+        ] {
+            let met = narrow(shared.clone(), ours).meet(&narrow(shared.clone(), theirs));
+            assert_eq!(met, narrow(base(), ours).meet(&narrow(base(), theirs)));
+            assert_eq!(met.is_impossible(), impossible);
+        }
     }
 
     #[test]

@@ -16,6 +16,26 @@ use super::{
     scalar::Type,
 };
 
+/// A reference counting the comparisons made of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Counted<'a> {
+    pub id: usize,
+    pub comparisons: &'a core::cell::Cell<usize>,
+}
+
+impl Ord for Counted<'_> {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.comparisons.set(self.comparisons.get() + 1);
+        self.id.cmp(&other.id)
+    }
+}
+
+impl PartialOrd for Counted<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// The columns and callees a test resolves.
 pub struct ColumnContext {
     pub columns: BTreeMap<String, Evaluation>,

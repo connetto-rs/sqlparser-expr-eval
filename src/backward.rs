@@ -1004,17 +1004,19 @@ fn disjunctive<C: Context>(
         branches.extend(narrowed.next());
         sides.extend(narrowed.next());
     }
-    let joined = disjunctive_side(&sides, &branches);
+    let joined = disjunctive_side(&sides, &branches, state.guarantees);
     *state.guarantees = state.guarantees.meet(&joined);
     Ok(())
 }
 
 /// The per-subject join of the side-and-distributed branches, walked per
 /// subject so no term's read is recomputed per term, impossible when no
-/// branch stands.
+/// branch stands. Every branch narrows `base`, and a subject they all leave
+/// as it was is left out.
 fn disjunctive_side<R: Ord + Clone, H: Clone + Ord + Debug>(
     sides: &[Guarantees<R, H>],
     distributed: &[Guarantees<R, H>],
+    base: &Guarantees<R, H>,
 ) -> Guarantees<R, H> {
     let count = sides.len();
     let side_impossible: Vec<bool> = sides.iter().map(Guarantees::is_impossible).collect();
@@ -1041,13 +1043,23 @@ fn disjunctive_side<R: Ord + Clone, H: Clone + Ord + Debug>(
     }
     let mut readers: BTreeMap<Subject<R>, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
     for (i, guarantees) in sides.iter().enumerate() {
-        for subject in guarantees.evaluated() {
+        for (subject, _) in guarantees.evaluated_beyond(base) {
             readers.entry(subject).or_default().0.push(i);
         }
     }
     for (i, guarantees) in distributed.iter().enumerate() {
-        for subject in guarantees.evaluated() {
+        for (subject, _) in guarantees.evaluated_beyond(base) {
             readers.entry(subject).or_default().1.push(i);
+        }
+    }
+    // A branch that leaves a subject of `base` as it was reads it too.
+    let reading = |branches: &[Guarantees<R, H>], subject: &Subject<R>| {
+        (0..count).filter(|&i| branches[i].get(subject).is_some()).collect()
+    };
+    for (subject, (side_readers, distributed_readers)) in &mut readers {
+        if base.get(subject).is_some() {
+            *side_readers = reading(sides, subject);
+            *distributed_readers = reading(distributed, subject);
         }
     }
     readers.iter().fold(
@@ -2726,8 +2738,70 @@ mod tests {
     use super::*;
     use crate::{
         Builtin, Guarantees, NullResult, Outcomes, Rows, TextRules, Type, Values,
-        test_context::{ColumnContext, parse, strict_callee},
+        test_context::{ColumnContext, Counted, parse, strict_callee},
     };
+
+    #[test]
+    fn a_chain_compares_no_subject_its_terms_leave_as_they_were() {
+        let comparisons = Cell::new(0);
+        let mut base = Guarantees::<Counted<'_>>::new();
+        for id in 0..8 {
+            base.restrict(
+                Subject::Reference(Counted { id, comparisons: &comparisons }),
+                plain_column(None),
+            );
+        }
+        let branches = [base.clone(), base.clone()];
+        comparisons.set(0);
+        let joined = disjunctive_side(&branches, &branches, &base);
+        assert_eq!(comparisons.get(), 0);
+        assert_eq!(base.meet(&joined), base);
+    }
+
+    #[test]
+    fn a_chain_narrows_shared_guarantees_as_it_does_rebuilt_ones() {
+        let value = |value| {
+            Evaluation::<core::convert::Infallible>::known(
+                PgValue::Integer(value),
+                Type::Builtin(BuiltinType::Integer),
+            )
+        };
+        let wide = || value(1).join(&value(2)).with_null(true);
+        let base = || {
+            let mut base = Guarantees::<String>::new();
+            for name in ["b", "d", "f"] {
+                base.restrict(Subject::Reference(name.to_string()), wide());
+            }
+            base.restrict(
+                Subject::Reference("j".to_string()),
+                wide().with_parsing(crate::raises::Parsing::unmodelled()),
+            );
+            base
+        };
+        let narrow = |mut side: Guarantees<String>, changes: &[(&str, i64)]| {
+            for &(name, constant) in changes {
+                side.restrict(Subject::Reference(name.to_string()), value(constant));
+            }
+            side
+        };
+        let shared = base();
+        let none: &[(&str, i64)] = &[];
+        for (sides, distributed) in [
+            ([none, none], [&[("b", 1)][..], &[("d", 2)][..]]),
+            ([&[("b", 1)], none], [&[("b", 1)], &[("b", 2)]]),
+            ([&[("b", 1)], &[("b", 2)]], [&[("b", 1)], &[("b", 2)]]),
+            ([&[("a", 0)], &[("a", 0)]], [&[("a", 0)], &[("a", 0), ("f", 1)]]),
+            ([none, none], [&[("b", 1), ("b", 2)], &[("b", 2)]]),
+            ([&[("b", 1), ("b", 2)], none], [none, none]),
+        ] {
+            let read = |base: &dyn Fn() -> Guarantees<String>| {
+                let branches =
+                    |changes: [&[(&str, i64)]; 2]| changes.map(|side| narrow(base(), side));
+                base().meet(&disjunctive_side(&branches(sides), &branches(distributed), &base()))
+            };
+            assert_eq!(read(&|| shared.clone()), read(&base));
+        }
+    }
 
     /// A nullable, non-raising column evaluation.
     fn unknown_column(ty: Option<Type>) -> Evaluation {
